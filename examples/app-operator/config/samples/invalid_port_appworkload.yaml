@@ -1,0 +1,9 @@
+apiVersion: workloads.example.io/v1alpha1
+kind: AppWorkload
+metadata:
+  name: invalid-port-app
+spec:
+  image: example.local/demo-app:v1
+  replicas: 1
+  port: 22
+  tier: staging

@@ -1,0 +1,225 @@
+package rewrite
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/sh05/kube-apislice/internal/config"
+)
+
+func copyRepoForTest(t *testing.T, src, dst string) {
+	t.Helper()
+	cmd := exec.Command("cp", "-R", src, dst)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("cp -R failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestRewriteAndAuditsForMainAndPRPatches(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcOperator := filepath.Join(repoRoot, "examples", "app-operator")
+	cgPath := filepath.Join(repoRoot, "bin", "controller-gen")
+
+	cases := []struct {
+		name      string
+		previewID string
+		patchFile string
+	}{
+		{name: "base", previewID: "pr-base"},
+		{name: "pr-a", previewID: "pr-a", patchFile: filepath.Join(repoRoot, "e2e", "fixtures", "pr-a.patch")},
+		{name: "pr-b", previewID: "pr-b", patchFile: filepath.Join(repoRoot, "e2e", "fixtures", "pr-b.patch")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			srcCopy := filepath.Join(tmp, "source")
+			copyRepoForTest(t, srcOperator, srcCopy)
+
+			if tc.patchFile != "" {
+				cmd := exec.Command("git", "apply", tc.patchFile)
+				cmd.Dir = srcCopy
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("git apply %s failed: %v\n%s", tc.patchFile, err, string(out))
+				}
+			}
+
+			target, err := config.LoadTargetConfig(srcCopy)
+			if err != nil {
+				t.Fatalf("LoadTargetConfig: %v", err)
+			}
+			baselineDir := filepath.Join(tmp, "baseline")
+			outputDir := filepath.Join(tmp, "rewritten")
+
+			res, err := Rewrite(t.Context(), Options{
+				SourceDir:         srcCopy,
+				BaselineDir:       baselineDir,
+				OutputDir:         outputDir,
+				PreviewID:         tc.previewID,
+				Target:            target,
+				ControllerGenPath: cgPath,
+			})
+			if err != nil {
+				t.Fatalf("Rewrite: %v", err)
+			}
+
+			diffRep, err := DiffAudit(baselineDir, outputDir, target.BaseGroup, res.TargetGroup, target.Plural)
+			if err != nil {
+				t.Fatalf("DiffAudit: %v", err)
+			}
+			if !diffRep.Passed() {
+				t.Fatalf("DiffAudit failed: %+v", diffRep)
+			}
+			if diffRep.TotalSubstitutions == 0 {
+				t.Fatal("expected >0 substitutions")
+			}
+
+			resRep, err := ResidualAudit(outputDir, target, res.TargetGroup, nil)
+			if err != nil {
+				t.Fatalf("ResidualAudit: %v", err)
+			}
+			if !resRep.Passed() {
+				t.Fatalf("ResidualAudit failed: %+v", resRep)
+			}
+		})
+	}
+}
+
+func TestDiffAuditDetectsUnintendedChange(t *testing.T) {
+	repoRoot, _ := filepath.Abs(filepath.Join("..", ".."))
+	srcOperator := filepath.Join(repoRoot, "examples", "app-operator")
+	cgPath := filepath.Join(repoRoot, "bin", "controller-gen")
+	target, err := config.LoadTargetConfig(srcOperator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	baselineDir := filepath.Join(tmp, "baseline")
+	outputDir := filepath.Join(tmp, "rewritten")
+
+	res, err := Rewrite(t.Context(), Options{
+		SourceDir:         srcOperator,
+		BaselineDir:       baselineDir,
+		OutputDir:         outputDir,
+		PreviewID:         "pr-diff",
+		Target:            target,
+		ControllerGenPath: cgPath,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tamperPath := filepath.Join(outputDir, "cmd", "main.go")
+	orig, err := os.ReadFile(tamperPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tamperPath, append(orig, []byte("\n// unintended comment\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	diffRep, err := DiffAudit(baselineDir, outputDir, target.BaseGroup, res.TargetGroup, target.Plural)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diffRep.Passed() {
+		t.Fatal("expected DiffAudit to fail after unintended modification")
+	}
+	if diffRep.Findings[0].File != filepath.Join("cmd", "main.go") {
+		t.Fatalf("unexpected diff finding file: %+v", diffRep.Findings[0])
+	}
+}
+
+func TestResidualAuditDetectsUnconvertedReferences(t *testing.T) {
+	repoRoot, _ := filepath.Abs(filepath.Join("..", ".."))
+	srcOperator := filepath.Join(repoRoot, "examples", "app-operator")
+	cgPath := filepath.Join(repoRoot, "bin", "controller-gen")
+	target, err := config.LoadTargetConfig(srcOperator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const targetGroup = "pr-res.workloads.example.io"
+
+	cases := []struct {
+		name    string
+		relPath string
+		content string
+		wantHit string
+	}{
+		{
+			name:    "go file leftover",
+			relPath: filepath.Join("cmd", "extra.go"),
+			content: "package main\nconst g = \"workloads.example.io\"\n",
+			wantHit: "workloads.example.io",
+		},
+		{
+			name:    "CRD leftover",
+			relPath: filepath.Join("config", "crd", "bases", "pr-res.workloads.example.io_appworkloads.yaml"),
+			content: "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: appworkloads.workloads.example.io\nspec:\n  group: workloads.example.io\n",
+			wantHit: "spec.group",
+		},
+		{
+			name:    "RBAC leftover",
+			relPath: filepath.Join("config", "rbac", "role.yaml"),
+			content: "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: app-operator-role\nrules:\n- apiGroups: [\"workloads.example.io\"]\n  resources: [\"appworkloads\"]\n  verbs: [\"get\"]\n",
+			wantHit: "rules[0].apiGroups",
+		},
+		{
+			name:    "Webhook leftover",
+			relPath: filepath.Join("config", "webhook", "manifests.yaml"),
+			content: "apiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingWebhookConfiguration\nmetadata:\n  name: validating-webhook-configuration\nwebhooks:\n- name: vappworkload.workloads.example.io\n  clientConfig:\n    service:\n      path: /validate-workloads-example-io-v1alpha1-appworkload\n  rules:\n  - apiGroups: [\"workloads.example.io\"]\n",
+			wantHit: "webhooks[0].rules[0].apiGroups",
+		},
+		{
+			name:    "Test CR leftover",
+			relPath: filepath.Join("config", "samples", "valid_appworkload.yaml"),
+			content: "apiVersion: workloads.example.io/v1alpha1\nkind: AppWorkload\nmetadata:\n  name: sample\n",
+			wantHit: "apiVersion",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			baselineDir := filepath.Join(tmp, "baseline")
+			outputDir := filepath.Join(tmp, "rewritten")
+			if _, err := Rewrite(t.Context(), Options{
+				SourceDir:         srcOperator,
+				BaselineDir:       baselineDir,
+				OutputDir:         outputDir,
+				PreviewID:         "pr-res",
+				Target:            target,
+				ControllerGenPath: cgPath,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			targetPath := filepath.Join(outputDir, tc.relPath)
+			if err := os.WriteFile(targetPath, []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			rep, err := ResidualAudit(outputDir, target, targetGroup, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.Passed() {
+				t.Fatalf("expected ResidualAudit to fail for %s", tc.name)
+			}
+			matched := false
+			for _, f := range rep.Findings {
+				if strings.Contains(f.Field, tc.wantHit) || strings.Contains(f.Detail, tc.wantHit) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("expected finding mentioning %q, got %+v", tc.wantHit, rep.Findings)
+			}
+		})
+	}
+}

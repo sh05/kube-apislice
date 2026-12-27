@@ -1,0 +1,11 @@
+apiVersion: workloads.example.io/v1alpha1
+kind: AppWorkload
+metadata:
+  name: sample-app
+spec:
+  image: example.local/demo-app:v1
+  replicas: 2
+  port: 8080
+  tier: staging
+  runtimeNamespace: sample-rt
+  externalRef: sample-ext

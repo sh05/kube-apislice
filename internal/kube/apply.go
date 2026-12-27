@@ -1,0 +1,496 @@
+package kube
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+
+	"github.com/sh05/kube-apislice/internal/applyset"
+	"github.com/sh05/kube-apislice/internal/config"
+	"github.com/sh05/kube-apislice/internal/manifest"
+	"github.com/sh05/kube-apislice/internal/state"
+)
+
+// Apply creates or updates a slice bundle in strict dependency order, prunes removed
+// KEP-3659 ApplySet members (such as removed tenant namespaces), and persists PreviewRecord.
+func Apply(ctx context.Context, clients *Clients, bundle *manifest.Bundle, rec *state.PreviewRecord) error {
+	if err := ensureNamespace(ctx, clients, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: config.PlatformNamespace},
+	}); err != nil {
+		return fmt.Errorf("ensure platform namespace %s: %w", config.PlatformNamespace, err)
+	}
+
+	var prevMembers []applyset.MemberRef
+	if rec != nil {
+		if prev, err := state.Load(ctx, clients.Kube, rec.PreviewID); err == nil {
+			prevMembers = prev.Members
+		} else if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("load prior PreviewRecord: %w", err)
+		}
+		rec.Phase = state.PhaseApplying
+		// Keep union of previous and desired members recorded while applying/pruning.
+		savedMembers := rec.Members
+		if len(prevMembers) > 0 {
+			rec.Members = unionMembers(prevMembers, rec.Members)
+		}
+		if err := state.Save(ctx, clients.Kube, rec); err != nil {
+			return fmt.Errorf("save initial PreviewRecord: %w", err)
+		}
+		rec.Members = savedMembers
+	}
+
+	fail := func(step string, err error) error {
+		if rec != nil {
+			rec.Phase = state.PhaseFailed
+			_ = state.Save(ctx, clients.Kube, rec)
+		}
+		return fmt.Errorf("%s: %w", step, err)
+	}
+
+	if bundle.SystemNamespace != nil {
+		if err := ensureNamespace(ctx, clients, bundle.SystemNamespace); err != nil {
+			return fail("apply system namespace", err)
+		}
+	}
+	for _, ns := range bundle.TenantNamespaces {
+		if err := ensureNamespace(ctx, clients, ns); err != nil {
+			return fail("apply tenant namespace "+ns.Name, err)
+		}
+	}
+	if err := ensureSecret(ctx, clients, bundle.Secret); err != nil {
+		return fail("apply TLS secret", err)
+	}
+	if err := ensureCRD(ctx, clients, bundle.CRD); err != nil {
+		return fail("apply CRD", err)
+	}
+	if err := ensureServiceAccount(ctx, clients, bundle.ServiceAccount); err != nil {
+		return fail("apply ServiceAccount", err)
+	}
+	if err := ensureClusterRole(ctx, clients, bundle.ClusterRole); err != nil {
+		return fail("apply ClusterRole", err)
+	}
+	if err := ensureClusterRoleBinding(ctx, clients, bundle.ClusterRoleBinding); err != nil {
+		return fail("apply ClusterRoleBinding", err)
+	}
+	if err := ensureDeployment(ctx, clients, bundle.Deployment); err != nil {
+		return fail("apply Deployment", err)
+	}
+	if err := ensureService(ctx, clients, bundle.Service); err != nil {
+		return fail("apply Service", err)
+	}
+	if err := ensureValidatingWebhook(ctx, clients, bundle.ValidatingWebhook); err != nil {
+		return fail("apply ValidatingWebhookConfiguration", err)
+	}
+
+	if rec != nil && len(prevMembers) > 0 {
+		removed := applyset.DiffRemoved(prevMembers, rec.Members)
+		if err := pruneRemovedMembers(ctx, clients, rec, removed); err != nil {
+			return fail("prune removed ApplySet members", err)
+		}
+	}
+
+	if rec != nil {
+		rec.Phase = state.PhaseApplied
+		if err := state.Save(ctx, clients.Kube, rec); err != nil {
+			return fmt.Errorf("save applied PreviewRecord: %w", err)
+		}
+	}
+	return nil
+}
+
+func unionMembers(a, b []applyset.MemberRef) []applyset.MemberRef {
+	seen := map[string]bool{}
+	var out []applyset.MemberRef
+	for _, m := range append(append([]applyset.MemberRef(nil), a...), b...) {
+		if !seen[m.Key()] {
+			seen[m.Key()] = true
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func pruneRemovedMembers(ctx context.Context, clients *Clients, rec *state.PreviewRecord, removed []applyset.MemberRef) error {
+	gvr := schema.GroupVersionResource{
+		Group:    rec.TargetGroup,
+		Version:  rec.Version,
+		Resource: rec.Plural,
+	}
+	for _, m := range removed {
+		switch m.Kind {
+		case "Namespace":
+			ns, err := clients.Kube.CoreV1().Namespaces().Get(ctx, m.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := verifyApplySetMembership("Namespace", m.Name, ns.Labels, rec.ApplySetID, rec.PreviewID); err != nil {
+				return err
+			}
+			// Refuse to prune a tenant namespace if live preview CRs still exist inside it.
+			list, err := clients.Dynamic.Resource(gvr).Namespace(m.Name).List(ctx, metav1.ListOptions{})
+			if err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("check CRs before pruning namespace %s: %w", m.Name, err)
+			}
+			if list != nil && len(list.Items) > 0 {
+				return fmt.Errorf("refusing to prune tenant namespace %s: %d live CR(s) still exist", m.Name, len(list.Items))
+			}
+			if err := ignoreNotFound(clients.Kube.CoreV1().Namespaces().Delete(ctx, m.Name, metav1.DeleteOptions{})); err != nil {
+				return err
+			}
+			if err := pollUntil(ctx, time.Now().Add(60*time.Second), 500*time.Millisecond, func(ctx context.Context) (bool, string, error) {
+				_, err := clients.Kube.CoreV1().Namespaces().Get(ctx, m.Name, metav1.GetOptions{})
+				if apierrors.IsNotFound(err) {
+					return true, "", nil
+				}
+				if err != nil {
+					return false, "", err
+				}
+				return false, fmt.Sprintf("pruned Namespace %s still terminating", m.Name), nil
+			}); err != nil {
+				return err
+			}
+		default:
+			objGVR := schema.GroupVersionResource{Group: m.Group, Version: m.Version, Resource: m.Resource}
+			var res interface {
+				Get(context.Context, string, metav1.GetOptions, ...string) (*unstructured.Unstructured, error)
+				Delete(context.Context, string, metav1.DeleteOptions, ...string) error
+			}
+			if m.Namespace != "" {
+				res = clients.Dynamic.Resource(objGVR).Namespace(m.Namespace)
+			} else {
+				res = clients.Dynamic.Resource(objGVR)
+			}
+			obj, err := res.Get(ctx, m.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := verifyApplySetMembership(m.Kind, m.Name, obj.GetLabels(), rec.ApplySetID, rec.PreviewID); err != nil {
+				return err
+			}
+			if err := ignoreNotFound(res.Delete(ctx, m.Name, metav1.DeleteOptions{})); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func verifyApplySetMembership(kind, name string, labels map[string]string, applySetID, previewID string) error {
+	if got := labels[config.LabelPreviewID]; got != previewID {
+		return fmt.Errorf("refusing to prune %s/%s: label %s=%q does not match preview %q", kind, name, config.LabelPreviewID, got, previewID)
+	}
+	if applySetID != "" {
+		if got := labels[applyset.LabelPartOf]; got != applySetID {
+			return fmt.Errorf("refusing to prune %s/%s: label %s=%q does not match applyset %q", kind, name, applyset.LabelPartOf, got, applySetID)
+		}
+	}
+	return nil
+}
+
+// Wait verifies CRD establishment, Deployment full rollout, webhook EndpointSlice readiness,
+// and performs a live DryRun=All CR creation probe inside a tenant namespace.
+func Wait(ctx context.Context, clients *Clients, rec *state.PreviewRecord, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	gvr := schema.GroupVersionResource{
+		Group:    rec.TargetGroup,
+		Version:  rec.Version,
+		Resource: rec.Plural,
+	}
+
+	// 1. CRD Established.
+	if err := pollUntil(ctx, deadline, 500*time.Millisecond, func(ctx context.Context) (bool, string, error) {
+		crd, err := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, rec.OwnedResources.CRD, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, "CRD not found yet", nil
+			}
+			return false, "", err
+		}
+		for _, c := range crd.Status.Conditions {
+			if c.Type == apiextensionsv1.Established && c.Status == apiextensionsv1.ConditionTrue {
+				return true, "", nil
+			}
+		}
+		return false, fmt.Sprintf("CRD %s not yet Established", rec.OwnedResources.CRD), nil
+	}); err != nil {
+		return fmt.Errorf("wait CRD established: %w", err)
+	}
+
+	// 2. Deployment Available and full rollout complete.
+	if err := pollUntil(ctx, deadline, 1*time.Second, func(ctx context.Context) (bool, string, error) {
+		dep, err := clients.Kube.AppsV1().Deployments(rec.SystemNamespace).Get(ctx, rec.OwnedResources.Deployment, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, "Deployment not found yet", nil
+			}
+			return false, "", err
+		}
+		desired := int32(1)
+		if dep.Spec.Replicas != nil {
+			desired = *dep.Spec.Replicas
+		}
+		available := false
+		for _, c := range dep.Status.Conditions {
+			if c.Type == appsv1.DeploymentAvailable && c.Status == corev1.ConditionTrue {
+				available = true
+				break
+			}
+		}
+		if available &&
+			dep.Status.ObservedGeneration >= dep.Generation &&
+			dep.Status.UpdatedReplicas == desired &&
+			dep.Status.ReadyReplicas == desired &&
+			dep.Status.Replicas == desired {
+			return true, "", nil
+		}
+		return false, fmt.Sprintf("Deployment %s/%s ready=%d/%d updated=%d total=%d available=%v",
+			rec.SystemNamespace, rec.OwnedResources.Deployment, dep.Status.ReadyReplicas, desired, dep.Status.UpdatedReplicas, dep.Status.Replicas, available), nil
+	}); err != nil {
+		return fmt.Errorf("wait Deployment ready: %w", err)
+	}
+
+	// 3. Webhook EndpointSlice has >= 1 ready endpoint.
+	if err := pollUntil(ctx, deadline, 1*time.Second, func(ctx context.Context) (bool, string, error) {
+		list, err := clients.Kube.DiscoveryV1().EndpointSlices(rec.SystemNamespace).List(ctx, metav1.ListOptions{
+			LabelSelector: discoveryv1.LabelServiceName + "=" + rec.OwnedResources.Service,
+		})
+		if err != nil {
+			return false, "", err
+		}
+		for _, slice := range list.Items {
+			for _, ep := range slice.Endpoints {
+				if ep.Conditions.Ready != nil && *ep.Conditions.Ready {
+					return true, "", nil
+				}
+			}
+		}
+		return false, fmt.Sprintf("no ready EndpointSlice for Service %s/%s", rec.SystemNamespace, rec.OwnedResources.Service), nil
+	}); err != nil {
+		return fmt.Errorf("wait webhook endpoints: %w", err)
+	}
+
+	// 4. DryRun=All probe CR inside a real tenant namespace verifies apiserver -> webhook TLS routing.
+	probeNS := rec.SystemNamespace
+	if len(rec.TenantNamespaces) > 0 {
+		probeNS = rec.TenantNamespaces[0]
+	}
+	probeObj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": rec.TargetGroup + "/" + rec.Version,
+			"kind":       rec.Kind,
+			"metadata": map[string]any{
+				"name":      "apislice-readiness-probe",
+				"namespace": probeNS,
+			},
+			"spec": map[string]any{
+				"image":    "example.local/demo-app:v1",
+				"replicas": int64(1),
+				"port":     int64(8080),
+				"tier":     "staging",
+			},
+		},
+	}
+	if err := pollUntil(ctx, deadline, 1*time.Second, func(ctx context.Context) (bool, string, error) {
+		_, err := clients.Dynamic.Resource(gvr).Namespace(probeNS).Create(ctx, probeObj, metav1.CreateOptions{
+			DryRun: []string{metav1.DryRunAll},
+		})
+		if err != nil {
+			return false, fmt.Sprintf("dry-run probe in %s failed: %v", probeNS, err), nil
+		}
+		return true, "", nil
+	}); err != nil {
+		return fmt.Errorf("wait webhook dry-run probe: %w", err)
+	}
+
+	if rec.PreviewID != "main" {
+		rec.Phase = state.PhaseReady
+		if err := state.Save(ctx, clients.Kube, rec); err != nil {
+			return fmt.Errorf("save ready PreviewRecord: %w", err)
+		}
+	}
+	return nil
+}
+
+func pollUntil(ctx context.Context, deadline time.Time, interval time.Duration, fn func(context.Context) (bool, string, error)) error {
+	var lastMsg string
+	for {
+		ok, msg, err := fn(ctx)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
+		}
+		if msg != "" {
+			lastMsg = msg
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out: %s", lastMsg)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
+func ensureNamespace(ctx context.Context, c *Clients, desired *corev1.Namespace) error {
+	existing, err := c.Kube.CoreV1().Namespaces().Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = c.Kube.CoreV1().Namespaces().Create(ctx, desired, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := existing.DeepCopy()
+	if updated.Labels == nil {
+		updated.Labels = map[string]string{}
+	}
+	for k, v := range desired.Labels {
+		updated.Labels[k] = v
+	}
+	_, err = c.Kube.CoreV1().Namespaces().Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
+func ensureSecret(ctx context.Context, c *Clients, desired *corev1.Secret) error {
+	existing, err := c.Kube.CoreV1().Secrets(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = c.Kube.CoreV1().Secrets(desired.Namespace).Create(ctx, desired, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := desired.DeepCopy()
+	updated.ResourceVersion = existing.ResourceVersion
+	_, err = c.Kube.CoreV1().Secrets(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
+func ensureCRD(ctx context.Context, c *Clients, desired *apiextensionsv1.CustomResourceDefinition) error {
+	existing, err := c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Create(ctx, desired, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := desired.DeepCopy()
+	updated.ResourceVersion = existing.ResourceVersion
+	_, err = c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
+func ensureServiceAccount(ctx context.Context, c *Clients, desired *corev1.ServiceAccount) error {
+	existing, err := c.Kube.CoreV1().ServiceAccounts(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = c.Kube.CoreV1().ServiceAccounts(desired.Namespace).Create(ctx, desired, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := desired.DeepCopy()
+	updated.ResourceVersion = existing.ResourceVersion
+	updated.Secrets = existing.Secrets
+	_, err = c.Kube.CoreV1().ServiceAccounts(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
+func ensureClusterRole(ctx context.Context, c *Clients, desired *rbacv1.ClusterRole) error {
+	existing, err := c.Kube.RbacV1().ClusterRoles().Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = c.Kube.RbacV1().ClusterRoles().Create(ctx, desired, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := desired.DeepCopy()
+	updated.ResourceVersion = existing.ResourceVersion
+	_, err = c.Kube.RbacV1().ClusterRoles().Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
+func ensureClusterRoleBinding(ctx context.Context, c *Clients, desired *rbacv1.ClusterRoleBinding) error {
+	existing, err := c.Kube.RbacV1().ClusterRoleBindings().Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = c.Kube.RbacV1().ClusterRoleBindings().Create(ctx, desired, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := desired.DeepCopy()
+	updated.ResourceVersion = existing.ResourceVersion
+	_, err = c.Kube.RbacV1().ClusterRoleBindings().Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
+func ensureDeployment(ctx context.Context, c *Clients, desired *appsv1.Deployment) error {
+	existing, err := c.Kube.AppsV1().Deployments(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = c.Kube.AppsV1().Deployments(desired.Namespace).Create(ctx, desired, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := desired.DeepCopy()
+	updated.ResourceVersion = existing.ResourceVersion
+	_, err = c.Kube.AppsV1().Deployments(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
+func ensureService(ctx context.Context, c *Clients, desired *corev1.Service) error {
+	existing, err := c.Kube.CoreV1().Services(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = c.Kube.CoreV1().Services(desired.Namespace).Create(ctx, desired, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := desired.DeepCopy()
+	updated.ResourceVersion = existing.ResourceVersion
+	updated.Spec.ClusterIP = existing.Spec.ClusterIP
+	updated.Spec.ClusterIPs = existing.Spec.ClusterIPs
+	_, err = c.Kube.CoreV1().Services(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
+func ensureValidatingWebhook(ctx context.Context, c *Clients, desired *admissionregistrationv1.ValidatingWebhookConfiguration) error {
+	existing, err := c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Create(ctx, desired, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := desired.DeepCopy()
+	updated.ResourceVersion = existing.ResourceVersion
+	_, err = c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}

@@ -1,0 +1,123 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: appworkloads.workloads.example.io
+spec:
+  group: workloads.example.io
+  names:
+    kind: AppWorkload
+    listKind: AppWorkloadList
+    plural: appworkloads
+    singular: appworkload
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.handledBy
+      name: HandledBy
+      type: string
+    - jsonPath: .status.runtimeNamespace
+      name: RuntimeNS
+      type: string
+    - jsonPath: .status.apiGroup
+      name: Group
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: AppWorkload is the Schema for the appworkloads API.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: AppWorkloadSpec defines the desired state of AppWorkload.
+            properties:
+              externalRef:
+                description: ExternalRef is an optional identifier for a simulated
+                  external resource.
+                type: string
+              image:
+                description: Image is the container image to run.
+                minLength: 1
+                type: string
+              port:
+                default: 8080
+                description: Port is the service and container port.
+                format: int32
+                maximum: 65535
+                minimum: 1
+                type: integer
+              replicas:
+                default: 1
+                description: Replicas is the desired number of pods.
+                format: int32
+                maximum: 10
+                minimum: 1
+                type: integer
+              runtimeNamespace:
+                description: |-
+                  RuntimeNamespace optionally names the logical runtime namespace created by the controller.
+                  When running inside an apislice preview, ManagedNamespacePrefix is automatically prepended.
+                type: string
+              tier:
+                default: staging
+                description: Tier specifies the workload tier.
+                enum:
+                - dev
+                - staging
+                - prod
+                type: string
+            required:
+            - image
+            type: object
+          status:
+            description: AppWorkloadStatus defines the observed state of AppWorkload.
+            properties:
+              apiGroup:
+                type: string
+              deploymentName:
+                type: string
+              handledBy:
+                type: string
+              message:
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                type: string
+              quotaName:
+                type: string
+              runtimeNamespace:
+                type: string
+              serviceName:
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

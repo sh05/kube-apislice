@@ -1,0 +1,6 @@
+/bin/
+/.tmp/
+*.out
+.DS_Store
+examples/app-operator/bin/
+e2e/fixtures/demo-app/demo-app

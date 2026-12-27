@@ -1,0 +1,26 @@
+--- a/api/v1alpha1/appworkload_types.go	2026-12-28 04:18:58
++++ b/api/v1alpha1/appworkload_types.go	2026-12-28 04:18:58
+@@ -24,7 +24,7 @@
+ 
+ 	// Tier specifies the workload tier.
+ 	// +kubebuilder:default="staging"
+-	// +kubebuilder:validation:Enum=dev;staging;prod
++	// +kubebuilder:validation:Enum=dev;staging;prod;canary
+ 	Tier string `json:"tier,omitempty"`
+ 
+ 	// RuntimeNamespace optionally names the logical runtime namespace created by the controller.
+--- a/internal/webhook/appworkload_webhook.go	2026-12-28 04:18:58
++++ b/internal/webhook/appworkload_webhook.go	2026-12-28 04:18:58
+@@ -24,6 +24,12 @@
+ 	if strings.TrimSpace(obj.Spec.Image) == "" {
+ 		return nil, fmt.Errorf("[handler=%s group=%s] spec.image must not be empty", v.HandlerID, workloadsv1alpha1.GroupVersion.Group)
+ 	}
++	if strings.HasSuffix(obj.Spec.Image, ":latest") {
++		return nil, fmt.Errorf("[handler=%s group=%s] :latest image tag is forbidden in PR-B", v.HandlerID, workloadsv1alpha1.GroupVersion.Group)
++	}
++	if obj.Spec.Tier == "canary" && obj.Spec.Port < 8000 {
++		return nil, fmt.Errorf("[handler=%s group=%s] canary tier requires port >= 8000 in PR-B", v.HandlerID, workloadsv1alpha1.GroupVersion.Group)
++	}
+ 	if obj.Spec.Port == 22 {
+ 		return nil, fmt.Errorf("[handler=%s group=%s] port 22 is forbidden", v.HandlerID, workloadsv1alpha1.GroupVersion.Group)
+ 	}

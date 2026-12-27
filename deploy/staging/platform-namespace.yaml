@@ -1,0 +1,170 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: apislice-system
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: staging-system
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: app-system
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: team-alpha
+  labels:
+    staging.example.io/workload-namespace: "true"
+    apislice.sh05.dev/main-tenant: "true"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: team-beta
+  labels:
+    staging.example.io/workload-namespace: "true"
+    apislice.sh05.dev/main-tenant: "true"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: apislice-routing-label-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["namespaces"]
+  variables:
+    - name: isPlatformAdmin
+      expression: >-
+        ('system:masters' in request.userInfo.groups) ||
+        ('kubeadm:cluster-admins' in request.userInfo.groups) ||
+        (request.userInfo.username == 'system:serviceaccount:apislice-system:apislice-platform')
+    - name: isPreviewController
+      expression: >-
+        request.userInfo.username.matches('^system:serviceaccount:as-[a-z0-9-]+-system:app-operator$')
+    - name: hasPreviewLabel
+      expression: >-
+        has(object.metadata.labels) && 'apislice.sh05.dev/preview-id' in object.metadata.labels
+    - name: hadPreviewLabel
+      expression: >-
+        oldObject != null && has(oldObject.metadata.labels) && 'apislice.sh05.dev/preview-id' in oldObject.metadata.labels
+    - name: labelChanged
+      expression: >-
+        (variables.hasPreviewLabel != variables.hadPreviewLabel) ||
+        (variables.hasPreviewLabel && variables.hadPreviewLabel && object.metadata.labels['apislice.sh05.dev/preview-id'] != oldObject.metadata.labels['apislice.sh05.dev/preview-id'])
+  validations:
+    - expression: >-
+        variables.isPlatformAdmin ||
+        !variables.labelChanged ||
+        (variables.isPreviewController &&
+         object.metadata.name.startsWith(request.userInfo.username.split(':')[2].substring(0, size(request.userInfo.username.split(':')[2]) - 6)) &&
+         object.metadata.name != request.userInfo.username.split(':')[2] &&
+         variables.hasPreviewLabel &&
+         object.metadata.labels['apislice.sh05.dev/preview-id'] == request.userInfo.username.split(':')[2].substring(3, size(request.userInfo.username.split(':')[2]) - 7) &&
+         has(object.metadata.labels) &&
+         'apislice.sh05.dev/created-by' in object.metadata.labels &&
+         object.metadata.labels['apislice.sh05.dev/created-by'] == 'preview-controller')
+      message: "only the apislice platform (or a preview controller creating its own prefixed runtime namespace) may set or modify label apislice.sh05.dev/preview-id"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: apislice-routing-label-guard
+spec:
+  policyName: apislice-routing-label-guard
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: apislice-namespace-fencing
+spec:
+  failurePolicy: Fail
+  matchConditions:
+    - name: is-preview-slice-sa
+      expression: "request.userInfo.username.matches('^system:serviceaccount:as-[a-z0-9-]+-system:.*$')"
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["namespaces"]
+  variables:
+    - name: saNS
+      expression: "request.userInfo.username.split(':')[2]"
+    - name: prefix
+      expression: "variables.saNS.substring(0, size(variables.saNS) - 6)"
+    - name: previewID
+      expression: "variables.saNS.substring(3, size(variables.saNS) - 7)"
+    - name: targetNS
+      expression: "request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name"
+  validations:
+    - expression: "variables.targetNS.startsWith(variables.prefix) && variables.targetNS != variables.saNS"
+      message: "preview controller may only manage namespaces matching its own as-<id>- prefix (excluding its system namespace)"
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (has(object.metadata.labels) &&
+         'apislice.sh05.dev/preview-id' in object.metadata.labels &&
+         object.metadata.labels['apislice.sh05.dev/preview-id'] == variables.previewID &&
+         'apislice.sh05.dev/created-by' in object.metadata.labels &&
+         object.metadata.labels['apislice.sh05.dev/created-by'] == 'preview-controller')
+      message: "preview controller-managed namespaces must carry apislice.sh05.dev/preview-id=<id> and apislice.sh05.dev/created-by=preview-controller"
+    - expression: >-
+        request.operation == 'CREATE' ||
+        (oldObject != null &&
+         has(oldObject.metadata.labels) &&
+         'apislice.sh05.dev/created-by' in oldObject.metadata.labels &&
+         oldObject.metadata.labels['apislice.sh05.dev/created-by'] == 'preview-controller')
+      message: "preview controller may only update or delete runtime namespaces it created (apislice.sh05.dev/created-by=preview-controller)"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: apislice-namespace-fencing
+spec:
+  policyName: apislice-namespace-fencing
+  validationActions: ["Deny"]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: apislice-workload-fencing
+spec:
+  failurePolicy: Fail
+  matchConditions:
+    - name: is-preview-slice-sa
+      expression: "request.userInfo.username.matches('^system:serviceaccount:as-[a-z0-9-]+-system:.*$')"
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["deployments"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["services", "configmaps", "resourcequotas"]
+  variables:
+    - name: saNS
+      expression: "request.userInfo.username.split(':')[2]"
+    - name: prefix
+      expression: "variables.saNS.substring(0, size(variables.saNS) - 6)"
+  validations:
+    - expression: "request.namespace.startsWith(variables.prefix)"
+      message: "preview controller may only mutate workload resources inside its own as-<id>-* namespaces"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: apislice-workload-fencing
+spec:
+  policyName: apislice-workload-fencing
+  validationActions: ["Deny"]

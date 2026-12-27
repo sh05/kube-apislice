@@ -1,0 +1,4 @@
+FROM scratch
+COPY staging-policy-controller /staging-policy-controller
+USER 65532:65532
+ENTRYPOINT ["/staging-policy-controller"]

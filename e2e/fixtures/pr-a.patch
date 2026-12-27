@@ -1,0 +1,23 @@
+--- a/api/v1alpha1/appworkload_types.go	2026-12-28 04:18:58
++++ b/api/v1alpha1/appworkload_types.go	2026-12-28 04:18:58
+@@ -13,7 +13,7 @@
+ 	// Replicas is the desired number of pods.
+ 	// +kubebuilder:default=1
+ 	// +kubebuilder:validation:Minimum=1
+-	// +kubebuilder:validation:Maximum=10
++	// +kubebuilder:validation:Maximum=3
+ 	Replicas *int32 `json:"replicas,omitempty"`
+ 
+ 	// Port is the service and container port.
+--- a/internal/webhook/appworkload_webhook.go	2026-12-28 04:18:58
++++ b/internal/webhook/appworkload_webhook.go	2026-12-28 04:18:58
+@@ -27,6 +27,9 @@
+ 	if obj.Spec.Port == 22 {
+ 		return nil, fmt.Errorf("[handler=%s group=%s] port 22 is forbidden", v.HandlerID, workloadsv1alpha1.GroupVersion.Group)
+ 	}
++	if obj.Spec.Port > 0 && obj.Spec.Port < 1024 {
++		return nil, fmt.Errorf("[handler=%s group=%s] privileged ports (<1024) are forbidden in PR-A", v.HandlerID, workloadsv1alpha1.GroupVersion.Group)
++	}
+ 	return nil, nil
+ }
+ 
