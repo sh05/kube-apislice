@@ -1,0 +1,150 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build release binaries and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          LDFLAGS="-s -w -X github.com/sh05/kube-apislice/internal/version.Version=${GITHUB_REF_NAME} -X github.com/sh05/kube-apislice/internal/version.Commit=${GITHUB_SHA} -X github.com/sh05/kube-apislice/internal/version.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "dist/apislice-linux-${arch}" ./cmd/apislice
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "dist/apislice-operator-linux-${arch}" ./cmd/apislice-operator
+            CGO_ENABLED=0 GOOS=darwin GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "dist/apislice-darwin-${arch}" ./cmd/apislice
+          done
+          (cd dist && sha256sum apislice-* > checksums.txt)
+
+      - name: Prepare image build contexts
+        run: |
+          set -euo pipefail
+          mkdir -p .release-ctx/bin .release-op-ctx/bin
+          for arch in amd64 arm64; do
+            cp "dist/apislice-linux-${arch}" ".release-ctx/bin/apislice-${arch}"
+            cp "dist/apislice-operator-linux-${arch}" ".release-op-ctx/bin/apislice-operator-${arch}"
+          done
+
+      - name: Build local apislice image for vulnerability scan
+        uses: docker/build-push-action@v6
+        with:
+          context: .release-ctx
+          file: deploy/platform/Dockerfile.apislice
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+
+      - name: Scan apislice image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+          severity: "HIGH,CRITICAL"
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Build local apislice-operator image for vulnerability scan
+        uses: docker/build-push-action@v6
+        with:
+          context: .release-op-ctx
+          file: deploy/operator/Dockerfile.operator
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ghcr.io/${{ github.repository }}-operator:${{ github.ref_name }}
+
+      - name: Scan apislice-operator image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ghcr.io/${{ github.repository }}-operator:${{ github.ref_name }}
+          severity: "HIGH,CRITICAL"
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Build and push apislice image
+        id: push-cli
+        uses: docker/build-push-action@v6
+        with:
+          context: .release-ctx
+          file: deploy/platform/Dockerfile.apislice
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}:latest
+
+      - name: Build and push apislice-operator image
+        id: push-operator
+        uses: docker/build-push-action@v6
+        with:
+          context: .release-op-ctx
+          file: deploy/operator/Dockerfile.operator
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: |
+            ghcr.io/${{ github.repository }}-operator:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}-operator:latest
+
+      - name: Attest release binaries
+        uses: actions/attest@v4
+        with:
+          subject-path: "dist/apislice-*"
+
+      - name: Attest apislice container image
+        uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.push-cli.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest apislice-operator container image
+        uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/${{ github.repository }}-operator
+          subject-digest: ${{ steps.push-operator.outputs.digest }}
+          push-to-registry: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*

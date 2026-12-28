@@ -1,0 +1,187 @@
+# Onboarding an Existing Operator to `kube-apislice`
+
+This guide walks through enabling isolated PR preview slices for an existing Kubebuilder / Operator SDK project in about 5 minutes.
+
+> **日本語サマリー**: 既存の Kubebuilder / Operator SDK プロジェクトへ `apislice.yaml`・Kustomize overlay・label sharding ガード・`apislice doctor`・GitHub Actions 再利用ワークフロー（または `PreviewSlice` Operator モード）を最小手順で導入するためのガイドです。
+
+---
+
+## 1. Prerequisites
+
+- Go `1.27` (or `GOTOOLCHAIN=auto` to pull the patched toolchain automatically)
+- `kustomize` v5+ (or `kubectl kustomize`)
+- `controller-gen` v0.23+ (required for `--mode=group` API rewriting)
+- Shared multi-tenant Kubernetes cluster with the 4 platform `ValidatingAdmissionPolicy` rules installed:
+
+```bash
+kubectl apply -k github.com/sh05/kube-apislice/deploy/staging?ref=v0.1.0
+```
+
+> **Tip**: Never test against production clusters. Always pass explicit `--kubeconfig` and `--context` flags.
+
+---
+
+## 2. Generate `apislice.yaml` with `apislice init` (or Write Manually)
+
+> **日本語**: `apislice init --source .` を実行すると、`config/crd/bases`・Kustomize 設定・API Group を参照する Go ファイルを自動検出して JSON Schema コメント付きの `apislice.yaml` を生成できます。
+
+```bash
+# Preview generated contract on stdout, or write ./apislice.yaml directly
+apislice init --source . --out -
+apislice init --source .
+```
+
+Example generated contract:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/sh05/kube-apislice/main/schemas/apislice.schema.json
+apiVersion: apislice.sh05.dev/v1alpha1
+kind: SliceConfig
+name: my-operator
+baseGroup: widgets.example.io
+
+crds:
+  - kind: Widget
+    plural: widgets
+    versions:
+      - v1alpha1
+    storageVersion: v1alpha1
+    probeSpec:
+      replicas: 1
+      image: example.local/demo-app:v1
+
+# Optional: customize Kubernetes object names generated inside as-<id>-system
+operator:
+  serviceAccountName: my-operator
+  deploymentName: my-operator
+  webhookServiceName: my-operator-webhook
+  webhookTLSSecretName: my-operator-webhook-tls
+
+# Optional: extra non-forbidden RBAC resources needed by your controller
+# (never overrides forbidden groups, baseGroup in group mode, secrets, or '*')
+extraAllowedResources: []
+
+kustomize:
+  overlay: config/apislice
+  crdBasesDir: config/crd/bases
+  rbacFile: config/rbac/role.yaml
+  webhookFile: config/webhook/manifests.yaml
+  samplesDir: config/samples
+
+goReferenceFiles:
+  - api/v1alpha1/groupversion_info.go
+  - internal/webhook/widget_webhook.go
+
+manifestDirs:
+  - config/crd/bases
+  - config/rbac
+  - config/webhook
+  - config/samples
+
+apiDiffPaths:
+  - api/
+  - config/crd/
+```
+
+For multi-version CRDs with conversion webhooks, list all versions, set `storageVersion` to the hub version, set `conversion: true`, and optionally define `versionProbeSpecs` per API version.
+
+---
+
+## 3. Add a Shard Guard (`--mode=shard` / `--mode=auto`)
+
+> **日本語**: CRD に差分がない PR を最軽量な共有 CRD モード（`shard`）で動かすには、`main` コントローラーが `apislice.sh05.dev/preview-id` ラベル付き CR および `as-*` 配下 CR を除外し、PR スライス側が自身の `preview-id` かつ `as-<id>-*` 配下のみを Reconcile するガードを入れます。
+
+```go
+func ShouldReconcileCR(previewID, managedPrefix, crNamespace string, crLabels map[string]string) bool {
+    labelID := crLabels["apislice.sh05.dev/preview-id"]
+    if previewID == "" || previewID == "main" {
+        return labelID == "" && !strings.HasPrefix(crNamespace, "as-")
+    }
+    return labelID == previewID && strings.HasPrefix(crNamespace, managedPrefix)
+}
+```
+
+See [`examples/app-operator/internal/controller/shard.go`](../examples/app-operator/internal/controller/shard.go) for the complete reference implementation and unit tests.
+
+---
+
+## 4. Validate Prerequisites with `apislice doctor`
+
+> **日本語**: いきなりクラスタに適用する前に、`apislice doctor`（オフライン／クラスタ指定両対応）で設定とツール・VAP 導入状況を確認します。
+
+```bash
+# Offline check (contract + local tools)
+apislice doctor --source .
+
+# Full check including cluster connectivity and the 4 platform VAPs
+apislice doctor --source . \
+  --kubeconfig /path/to/staging-kubeconfig.yaml \
+  --context staging-ctx
+```
+
+Expected result: `apislice doctor: OK` (missing `apislice-operator` is reported as `WARN` in CLI-only mode).
+
+---
+
+## 5. Wire Up CI (Direct CLI or Zero-Privilege Operator Mode)
+
+> **日本語**: 通常の CI 連携は再利用可能ワークフロー `.github/workflows/apislice-preview.yaml` を使います。CI にクラスタ管理権限を渡したくない場合は、`PreviewSlice` Operator モード（`deploy/operator` + `render --emit-cr`）を利用してください。
+
+### Option A: Reusable GitHub Actions Workflow
+
+```yaml
+jobs:
+  preview-up:
+    if: github.event.action != 'closed'
+    uses: sh05/kube-apislice/.github/workflows/apislice-preview.yaml@main
+    with:
+      action: apply
+      preview-id: pr-${{ github.event.number }}
+      source-dir: .
+      image: ghcr.io/org/my-operator:pr-${{ github.event.number }}
+      mode: auto
+      base-ref: origin/main
+      ttl: 24h
+    secrets:
+      KUBECONFIG_B64: ${{ secrets.STAGING_KUBECONFIG_B64 }}
+
+  preview-down:
+    if: github.event.action == 'closed'
+    uses: sh05/kube-apislice/.github/workflows/apislice-preview.yaml@main
+    with:
+      action: delete
+      preview-id: pr-${{ github.event.number }}
+    secrets:
+      KUBECONFIG_B64: ${{ secrets.STAGING_KUBECONFIG_B64 }}
+```
+
+### Option B: GitOps / Platform Operator Mode (`PreviewSlice` CRD)
+
+Install the operator once as platform admin (via Helm Chart or Kustomize):
+
+```bash
+# Helm Chart (supports operator.leaderElect=true and operator.serviceMonitor.enabled=true)
+helm upgrade --install kube-apislice ./charts/kube-apislice \
+  --namespace apislice-system --create-namespace
+
+# Or Kustomize bundles
+kubectl apply -k github.com/sh05/kube-apislice/deploy/operator?ref=v0.1.0
+kubectl apply -k github.com/sh05/kube-apislice/deploy/platform?ref=v0.1.0
+```
+
+Submit slices from CI using a low-privilege ServiceAccount (`apislice-ci-submitter`, scoped solely to `previewslices` and `configmaps` in `apislice-system`):
+
+```bash
+apislice render --id pr-123 --mode auto --source . --emit-cr --out .tmp/op-render
+kubectl -n apislice-system apply -f .tmp/op-render/previewslice.yaml
+```
+
+The operator re-validates guardrails in-cluster before creating any resources, mints and rotates TLS secrets internally, enforces TTL expiration, and automatically retries `DeleteStalled` teardown until all CRs and runtime namespaces are gone.
+
+---
+
+## 6. Day-2 Operations Checklist
+
+- **Garbage collection**: `deploy/platform/gc-cronjob.yaml` reclaims expired or `DeleteStalled` slices on schedule and supports `--metrics-file` (Prometheus textfile collector) and `--webhook-url` alerts.
+- **Metrics**: `apislice-operator` exposes Prometheus metrics on `:8080/metrics`, including `apislice_operator_reconcile_total`, `apislice_operator_guardrail_rejections_total`, `apislice_operator_slice_phase`, and `apislice_operator_cert_expiry_timestamp_seconds`.
+- **Dry-run rendering**: Run `apislice render --id pr-test --source . --out .tmp/render` locally to inspect rewritten API groups, audit reports (`diff-audit.json`, `residual-audit.json`), and generated manifests before touching any cluster.

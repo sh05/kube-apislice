@@ -1,0 +1,245 @@
+name: apislice-preview
+
+on:
+  workflow_call:
+    inputs:
+      action:
+        description: "Lifecycle action: apply or delete"
+        required: true
+        type: string
+      preview-id:
+        description: "Slice ID (DNS-1123 label, 1..20 chars)"
+        required: true
+        type: string
+      source-dir:
+        description: "Path to operator directory containing apislice.yaml"
+        required: false
+        type: string
+        default: examples/app-operator
+      image:
+        description: "Pre-built operator container image tag"
+        required: false
+        type: string
+        default: ""
+      mode:
+        description: "Slice mode: auto, group, or shard"
+        required: false
+        type: string
+        default: auto
+      base-ref:
+        description: "Git base ref used by --mode=auto to detect API/CRD diffs"
+        required: false
+        type: string
+        default: origin/main
+      tenant-namespaces:
+        description: "Comma-separated logical tenant namespace names"
+        required: false
+        type: string
+        default: team-alpha,team-beta
+      ttl:
+        description: "Optional TTL duration stored in PreviewRecord (e.g. 24h)"
+        required: false
+        type: string
+        default: 24h
+      wait-timeout:
+        description: "Timeout for apislice wait"
+        required: false
+        type: string
+        default: 180s
+      delete-timeout:
+        description: "Timeout for apislice delete"
+        required: false
+        type: string
+        default: 120s
+      skip-build:
+        description: "Skip image build inside apislice apply"
+        required: false
+        type: boolean
+        default: true
+      kube-context:
+        description: "Explicit kubeconfig context name"
+        required: false
+        type: string
+        default: ""
+      post-comment:
+        description: "Upsert sticky status comment on the PR"
+        required: false
+        type: boolean
+        default: true
+      go-version:
+        description: "Go toolchain version"
+        required: false
+        type: string
+        default: "1.27"
+    secrets:
+      KUBECONFIG_B64:
+        description: "Base64-encoded kubeconfig for the shared staging cluster"
+        required: true
+    outputs:
+      preview-id:
+        description: "Resolved slice ID"
+        value: ${{ jobs.preview.outputs.preview-id }}
+      mode:
+        description: "Resolved slice mode (group or shard)"
+        value: ${{ jobs.preview.outputs.mode }}
+      target-group:
+        description: "Effective API group"
+        value: ${{ jobs.preview.outputs.target-group }}
+      system-namespace:
+        description: "Slice control-plane namespace"
+        value: ${{ jobs.preview.outputs.system-namespace }}
+      applyset-id:
+        description: "KEP-3659 ApplySet ID"
+        value: ${{ jobs.preview.outputs.applyset-id }}
+
+permissions: {}
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      preview-id: ${{ steps.meta.outputs.preview-id }}
+      mode: ${{ steps.meta.outputs.mode }}
+      target-group: ${{ steps.meta.outputs.target-group }}
+      system-namespace: ${{ steps.meta.outputs.system-namespace }}
+      applyset-id: ${{ steps.meta.outputs.applyset-id }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ inputs.go-version }}
+
+      - name: Build apislice CLI and install controller-gen
+        run: |
+          make tools build
+
+      - name: Write isolated kubeconfig
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          printf '%s' "$KUBECONFIG_B64" | base64 --decode > "${RUNNER_TEMP}/apislice-kubeconfig.yaml"
+          chmod 600 "${RUNNER_TEMP}/apislice-kubeconfig.yaml"
+
+      - name: Apply and wait for slice
+        if: inputs.action == 'apply'
+        env:
+          PREVIEW_ID: ${{ inputs.preview-id }}
+          SOURCE_DIR: ${{ inputs.source-dir }}
+          IMAGE: ${{ inputs.image }}
+          MODE: ${{ inputs.mode }}
+          BASE_REF: ${{ inputs.base-ref }}
+          TENANTS: ${{ inputs.tenant-namespaces }}
+          TTL: ${{ inputs.ttl }}
+          WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
+          SKIP_BUILD: ${{ inputs.skip-build }}
+          KUBE_CONTEXT: ${{ inputs.kube-context }}
+        run: |
+          KCFG="${RUNNER_TEMP}/apislice-kubeconfig.yaml"
+          CTX_ARGS=()
+          if [ -n "$KUBE_CONTEXT" ]; then
+            CTX_ARGS+=(--context "$KUBE_CONTEXT")
+          fi
+          BUILD_ARGS=()
+          if [ "$SKIP_BUILD" = "true" ]; then
+            BUILD_ARGS+=(--skip-build)
+          fi
+          IMG_ARGS=()
+          if [ -n "$IMAGE" ]; then
+            IMG_ARGS+=(--image "$IMAGE")
+          fi
+          ./bin/apislice apply \
+            --id "$PREVIEW_ID" \
+            --source "$SOURCE_DIR" \
+            --mode "$MODE" \
+            --base-ref "$BASE_REF" \
+            --tenant-namespaces "$TENANTS" \
+            --ttl "$TTL" \
+            --controller-gen ./bin/controller-gen \
+            --kubeconfig "$KCFG" \
+            "${CTX_ARGS[@]}" \
+            "${BUILD_ARGS[@]}" \
+            "${IMG_ARGS[@]}"
+          ./bin/apislice wait \
+            --id "$PREVIEW_ID" \
+            --timeout "$WAIT_TIMEOUT" \
+            --kubeconfig "$KCFG" \
+            "${CTX_ARGS[@]}"
+
+      - name: Export status outputs and Markdown summary
+        id: meta
+        if: always() && inputs.action == 'apply'
+        env:
+          PREVIEW_ID: ${{ inputs.preview-id }}
+          KUBE_CONTEXT: ${{ inputs.kube-context }}
+        run: |
+          KCFG="${RUNNER_TEMP}/apislice-kubeconfig.yaml"
+          CTX_ARGS=()
+          if [ -n "$KUBE_CONTEXT" ]; then
+            CTX_ARGS+=(--context "$KUBE_CONTEXT")
+          fi
+          if ./bin/apislice status --id "$PREVIEW_ID" --json --kubeconfig "$KCFG" "${CTX_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.json"; then
+            jq -r '
+              "preview-id=" + .record.previewID,
+              "mode=" + (.record.mode // "group"),
+              "target-group=" + .record.targetGroup,
+              "system-namespace=" + .record.systemNamespace,
+              "applyset-id=" + .record.applySetID
+            ' "${RUNNER_TEMP}/apislice-status.json" >> "$GITHUB_OUTPUT"
+          fi
+          if ./bin/apislice status --id "$PREVIEW_ID" --markdown --kubeconfig "$KCFG" "${CTX_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.md"; then
+            cat "${RUNNER_TEMP}/apislice-status.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upsert sticky PR comment
+        if: always() && inputs.action == 'apply' && inputs.post-comment && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          PREVIEW_ID: ${{ inputs.preview-id }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = `${process.env.RUNNER_TEMP}/apislice-status.md`;
+            if (!fs.existsSync(path)) return;
+            const body = fs.readFileSync(path, 'utf8');
+            const marker = `<!-- apislice-status:${process.env.PREVIEW_ID} -->`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+      - name: Delete slice
+        if: inputs.action == 'delete'
+        env:
+          PREVIEW_ID: ${{ inputs.preview-id }}
+          DELETE_TIMEOUT: ${{ inputs.delete-timeout }}
+          KUBE_CONTEXT: ${{ inputs.kube-context }}
+        run: |
+          KCFG="${RUNNER_TEMP}/apislice-kubeconfig.yaml"
+          CTX_ARGS=()
+          if [ -n "$KUBE_CONTEXT" ]; then
+            CTX_ARGS+=(--context "$KUBE_CONTEXT")
+          fi
+          ./bin/apislice delete \
+            --id "$PREVIEW_ID" \
+            --timeout "$DELETE_TIMEOUT" \
+            --json \
+            --kubeconfig "$KCFG" \
+            "${CTX_ARGS[@]}"
+
+      - name: Cleanup isolated kubeconfig
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/apislice-kubeconfig.yaml"

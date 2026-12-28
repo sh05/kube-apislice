@@ -1,0 +1,50 @@
+name: Bug Report
+description: バグ・予期しない挙動を報告します（セキュリティ脆弱性は SECURITY.md の非公開窓口へ）
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        セキュリティ上の問題（RBAC/VAP バイパス等）は公開 Issue ではなく [SECURITY.md](../../blob/main/SECURITY.md) から非公開で報告してください。
+  - type: input
+    id: apislice-version
+    attributes:
+      label: apislice version
+      description: "`apislice version`（または `apislice-operator -version`）の出力を貼り付けてください。"
+      placeholder: "v0.1.0 (commit=... date=... go=go1.27.5)"
+    validations:
+      required: true
+  - type: input
+    id: k8s-version
+    attributes:
+      label: Kubernetes / kind version
+      placeholder: "Kubernetes v1.37.0 (kind v0.33.0)"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Slice mode
+      options:
+        - group
+        - shard
+        - auto
+        - operator (PreviewSlice CRD)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 再現手順 (Reproduction steps)
+      description: 実行したコマンドや `apislice.yaml` の構成を可能な範囲で記載してください。
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: "`apislice status --json` / `DeleteStalled` / ログ出力"
+      description: "`DeleteStalled` の場合は `stallDiagnostics` を含めてください。"
+      render: json
+    validations:
+      required: false

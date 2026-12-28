@@ -1,0 +1,41 @@
+# Scoped Trivy suppressions for intentionally required platform RBAC rules
+# and the Kustomize strategic merge patch whose base Deployment enforces full securityContext.
+misconfigurations:
+  - id: KSV-0041
+    paths:
+      - deploy/operator/manager.yaml
+      - deploy/platform/gc-cronjob.yaml
+      - charts/kube-apislice/templates/operator.yaml
+      - charts/kube-apislice/templates/gc-cronjob.yaml
+    statement: "Platform operator and GC CronJob mint/delete slice-owned webhook TLS secrets; deletions are fenced by apislice-platform-gc-guard VAP."
+  - id: KSV-0046
+    paths:
+      - deploy/operator/manager.yaml
+      - deploy/platform/gc-cronjob.yaml
+      - charts/kube-apislice/templates/operator.yaml
+      - charts/kube-apislice/templates/gc-cronjob.yaml
+    statement: "Dynamic CR DryRun probes and ordered teardown span arbitrary isolated PR API groups; deletions are fenced by apislice-platform-gc-guard VAP."
+  - id: KSV-0056
+    paths:
+      - deploy/operator/manager.yaml
+      - deploy/platform/gc-cronjob.yaml
+      - deploy/staging/staging-policy-controller.yaml
+      - charts/kube-apislice/templates/operator.yaml
+      - charts/kube-apislice/templates/gc-cronjob.yaml
+      - examples/app-operator/config/rbac/role.yaml
+    statement: "Platform reconciles/deletes slice-owned Services, staging-policy-controller manages NetworkPolicies, and example app-operator is fenced to as-<id>-* namespaces by VAP."
+  - id: KSV-0114
+    paths:
+      - deploy/operator/manager.yaml
+      - deploy/platform/gc-cronjob.yaml
+      - charts/kube-apislice/templates/operator.yaml
+      - charts/kube-apislice/templates/gc-cronjob.yaml
+    statement: "Platform manages slice-owned Validating/MutatingWebhookConfigurations; deletions are fenced by apislice-platform-gc-guard VAP."
+  - id: KSV-0014
+    paths:
+      - examples/app-operator/config/apislice/manager_patch.yaml
+    statement: "Strategic merge patch only; base examples/app-operator/config/manager/manager.yaml sets readOnlyRootFilesystem=true."
+  - id: KSV-0118
+    paths:
+      - examples/app-operator/config/apislice/manager_patch.yaml
+    statement: "Strategic merge patch only; base examples/app-operator/config/manager/manager.yaml sets non-root, drop ALL capabilities, and RuntimeDefault seccompProfile."

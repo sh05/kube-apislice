@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Reporting)
+    url: https://github.com/sh05/kube-apislice/security/advisories/new
+    about: 脆弱性は公開 Issue ではなく、GitHub Private Vulnerability Reporting から非公開でご連絡ください。
