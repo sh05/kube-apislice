@@ -14,7 +14,7 @@ Security fixes are provided for the latest minor release line and the `main` bra
 
 Please **do not** report security vulnerabilities through public GitHub issues, pull requests, or discussions.
 
-Use **GitHub Private Vulnerability Reporting** (Security tab -> Advisories -> Report a vulnerability) to disclose issues privately. Include:
+Use **[GitHub Private Vulnerability Reporting](https://github.com/sh05/kube-apislice/security/advisories/new)** ([Security Advisories](https://github.com/sh05/kube-apislice/security/advisories) -> Report a vulnerability) to disclose issues privately. Include:
 
 - Affected component(s) and version/commit
 - Reproduction steps or proof of concept
