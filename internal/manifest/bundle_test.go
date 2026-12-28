@@ -75,6 +75,10 @@ func TestBuildBundleMultiTenantAndApplySet(t *testing.T) {
 	if bundle.Deployment.Spec.Template.Annotations["apislice.example.io/kustomize-overlay"] != "config/apislice" {
 		t.Errorf("expected kustomize overlay annotation on Deployment, got %v", bundle.Deployment.Spec.Template.Annotations)
 	}
+	sc := bundle.Deployment.Spec.Template.Spec.Containers[0].SecurityContext
+	if sc == nil || sc.Capabilities == nil || len(sc.Capabilities.Drop) != 1 || sc.Capabilities.Drop[0] != "ALL" {
+		t.Errorf("expected Deployment container capabilities.drop=[ALL], got %+v", sc)
+	}
 	if len(bundle.ValidatingWebhook.Webhooks) != 2 {
 		t.Fatalf("expected 2 validating webhooks, got %d", len(bundle.ValidatingWebhook.Webhooks))
 	}

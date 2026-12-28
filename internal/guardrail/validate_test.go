@@ -490,3 +490,100 @@ func TestValidateBundleCertManagerMode(t *testing.T) {
 		assertViolation(t, ValidateBundle(&b, opts), config.AnnotationCertManagerInjectCA)
 	})
 }
+
+func TestValidateBundleWorkloadRejections(t *testing.T) {
+	base := buildValidTestBundle(t)
+	opts := ValidateOptions{
+		BaseGroup:   "workloads.example.io",
+		TargetGroup: "pr-a.workloads.example.io",
+		PreviewID:   "pr-a",
+		Plurals:     []string{"appworkloads", "approutes"},
+		Mode:        config.ModeGroup,
+	}
+
+	t.Run("ServiceAccount wrong namespace and name", func(t *testing.T) {
+		b := *base
+		sa := base.ServiceAccount.DeepCopy()
+		sa.Namespace = "other-ns"
+		sa.Name = "wrong-sa"
+		b.ServiceAccount = sa
+		err := ValidateBundle(&b, opts)
+		assertViolation(t, err, "ServiceAccount/wrong-sa namespace")
+		assertViolation(t, err, "ServiceAccount name")
+	})
+
+	t.Run("Service wrong name and missing label", func(t *testing.T) {
+		b := *base
+		svc := base.Service.DeepCopy()
+		svc.Name = "wrong-svc"
+		delete(svc.Labels, config.LabelPreviewID)
+		b.Service = svc
+		err := ValidateBundle(&b, opts)
+		assertViolation(t, err, "Service name")
+		assertViolation(t, err, "missing label")
+	})
+
+	t.Run("Deployment hostNetwork, hostPID, hostIPC, shareProcessNamespace", func(t *testing.T) {
+		b := *base
+		dep := base.Deployment.DeepCopy()
+		share := true
+		dep.Spec.Template.Spec.HostNetwork = true
+		dep.Spec.Template.Spec.HostPID = true
+		dep.Spec.Template.Spec.HostIPC = true
+		dep.Spec.Template.Spec.ShareProcessNamespace = &share
+		b.Deployment = dep
+		err := ValidateBundle(&b, opts)
+		assertViolation(t, err, "hostNetwork")
+		assertViolation(t, err, "hostPID")
+		assertViolation(t, err, "hostIPC")
+		assertViolation(t, err, "shareProcessNamespace")
+	})
+
+	t.Run("Deployment initContainers and extra sidecar rejected", func(t *testing.T) {
+		b := *base
+		dep := base.Deployment.DeepCopy()
+		dep.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: "init", Image: "busybox"}}
+		dep.Spec.Template.Spec.Containers = append(dep.Spec.Template.Spec.Containers, corev1.Container{Name: "sidecar", Image: "busybox"})
+		b.Deployment = dep
+		err := ValidateBundle(&b, opts)
+		assertViolation(t, err, "initContainers")
+		assertViolation(t, err, "exactly 1 container")
+	})
+
+	t.Run("Deployment hostPath and arbitrary Secret volume rejected", func(t *testing.T) {
+		b := *base
+		dep := base.Deployment.DeepCopy()
+		dep.Spec.Template.Spec.Volumes = append(dep.Spec.Template.Spec.Volumes,
+			corev1.Volume{Name: "hp", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/run/docker.sock"}}},
+			corev1.Volume{Name: "arb-sec", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "cluster-admin-token"}}},
+		)
+		b.Deployment = dep
+		err := ValidateBundle(&b, opts)
+		assertViolation(t, err, "hostPath")
+		assertViolation(t, err, "cluster-admin-token")
+	})
+
+	t.Run("Deployment privileged and missing capabilities.drop ALL rejected", func(t *testing.T) {
+		b := *base
+		dep := base.Deployment.DeepCopy()
+		priv := true
+		dep.Spec.Template.Spec.Containers[0].SecurityContext.Privileged = &priv
+		dep.Spec.Template.Spec.Containers[0].SecurityContext.Capabilities = &corev1.Capabilities{Add: []corev1.Capability{"NET_ADMIN"}}
+		b.Deployment = dep
+		err := ValidateBundle(&b, opts)
+		assertViolation(t, err, "privileged=true")
+		assertViolation(t, err, "capabilities.drop")
+		assertViolation(t, err, "capabilities.add")
+	})
+
+	t.Run("Deployment wrong serviceAccountName and namespace rejected", func(t *testing.T) {
+		b := *base
+		dep := base.Deployment.DeepCopy()
+		dep.Namespace = "app-system"
+		dep.Spec.Template.Spec.ServiceAccountName = "default"
+		b.Deployment = dep
+		err := ValidateBundle(&b, opts)
+		assertViolation(t, err, "namespace")
+		assertViolation(t, err, "serviceAccountName")
+	})
+}

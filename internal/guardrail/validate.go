@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -41,6 +42,8 @@ type ValidateOptions struct {
 	PreviewID             string
 	Plurals               []string
 	Mode                  config.SliceMode
+	ServiceAccountName    string
+	DeploymentName        string
 	WebhookServiceName    string
 	WebhookTLSSecretName  string
 	CertManagerEnabled    bool
@@ -52,6 +55,7 @@ type ValidateOptions struct {
 // - Group mode: CRD group isolation, conversion webhook confinement, baseGroup forbidden in RBAC/webhooks
 // - Shard mode: zero CRDs owned, targetGroup == baseGroup, strict objectSelector + namespaceSelector isolation
 // - ClusterRole strict allowlist (forbids CRD/webhook/RBAC/secrets/wildcards)
+// - ServiceAccount, Service, and Deployment Pod Security restricted hardening
 func ValidateBundle(bundle *manifest.Bundle, opts ValidateOptions) error {
 	var violations []string
 	add := func(format string, args ...any) {
@@ -88,6 +92,14 @@ func ValidateBundle(bundle *manifest.Bundle, opts ValidateOptions) error {
 
 	systemNS := config.SystemNamespace(opts.PreviewID)
 	prefix := config.NamespacePrefix(opts.PreviewID)
+	opSA := opts.ServiceAccountName
+	if opSA == "" {
+		opSA = config.OperatorServiceAccountName
+	}
+	opDep := opts.DeploymentName
+	if opDep == "" {
+		opDep = config.OperatorDeploymentName
+	}
 	webhookSvc := opts.WebhookServiceName
 	if webhookSvc == "" {
 		webhookSvc = config.WebhookServiceName
@@ -101,6 +113,7 @@ func ValidateBundle(bundle *manifest.Bundle, opts ValidateOptions) error {
 	validateTLS(bundle, opts, systemNS, webhookSvc, tlsSecretName, add)
 	validateCRDs(bundle.CRDs, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
 	validateRBAC(bundle.ClusterRole, bundle.ClusterRoleBinding, opts, mode, systemNS, add)
+	validateWorkloadResources(bundle, opts, systemNS, opSA, opDep, webhookSvc, tlsSecretName, add)
 	validateValidatingWebhook(bundle.ValidatingWebhook, opts, mode, systemNS, tlsSecretName, add)
 	if bundle.MutatingWebhook != nil {
 		validateMutatingWebhook(bundle.MutatingWebhook, opts, mode, systemNS, tlsSecretName, add)
@@ -110,6 +123,139 @@ func ValidateBundle(bundle *manifest.Bundle, opts ValidateOptions) error {
 		return &ValidationError{Violations: violations}
 	}
 	return nil
+}
+
+func validateWorkloadResources(
+	bundle *manifest.Bundle,
+	opts ValidateOptions,
+	systemNS, opSA, opDep, webhookSvc, tlsSecretName string,
+	add func(string, ...any),
+) {
+	if bundle.ServiceAccount == nil {
+		add("ServiceAccount is missing")
+	} else {
+		sa := bundle.ServiceAccount
+		if sa.Namespace != systemNS {
+			add("ServiceAccount/%s namespace %q must equal %q", sa.Name, sa.Namespace, systemNS)
+		}
+		if sa.Name != opSA {
+			add("ServiceAccount name %q must equal %q", sa.Name, opSA)
+		}
+		if sa.Labels[config.LabelPreviewID] != opts.PreviewID {
+			add("ServiceAccount/%s missing label %s=%q", sa.Name, config.LabelPreviewID, opts.PreviewID)
+		}
+		if sa.Labels[applyset.LabelPartOf] != bundle.ApplySetID {
+			add("ServiceAccount/%s missing label %s=%q", sa.Name, applyset.LabelPartOf, bundle.ApplySetID)
+		}
+	}
+
+	if bundle.Service == nil {
+		add("Service is missing")
+	} else {
+		svc := bundle.Service
+		if svc.Namespace != systemNS {
+			add("Service/%s namespace %q must equal %q", svc.Name, svc.Namespace, systemNS)
+		}
+		if svc.Name != webhookSvc {
+			add("Service name %q must equal %q", svc.Name, webhookSvc)
+		}
+		if svc.Labels[config.LabelPreviewID] != opts.PreviewID {
+			add("Service/%s missing label %s=%q", svc.Name, config.LabelPreviewID, opts.PreviewID)
+		}
+		if svc.Labels[applyset.LabelPartOf] != bundle.ApplySetID {
+			add("Service/%s missing label %s=%q", svc.Name, applyset.LabelPartOf, bundle.ApplySetID)
+		}
+	}
+
+	if bundle.Deployment == nil {
+		add("Deployment is missing")
+		return
+	}
+	dep := bundle.Deployment
+	owner := "Deployment/" + dep.Name
+	if dep.Namespace != systemNS {
+		add("%s namespace %q must equal %q", owner, dep.Namespace, systemNS)
+	}
+	if dep.Name != opDep {
+		add("Deployment name %q must equal %q", dep.Name, opDep)
+	}
+	if dep.Labels[config.LabelPreviewID] != opts.PreviewID {
+		add("%s missing label %s=%q", owner, config.LabelPreviewID, opts.PreviewID)
+	}
+	if dep.Labels[applyset.LabelPartOf] != bundle.ApplySetID {
+		add("%s missing label %s=%q", owner, applyset.LabelPartOf, bundle.ApplySetID)
+	}
+
+	podSpec := dep.Spec.Template.Spec
+	if podSpec.ServiceAccountName != opSA {
+		add("%s pod spec serviceAccountName %q must equal %q", owner, podSpec.ServiceAccountName, opSA)
+	}
+	if podSpec.HostNetwork {
+		add("%s pod spec hostNetwork is forbidden", owner)
+	}
+	if podSpec.HostPID {
+		add("%s pod spec hostPID is forbidden", owner)
+	}
+	if podSpec.HostIPC {
+		add("%s pod spec hostIPC is forbidden", owner)
+	}
+	if podSpec.ShareProcessNamespace != nil && *podSpec.ShareProcessNamespace {
+		add("%s pod spec shareProcessNamespace is forbidden", owner)
+	}
+	if len(podSpec.InitContainers) > 0 {
+		add("%s pod spec initContainers are forbidden (found %d)", owner, len(podSpec.InitContainers))
+	}
+	if len(podSpec.EphemeralContainers) > 0 {
+		add("%s pod spec ephemeralContainers are forbidden (found %d)", owner, len(podSpec.EphemeralContainers))
+	}
+	if podSpec.SecurityContext == nil {
+		add("%s pod spec securityContext is required", owner)
+	} else {
+		if podSpec.SecurityContext.RunAsNonRoot == nil || !*podSpec.SecurityContext.RunAsNonRoot {
+			add("%s pod spec securityContext.runAsNonRoot must be true", owner)
+		}
+		if podSpec.SecurityContext.SeccompProfile == nil || podSpec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+			add("%s pod spec securityContext.seccompProfile.type must be RuntimeDefault", owner)
+		}
+	}
+
+	if len(podSpec.Containers) != 1 {
+		add("%s pod spec must define exactly 1 container (got %d)", owner, len(podSpec.Containers))
+	} else {
+		c := podSpec.Containers[0]
+		if c.SecurityContext == nil {
+			add("%s container %q securityContext is required", owner, c.Name)
+		} else {
+			sc := c.SecurityContext
+			if sc.Privileged != nil && *sc.Privileged {
+				add("%s container %q privileged=true is forbidden", owner, c.Name)
+			}
+			if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
+				add("%s container %q securityContext.runAsNonRoot must be true", owner, c.Name)
+			}
+			if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+				add("%s container %q securityContext.allowPrivilegeEscalation must be false", owner, c.Name)
+			}
+			if sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
+				add("%s container %q securityContext.readOnlyRootFilesystem must be true", owner, c.Name)
+			}
+			if sc.Capabilities == nil || !slices.Contains(sc.Capabilities.Drop, corev1.Capability("ALL")) {
+				add("%s container %q securityContext.capabilities.drop must contain \"ALL\"", owner, c.Name)
+			}
+			if sc.Capabilities != nil && len(sc.Capabilities.Add) > 0 {
+				add("%s container %q securityContext.capabilities.add is forbidden (got %v)", owner, c.Name, sc.Capabilities.Add)
+			}
+		}
+	}
+
+	for i, v := range podSpec.Volumes {
+		if v.HostPath != nil {
+			add("%s volumes[%d] (%s): hostPath is forbidden", owner, i, v.Name)
+		}
+		if v.Secret != nil && v.Secret.SecretName != tlsSecretName {
+			add("%s volumes[%d] (%s): secret volume %q is forbidden (only %q is allowed)", owner, i, v.Name, v.Secret.SecretName, tlsSecretName)
+		}
+	}
 }
 
 func validateTLS(bundle *manifest.Bundle, opts ValidateOptions, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {

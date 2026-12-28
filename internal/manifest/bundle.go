@@ -1013,6 +1013,9 @@ func normalizeOperatorDeployment(
 		RunAsUser:                &runAsUser,
 		AllowPrivilegeEscalation: &allowPrivilegeEscalation,
 		ReadOnlyRootFilesystem:   &readOnlyRootFS,
+		Capabilities: &corev1.Capabilities{
+			Drop: []corev1.Capability{"ALL"},
+		},
 	}
 	c.VolumeMounts = []corev1.VolumeMount{
 		{
