@@ -5,14 +5,18 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"sigs.k8s.io/yaml"
 )
 
 const (
-	// TargetConfigFileName is the fixed target contract file placed at the root of the workload repo.
-	TargetConfigFileName = "preview-target.yaml"
+	// TargetConfigFileName is the target contract file placed at the root of the workload repo.
+	TargetConfigFileName = "apislice.yaml"
+
+	// LegacyTargetConfigFileName is the deprecated v0 target contract filename kept for backward compatibility.
+	LegacyTargetConfigFileName = "preview-target.yaml"
 
 	// PlatformNamespace stores PreviewRecord / ApplySet parent ConfigMaps for lifecycle tracking.
 	PlatformNamespace = "apislice-system"
@@ -47,10 +51,13 @@ const (
 	// LabelMainTenant marks main's user/tenant namespaces so main's webhook targets only them.
 	LabelMainTenant = "apislice.sh05.dev/main-tenant"
 
+	// LabelShardMode records whether a slice runs in group isolation or shared-CRD label shard mode.
+	LabelShardMode = "apislice.sh05.dev/mode"
+
 	// LabelWorkloadNamespace opts a namespace into shared staging policies and controllers.
 	LabelWorkloadNamespace = "staging.example.io/workload-namespace"
 
-	// WebhookServiceName is the Service name serving a slice's admission webhook.
+	// WebhookServiceName is the Service name serving a slice's admission/conversion webhook.
 	WebhookServiceName = "app-operator-webhook"
 
 	// WebhookTLSSecretName is the Secret name holding a slice's webhook TLS cert and key.
@@ -62,6 +69,29 @@ const (
 	// OperatorDeploymentName is the Deployment name used by the operator.
 	OperatorDeploymentName = "app-operator"
 )
+
+// SliceMode selects between API-group isolation and shared-CRD label sharding.
+type SliceMode string
+
+const (
+	ModeAuto  SliceMode = "auto"
+	ModeGroup SliceMode = "group"
+	ModeShard SliceMode = "shard"
+)
+
+// ParseSliceMode parses and validates a slice mode string.
+func ParseSliceMode(s string) (SliceMode, error) {
+	switch SliceMode(strings.ToLower(strings.TrimSpace(s))) {
+	case "", ModeAuto:
+		return ModeAuto, nil
+	case ModeGroup:
+		return ModeGroup, nil
+	case ModeShard:
+		return ModeShard, nil
+	default:
+		return "", fmt.Errorf("invalid mode %q (must be auto, group, or shard)", s)
+	}
+}
 
 // DefaultTenantNamespaces lists the default logical tenant names provisioned for each slice.
 var DefaultTenantNamespaces = []string{"team-alpha", "team-beta"}
@@ -81,36 +111,154 @@ type AllowlistEntry struct {
 	Reason  string `json:"reason"`
 }
 
-// TargetConfig describes the fixed API-dependent slice managed by apislice.
-type TargetConfig struct {
-	Name                    string           `json:"name"`
-	BaseGroup               string           `json:"baseGroup"`
-	Version                 string           `json:"version"`
-	Kind                    string           `json:"kind"`
-	Plural                  string           `json:"plural"`
-	GoReferenceFiles        []string         `json:"goReferenceFiles"`
-	ManifestDirs            []string         `json:"manifestDirs"`
-	SharedContractAllowlist []AllowlistEntry `json:"sharedContractAllowlist,omitempty"`
+// CRDConfig describes one CRD under the target API group.
+type CRDConfig struct {
+	Kind              string                    `json:"kind"`
+	Plural            string                    `json:"plural"`
+	Versions          []string                  `json:"versions"`
+	StorageVersion    string                    `json:"storageVersion,omitempty"`
+	Conversion        bool                      `json:"conversion,omitempty"`
+	ProbeSpec         map[string]any            `json:"probeSpec,omitempty"`
+	VersionProbeSpecs map[string]map[string]any `json:"versionProbeSpecs,omitempty"`
 }
 
-// LoadTargetConfig reads and validates preview-target.yaml from sourceDir.
+// EffectiveStorageVersion returns the configured storage version, or the first version if unset.
+func (c CRDConfig) EffectiveStorageVersion() string {
+	if strings.TrimSpace(c.StorageVersion) != "" {
+		return c.StorageVersion
+	}
+	if len(c.Versions) > 0 {
+		return c.Versions[0]
+	}
+	return ""
+}
+
+// ProbeSpecForVersion returns the DryRun probe spec for a specific version.
+func (c CRDConfig) ProbeSpecForVersion(version string) map[string]any {
+	if c.VersionProbeSpecs != nil {
+		if spec, ok := c.VersionProbeSpecs[version]; ok && len(spec) > 0 {
+			return spec
+		}
+	}
+	if len(c.ProbeSpec) > 0 {
+		return c.ProbeSpec
+	}
+	return nil
+}
+
+// KustomizeConfig defines overlay and artifact paths inside a target repository.
+type KustomizeConfig struct {
+	Overlay     string `json:"overlay,omitempty"`
+	CRDBasesDir string `json:"crdBasesDir,omitempty"`
+	RBACFile    string `json:"rbacFile,omitempty"`
+	WebhookFile string `json:"webhookFile,omitempty"`
+	SamplesDir  string `json:"samplesDir,omitempty"`
+}
+
+// ControllerGenConfig configures controller-gen inputs and output role name.
+type ControllerGenConfig struct {
+	APIPaths      string `json:"apiPaths,omitempty"`
+	InternalPaths string `json:"internalPaths,omitempty"`
+	RBACRoleName  string `json:"rbacRoleName,omitempty"`
+}
+
+// OperatorConfig allows customizing operator Kubernetes resource names per target repo.
+type OperatorConfig struct {
+	ServiceAccountName   string `json:"serviceAccountName,omitempty"`
+	DeploymentName       string `json:"deploymentName,omitempty"`
+	WebhookServiceName   string `json:"webhookServiceName,omitempty"`
+	WebhookTLSSecretName string `json:"webhookTLSSecretName,omitempty"`
+}
+
+// AllowedResourceRule declares extra non-forbidden RBAC resources allowed for a target operator.
+type AllowedResourceRule struct {
+	APIGroup  string   `json:"apiGroup"`
+	Resources []string `json:"resources"`
+}
+
+// TargetConfig describes the API-dependent slice contract managed by apislice (apislice.yaml).
+type TargetConfig struct {
+	APIVersion string `json:"apiVersion,omitempty"`
+	ConfigKind string `json:"-"`
+	// Kind holds either the legacy CRD Kind (preview-target.yaml) or contract kind (SliceConfig).
+	Kind                    string                `json:"kind,omitempty"`
+	Name                    string                `json:"name"`
+	BaseGroup               string                `json:"baseGroup"`
+	Version                 string                `json:"version,omitempty"`
+	Plural                  string                `json:"plural,omitempty"`
+	CRDs                    []CRDConfig           `json:"crds,omitempty"`
+	Kustomize               *KustomizeConfig      `json:"kustomize,omitempty"`
+	ControllerGen           *ControllerGenConfig  `json:"controllerGen,omitempty"`
+	Operator                *OperatorConfig       `json:"operator,omitempty"`
+	ExtraAllowedResources   []AllowedResourceRule `json:"extraAllowedResources,omitempty"`
+	GoReferenceFiles        []string              `json:"goReferenceFiles"`
+	ManifestDirs            []string              `json:"manifestDirs"`
+	APIDiffPaths            []string              `json:"apiDiffPaths,omitempty"`
+	SharedContractAllowlist []AllowlistEntry      `json:"sharedContractAllowlist,omitempty"`
+}
+
+// LoadTargetConfig reads apislice.yaml (or falls back to preview-target.yaml) from sourceDir,
+// normalizes legacy single-CRD contracts into CRDs, and validates required fields.
 func LoadTargetConfig(sourceDir string) (*TargetConfig, error) {
 	path := filepath.Join(sourceDir, TargetConfigFileName)
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("read %s: %w", path, err)
+		}
+		legacyPath := filepath.Join(sourceDir, LegacyTargetConfigFileName)
+		data, err = os.ReadFile(legacyPath)
+		if err != nil {
+			return nil, fmt.Errorf("read %s (or %s): %w", path, legacyPath, err)
+		}
+		path = legacyPath
 	}
+
 	var cfg TargetConfig
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
+	cfg.normalize()
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid %s: %w", path, err)
 	}
 	return &cfg, nil
 }
 
-// Validate checks required fields of TargetConfig.
+func (c *TargetConfig) normalize() {
+	if len(c.CRDs) == 0 && strings.TrimSpace(c.Kind) != "" && c.Kind != "SliceConfig" &&
+		strings.TrimSpace(c.Plural) != "" && strings.TrimSpace(c.Version) != "" {
+		c.CRDs = []CRDConfig{{
+			Kind:           c.Kind,
+			Plural:         c.Plural,
+			Versions:       []string{c.Version},
+			StorageVersion: c.Version,
+		}}
+	}
+	if len(c.CRDs) > 0 {
+		if c.Kind == "SliceConfig" {
+			c.ConfigKind = c.Kind
+		}
+		for i := range c.CRDs {
+			if strings.TrimSpace(c.CRDs[i].StorageVersion) == "" && len(c.CRDs[i].Versions) > 0 {
+				c.CRDs[i].StorageVersion = c.CRDs[i].Versions[0]
+			}
+		}
+		// Keep single-CRD compatibility fields populated from the primary CRD.
+		primary := c.CRDs[0]
+		if c.Version == "" {
+			c.Version = primary.EffectiveStorageVersion()
+		}
+		if c.Plural == "" {
+			c.Plural = primary.Plural
+		}
+		if c.Kind == "" || c.Kind == "SliceConfig" {
+			c.ConfigKind = c.Kind
+		}
+	}
+}
+
+// Validate checks required fields and consistency of TargetConfig.
 func (c *TargetConfig) Validate() error {
 	var errs []string
 	if strings.TrimSpace(c.Name) == "" {
@@ -119,14 +267,35 @@ func (c *TargetConfig) Validate() error {
 	if strings.TrimSpace(c.BaseGroup) == "" {
 		errs = append(errs, "baseGroup is required")
 	}
-	if strings.TrimSpace(c.Version) == "" {
-		errs = append(errs, "version is required")
+	if len(c.CRDs) == 0 {
+		errs = append(errs, "crds must not be empty (or specify legacy version/kind/plural)")
 	}
-	if strings.TrimSpace(c.Kind) == "" {
-		errs = append(errs, "kind is required")
-	}
-	if strings.TrimSpace(c.Plural) == "" {
-		errs = append(errs, "plural is required")
+	seenPlurals := map[string]bool{}
+	for i, crd := range c.CRDs {
+		prefix := fmt.Sprintf("crds[%d]", i)
+		if strings.TrimSpace(crd.Kind) == "" {
+			errs = append(errs, prefix+".kind is required")
+		}
+		if strings.TrimSpace(crd.Plural) == "" {
+			errs = append(errs, prefix+".plural is required")
+		} else if seenPlurals[crd.Plural] {
+			errs = append(errs, fmt.Sprintf("%s.plural %q is duplicated", prefix, crd.Plural))
+		} else {
+			seenPlurals[crd.Plural] = true
+		}
+		if len(crd.Versions) == 0 {
+			errs = append(errs, prefix+".versions must not be empty")
+		} else {
+			for j, v := range crd.Versions {
+				if strings.TrimSpace(v) == "" {
+					errs = append(errs, fmt.Sprintf("%s.versions[%d] must not be empty", prefix, j))
+				}
+			}
+			sv := crd.EffectiveStorageVersion()
+			if !slices.Contains(crd.Versions, sv) {
+				errs = append(errs, fmt.Sprintf("%s.storageVersion %q must be listed in versions %v", prefix, sv, crd.Versions))
+			}
+		}
 	}
 	if len(c.GoReferenceFiles) == 0 {
 		errs = append(errs, "goReferenceFiles must not be empty")
@@ -138,6 +307,171 @@ func (c *TargetConfig) Validate() error {
 		return fmt.Errorf("%s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// PrimaryCRD returns the first declared CRD configuration.
+func (c *TargetConfig) PrimaryCRD() CRDConfig {
+	if len(c.CRDs) > 0 {
+		return c.CRDs[0]
+	}
+	return CRDConfig{
+		Kind:           c.Kind,
+		Plural:         c.Plural,
+		Versions:       []string{c.Version},
+		StorageVersion: c.Version,
+	}
+}
+
+// FindCRD returns the CRDConfig matching plural, if declared.
+func (c *TargetConfig) FindCRD(plural string) (CRDConfig, bool) {
+	for _, crd := range c.CRDs {
+		if crd.Plural == plural {
+			return crd, true
+		}
+	}
+	return CRDConfig{}, false
+}
+
+// AllPlurals returns all declared CRD plural resource names.
+func (c *TargetConfig) AllPlurals() []string {
+	out := make([]string, 0, len(c.CRDs))
+	for _, crd := range c.CRDs {
+		out = append(out, crd.Plural)
+	}
+	return out
+}
+
+// AllVersions returns a deduplicated list of all versions declared across all CRDs.
+func (c *TargetConfig) AllVersions() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, crd := range c.CRDs {
+		for _, v := range crd.Versions {
+			if !seen[v] {
+				seen[v] = true
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
+// AllKinds returns a lookup set of all declared CRD Kind names.
+func (c *TargetConfig) AllKinds() map[string]bool {
+	out := make(map[string]bool, len(c.CRDs))
+	for _, crd := range c.CRDs {
+		out[crd.Kind] = true
+	}
+	return out
+}
+
+// CRDBasesDir returns the configured CRD bases directory relative to the operator root.
+func (c *TargetConfig) CRDBasesDir() string {
+	if c.Kustomize != nil && strings.TrimSpace(c.Kustomize.CRDBasesDir) != "" {
+		return filepath.Clean(c.Kustomize.CRDBasesDir)
+	}
+	return filepath.Join("config", "crd", "bases")
+}
+
+// RBACFile returns the configured ClusterRole YAML path relative to the operator root.
+func (c *TargetConfig) RBACFile() string {
+	if c.Kustomize != nil && strings.TrimSpace(c.Kustomize.RBACFile) != "" {
+		return filepath.Clean(c.Kustomize.RBACFile)
+	}
+	return filepath.Join("config", "rbac", "role.yaml")
+}
+
+// WebhookFile returns the configured webhook manifests YAML path relative to the operator root.
+func (c *TargetConfig) WebhookFile() string {
+	if c.Kustomize != nil && strings.TrimSpace(c.Kustomize.WebhookFile) != "" {
+		return filepath.Clean(c.Kustomize.WebhookFile)
+	}
+	return filepath.Join("config", "webhook", "manifests.yaml")
+}
+
+// SamplesDir returns the configured sample CR directory relative to the operator root.
+func (c *TargetConfig) SamplesDir() string {
+	if c.Kustomize != nil && strings.TrimSpace(c.Kustomize.SamplesDir) != "" {
+		return filepath.Clean(c.Kustomize.SamplesDir)
+	}
+	return filepath.Join("config", "samples")
+}
+
+// KustomizeOverlay returns the optional Kustomize overlay path relative to the operator root.
+func (c *TargetConfig) KustomizeOverlay() string {
+	if c.Kustomize != nil && strings.TrimSpace(c.Kustomize.Overlay) != "" {
+		return filepath.Clean(c.Kustomize.Overlay)
+	}
+	return ""
+}
+
+// EffectiveControllerGen returns controller-gen settings with sensible defaults.
+func (c *TargetConfig) EffectiveControllerGen() ControllerGenConfig {
+	cfg := ControllerGenConfig{
+		APIPaths:      "./api/...",
+		InternalPaths: "./internal/...",
+		RBACRoleName:  "app-operator-role",
+	}
+	if c.ControllerGen != nil {
+		if strings.TrimSpace(c.ControllerGen.APIPaths) != "" {
+			cfg.APIPaths = c.ControllerGen.APIPaths
+		}
+		if strings.TrimSpace(c.ControllerGen.InternalPaths) != "" {
+			cfg.InternalPaths = c.ControllerGen.InternalPaths
+		}
+		if strings.TrimSpace(c.ControllerGen.RBACRoleName) != "" {
+			cfg.RBACRoleName = c.ControllerGen.RBACRoleName
+		}
+	}
+	return cfg
+}
+
+// EffectiveOperator returns operator resource names with default fallbacks.
+func (c *TargetConfig) EffectiveOperator() OperatorConfig {
+	cfg := OperatorConfig{
+		ServiceAccountName:   OperatorServiceAccountName,
+		DeploymentName:       OperatorDeploymentName,
+		WebhookServiceName:   WebhookServiceName,
+		WebhookTLSSecretName: WebhookTLSSecretName,
+	}
+	if c != nil && c.Operator != nil {
+		if strings.TrimSpace(c.Operator.ServiceAccountName) != "" {
+			cfg.ServiceAccountName = strings.TrimSpace(c.Operator.ServiceAccountName)
+		}
+		if strings.TrimSpace(c.Operator.DeploymentName) != "" {
+			cfg.DeploymentName = strings.TrimSpace(c.Operator.DeploymentName)
+		}
+		if strings.TrimSpace(c.Operator.WebhookServiceName) != "" {
+			cfg.WebhookServiceName = strings.TrimSpace(c.Operator.WebhookServiceName)
+		}
+		if strings.TrimSpace(c.Operator.WebhookTLSSecretName) != "" {
+			cfg.WebhookTLSSecretName = strings.TrimSpace(c.Operator.WebhookTLSSecretName)
+		}
+	}
+	return cfg
+}
+
+// EffectiveAPIDiffPaths returns the paths checked by --mode=auto to detect API/CRD changes.
+func (c *TargetConfig) EffectiveAPIDiffPaths() []string {
+	if len(c.APIDiffPaths) > 0 {
+		out := make([]string, 0, len(c.APIDiffPaths))
+		for _, p := range c.APIDiffPaths {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				out = append(out, p)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return []string{"api/", "config/crd/"}
+}
+
+// IsConfigFile reports whether rel is a target contract file skipped by residual scans.
+func IsConfigFile(rel string) bool {
+	base := filepath.Clean(rel)
+	return base == TargetConfigFileName || base == LegacyTargetConfigFileName
 }
 
 // ValidatePreviewID enforces a DNS-1123 label of length 1..20 so as-<id>-<name> fits within 63 chars.
@@ -206,6 +540,11 @@ func PreviewCRDFilename(group, plural string) string {
 // PreviewWebhookConfigName returns the ValidatingWebhookConfiguration name for a slice.
 func PreviewWebhookConfigName(previewID string) string {
 	return "apislice-" + previewID + "-validating"
+}
+
+// PreviewMutatingWebhookConfigName returns the MutatingWebhookConfiguration name for a slice.
+func PreviewMutatingWebhookConfigName(previewID string) string {
+	return "apislice-" + previewID + "-mutating"
 }
 
 // PreviewClusterRoleName returns the ClusterRole name granting fenced permissions for a slice.

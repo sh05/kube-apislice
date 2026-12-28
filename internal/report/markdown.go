@@ -1,0 +1,217 @@
+package report
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/sh05/kube-apislice/internal/kube"
+	"github.com/sh05/kube-apislice/internal/state"
+)
+
+// StatusReport bundles the live cluster status returned by `apislice status`.
+type StatusReport struct {
+	Record                   *state.PreviewRecord  `json:"record"`
+	LiveCRCount              int                   `json:"liveCRCount"`
+	LiveCRCountsByCRD        map[string]int        `json:"liveCRCountsByCRD,omitempty"`
+	ManagedRuntimeNamespaces []string              `json:"managedRuntimeNamespaces,omitempty"`
+	ControllerPods           []state.PodHealthInfo `json:"controllerPods,omitempty"`
+}
+
+// StickyMarker returns the HTML comment marker used by CI workflows to upsert PR comments.
+func StickyMarker(previewID string) string {
+	return fmt.Sprintf("<!-- apislice-status:%s -->", previewID)
+}
+
+// FormatStatusMarkdown renders StatusReport as GitHub-flavored Markdown suitable for PR comments
+// and GITHUB_STEP_SUMMARY.
+func FormatStatusMarkdown(rep StatusReport) string {
+	rec := rep.Record
+	if rec == nil {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\n", StickyMarker(rec.PreviewID))
+	fmt.Fprintf(&b, "### %s apislice `%s` — %s\n\n", phaseBadge(rec.Phase), rec.PreviewID, rec.Phase)
+
+	updated := "n/a"
+	if !rec.UpdatedAt.IsZero() {
+		updated = rec.UpdatedAt.UTC().Format(time.RFC3339)
+	}
+	runtimeNS := "none"
+	if len(rep.ManagedRuntimeNamespaces) > 0 {
+		runtimeNS = fmt.Sprintf("`%s`", strings.Join(rep.ManagedRuntimeNamespaces, "`, `"))
+	}
+	podSummary := "none"
+	if len(rep.ControllerPods) > 0 {
+		parts := make([]string, 0, len(rep.ControllerPods))
+		for _, p := range rep.ControllerPods {
+			icon := "not-ready"
+			if p.Ready {
+				icon = "ready"
+			}
+			parts = append(parts, fmt.Sprintf("`%s` (%s/%s)", p.Name, p.Phase, icon))
+		}
+		podSummary = strings.Join(parts, ", ")
+	}
+	ttl := rec.TTL
+	if ttl == "" {
+		ttl = "(default)"
+	}
+	certExpiry := "n/a"
+	if !rec.CertExpiresAt.IsZero() {
+		certExpiry = rec.CertExpiresAt.UTC().Format(time.RFC3339)
+	}
+
+	b.WriteString("| Field | Value |\n")
+	b.WriteString("|---|---|\n")
+	fmt.Fprintf(&b, "| Slice ID | `%s` |\n", rec.PreviewID)
+	fmt.Fprintf(&b, "| Mode | `%s` |\n", rec.EffectiveMode())
+	if rec.ModeReason != "" {
+		fmt.Fprintf(&b, "| Mode Reason | %s |\n", rec.ModeReason)
+	}
+	fmt.Fprintf(&b, "| Phase | **`%s`** |\n", rec.Phase)
+	fmt.Fprintf(&b, "| ApplySet ID | `%s` |\n", rec.ApplySetID)
+	fmt.Fprintf(&b, "| API Group | `%s` (base: `%s`) |\n", rec.TargetGroup, rec.BaseGroup)
+	fmt.Fprintf(&b, "| System Namespace | `%s` |\n", rec.SystemNamespace)
+	fmt.Fprintf(&b, "| Tenant Namespaces | `%s` |\n", strings.Join(rec.TenantNamespaces, "`, `"))
+	fmt.Fprintf(&b, "| Managed Runtime NS | %s |\n", runtimeNS)
+	fmt.Fprintf(&b, "| Image | `%s` |\n", rec.Image)
+	fmt.Fprintf(&b, "| Live CRs | `%d` |\n", rep.LiveCRCount)
+	fmt.Fprintf(&b, "| Controller Pods | %s |\n", podSummary)
+	fmt.Fprintf(&b, "| TTL | `%s` |\n", ttl)
+	fmt.Fprintf(&b, "| Cert Expires At | `%s` |\n", certExpiry)
+	fmt.Fprintf(&b, "| Updated At | `%s` |\n\n", updated)
+
+	crds := rec.EffectiveCRDs()
+	if len(crds) > 0 {
+		b.WriteString("#### CRDs\n\n")
+		b.WriteString("| Kind | Plural | Versions | Storage Version | Conversion | Live CRs |\n")
+		b.WriteString("|---|---|---|---|---|---|\n")
+		for _, c := range crds {
+			conv := "no"
+			if c.ConversionEnabled {
+				conv = "webhook"
+			}
+			live := 0
+			if rep.LiveCRCountsByCRD != nil {
+				live = rep.LiveCRCountsByCRD[c.Plural]
+			}
+			fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | `%s` | %s | `%d` |\n",
+				c.Kind, c.Plural, strings.Join(c.Versions, ", "), c.StorageVersion, conv, live)
+		}
+		b.WriteString("\n")
+	}
+
+	if rec.StallDiagnostics != nil {
+		d := rec.StallDiagnostics
+		b.WriteString("#### Teardown Stall Warning\n\n")
+		fmt.Fprintf(&b, "> **Stalled at `%s`**: %s\n\n", d.StalledPhase, d.Reason)
+		if len(d.ConversionProtectedCRDs) > 0 {
+			fmt.Fprintf(&b, "- **Conversion backend preserved for CRD(s)**: `%s`\n", strings.Join(d.ConversionProtectedCRDs, "`, `"))
+		}
+		if len(d.RemainingManagedNamespaces) > 0 {
+			fmt.Fprintf(&b, "- **Remaining runtime NS(s)**: `%s`\n", strings.Join(d.RemainingManagedNamespaces, "`, `"))
+		}
+		if len(d.RemainingCRs) > 0 {
+			b.WriteString("\n| CRD | Namespace / Name | Finalizers | Status |\n")
+			b.WriteString("|---|---|---|---|\n")
+			for _, cr := range d.RemainingCRs {
+				fmt.Fprintf(&b, "| `%s` | `%s/%s` | `%s` | %s %s |\n",
+					cr.CRD, cr.Namespace, cr.Name, strings.Join(cr.Finalizers, ", "), cr.StatusPhase, cr.StatusMessage)
+			}
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString("#### Verification Scope\n\n")
+	b.WriteString("**Verified against shared staging:**\n")
+	for _, s := range rec.VerificationScope.VerifiedAgainstStaging {
+		fmt.Fprintf(&b, "- %s\n", s)
+	}
+	b.WriteString("\n**Out of scope:**\n")
+	for _, s := range rec.VerificationScope.OutOfScope {
+		fmt.Fprintf(&b, "- %s\n", s)
+	}
+	return b.String()
+}
+
+// FormatGCMarkdown renders kube.GCReport as GitHub-flavored Markdown.
+func FormatGCMarkdown(rep *kube.GCReport) string {
+	if rep == nil {
+		return ""
+	}
+	var b strings.Builder
+	mode := "execute"
+	if rep.DryRun {
+		mode = "dry-run"
+	}
+	fmt.Fprintf(&b, "### apislice GC Report (`%s`)\n\n", mode)
+	fmt.Fprintf(&b, "- **Evaluated At**: `%s`\n", rep.EvaluatedAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(&b, "- **Default TTL**: `%s` (Stalled TTL: `%s`)\n", rep.DefaultTTL, rep.StalledTTL)
+	fmt.Fprintf(&b, "- **Summary**: total=`%d`, candidates=`%d`, deleted=`%d`, stalled=`%d`, failed=`%d`, skipped=`%d`\n\n",
+		rep.Total, rep.Candidates, rep.DeletedCount, rep.StalledCount, rep.FailedCount, rep.SkippedCount)
+
+	if len(rep.Items) == 0 {
+		b.WriteString("_No managed slices found._\n")
+		return b.String()
+	}
+
+	b.WriteString("| Slice ID | Mode | Phase | Age | Effective TTL | Action | Reason |\n")
+	b.WriteString("|---|---|---|---|---|---|---|\n")
+	for _, it := range rep.Items {
+		fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | `%s` | `%s` | **`%s`** | %s |\n",
+			it.PreviewID, it.Mode, it.Phase, it.Age, it.EffectiveTTL, it.Action, it.Reason)
+	}
+	return b.String()
+}
+
+// SliceSummaryItem represents one row in `apislice list`.
+type SliceSummaryItem struct {
+	PreviewID     string      `json:"previewID"`
+	Mode          string      `json:"mode"`
+	Phase         state.Phase `json:"phase"`
+	Age           string      `json:"age"`
+	TTL           string      `json:"ttl,omitempty"`
+	CertExpiresAt string      `json:"certExpiresAt,omitempty"`
+	TargetGroup   string      `json:"targetGroup"`
+	SystemNS      string      `json:"systemNamespace"`
+}
+
+// FormatListMarkdown renders active/stalled slices as a Markdown table.
+func FormatListMarkdown(items []SliceSummaryItem) string {
+	var b strings.Builder
+	b.WriteString("### apislice Managed Slices\n\n")
+	if len(items) == 0 {
+		b.WriteString("_No managed slices found._\n")
+		return b.String()
+	}
+	b.WriteString("| Slice ID | Mode | Phase | Age | TTL | Cert Expires | API Group | System NS |\n")
+	b.WriteString("|---|---|---|---|---|---|---|---|\n")
+	for _, it := range items {
+		ttl := it.TTL
+		if ttl == "" {
+			ttl = "(default)"
+		}
+		cert := it.CertExpiresAt
+		if cert == "" {
+			cert = "n/a"
+		}
+		fmt.Fprintf(&b, "| `%s` | `%s` | **`%s`** | `%s` | `%s` | `%s` | `%s` | `%s` |\n",
+			it.PreviewID, it.Mode, it.Phase, it.Age, ttl, cert, it.TargetGroup, it.SystemNS)
+	}
+	return b.String()
+}
+
+func phaseBadge(phase state.Phase) string {
+	switch phase {
+	case state.PhaseReady:
+		return "[READY]"
+	case state.PhaseDeleteStalled:
+		return "[STALLED]"
+	case state.PhaseFailed:
+		return "[FAILED]"
+	default:
+		return fmt.Sprintf("[%s]", strings.ToUpper(string(phase)))
+	}
+}

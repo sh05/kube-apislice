@@ -8,6 +8,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/sh05/kube-apislice/internal/applyset"
 	"github.com/sh05/kube-apislice/internal/config"
@@ -32,12 +33,23 @@ func (e *ValidationError) Error() string {
 		len(e.Violations), strings.Join(e.Violations, "\n- "))
 }
 
+// ValidateOptions specifies expected invariants for ValidateBundle.
+type ValidateOptions struct {
+	BaseGroup             string
+	TargetGroup           string
+	PreviewID             string
+	Plurals               []string
+	Mode                  config.SliceMode
+	WebhookServiceName    string
+	ExtraAllowedResources []config.AllowedResourceRule
+}
+
 // ValidateBundle enforces platform-managed cluster-scoped guardrails for multi-tenant apislice bundles:
 // - System and tenant namespace naming + ApplySet ownership labels
-// - CRD groupisolation + conversion webhook namespace confinement
-// - ClusterRole strict allowlist (forbids CRD/webhook/RBAC/secrets/wildcards/baseGroup)
-// - ValidatingWebhookConfiguration locked to targetGroup + slice preview-id label selector
-func ValidateBundle(bundle *manifest.Bundle, baseGroup, targetGroup, previewID, plural string) error {
+// - Group mode: CRD group isolation, conversion webhook confinement, baseGroup forbidden in RBAC/webhooks
+// - Shard mode: zero CRDs owned, targetGroup == baseGroup, strict objectSelector + namespaceSelector isolation
+// - ClusterRole strict allowlist (forbids CRD/webhook/RBAC/secrets/wildcards)
+func ValidateBundle(bundle *manifest.Bundle, opts ValidateOptions) error {
 	var violations []string
 	add := func(format string, args ...any) {
 		violations = append(violations, fmt.Sprintf(format, args...))
@@ -46,20 +58,45 @@ func ValidateBundle(bundle *manifest.Bundle, baseGroup, targetGroup, previewID, 
 	if bundle == nil {
 		return &ValidationError{Violations: []string{"bundle is nil"}}
 	}
-	if bundle.TargetGroup == baseGroup || bundle.TargetGroup != targetGroup {
-		add("bundle target group %q must equal %q and never %q", bundle.TargetGroup, targetGroup, baseGroup)
+	mode := opts.Mode
+	if mode == "" || mode == config.ModeAuto {
+		mode = bundle.Mode
 	}
+	if mode == "" || mode == config.ModeAuto {
+		mode = config.ModeGroup
+	}
+	if mode != config.ModeGroup && mode != config.ModeShard {
+		add("unsupported mode %q", mode)
+	}
+
+	if mode == config.ModeGroup {
+		if bundle.TargetGroup == opts.BaseGroup || bundle.TargetGroup != opts.TargetGroup {
+			add("bundle target group %q must equal %q and never %q", bundle.TargetGroup, opts.TargetGroup, opts.BaseGroup)
+		}
+	} else {
+		if bundle.TargetGroup != opts.BaseGroup || opts.TargetGroup != opts.BaseGroup {
+			add("shard mode bundle target group %q must equal base group %q", bundle.TargetGroup, opts.BaseGroup)
+		}
+	}
+
 	if bundle.ApplySetID == "" {
 		add("bundle ApplySetID must not be empty")
 	}
 
-	systemNS := config.SystemNamespace(previewID)
-	prefix := config.NamespacePrefix(previewID)
+	systemNS := config.SystemNamespace(opts.PreviewID)
+	prefix := config.NamespacePrefix(opts.PreviewID)
+	webhookSvc := opts.WebhookServiceName
+	if webhookSvc == "" {
+		webhookSvc = config.WebhookServiceName
+	}
 
-	validateNamespaces(bundle, previewID, systemNS, prefix, add)
-	validateCRD(bundle.CRD, baseGroup, targetGroup, systemNS, plural, add)
-	validateRBAC(bundle.ClusterRole, bundle.ClusterRoleBinding, baseGroup, targetGroup, plural, systemNS, add)
-	validateWebhook(bundle.ValidatingWebhook, baseGroup, targetGroup, previewID, systemNS, add)
+	validateNamespaces(bundle, opts.PreviewID, systemNS, prefix, add)
+	validateCRDs(bundle.CRDs, opts, mode, systemNS, webhookSvc, add)
+	validateRBAC(bundle.ClusterRole, bundle.ClusterRoleBinding, opts, mode, systemNS, add)
+	validateValidatingWebhook(bundle.ValidatingWebhook, opts, mode, systemNS, add)
+	if bundle.MutatingWebhook != nil {
+		validateMutatingWebhook(bundle.MutatingWebhook, opts, mode, systemNS, add)
+	}
 
 	if len(violations) > 0 {
 		return &ValidationError{Violations: violations}
@@ -100,43 +137,107 @@ func validateNamespaces(bundle *manifest.Bundle, previewID, systemNS, prefix str
 	}
 }
 
-func validateCRD(crd *apiextensionsv1.CustomResourceDefinition, baseGroup, targetGroup, systemNS, plural string, add func(string, ...any)) {
-	if crd == nil {
+func validateCRDs(crds []*apiextensionsv1.CustomResourceDefinition, opts ValidateOptions, mode config.SliceMode, systemNS, webhookSvc string, add func(string, ...any)) {
+	if mode == config.ModeShard {
+		if len(crds) > 0 {
+			add("shard mode bundle must not include CRDs (found %d)", len(crds))
+		}
+		return
+	}
+	if len(crds) == 0 {
 		add("CRD is missing")
 		return
 	}
-	if crd.Spec.Group == baseGroup {
-		add("CRD spec.group must not be base group %q", baseGroup)
+	allowedPlurals := map[string]bool{}
+	for _, p := range opts.Plurals {
+		allowedPlurals[p] = true
 	}
-	if crd.Spec.Group != targetGroup {
-		add("CRD spec.group %q must equal %q", crd.Spec.Group, targetGroup)
-	}
-	expectedName := config.PreviewCRDName(plural, targetGroup)
-	if crd.Name != expectedName {
-		add("CRD metadata.name %q must equal %q", crd.Name, expectedName)
-	}
-	if crd.Spec.Conversion != nil && crd.Spec.Conversion.Strategy == apiextensionsv1.WebhookConverter {
-		wh := crd.Spec.Conversion.Webhook
-		if wh == nil || wh.ClientConfig == nil || wh.ClientConfig.Service == nil {
-			add("CRD conversion webhook must reference an in-cluster Service in namespace %q", systemNS)
-		} else if wh.ClientConfig.Service.Namespace != systemNS {
-			add("CRD conversion webhook namespace %q must equal system namespace %q", wh.ClientConfig.Service.Namespace, systemNS)
+	for _, crd := range crds {
+		if crd == nil {
+			add("CRD entry is nil")
+			continue
 		}
+		if crd.Spec.Group == opts.BaseGroup {
+			add("CRD/%s spec.group must not be base group %q", crd.Name, opts.BaseGroup)
+		}
+		if crd.Spec.Group != opts.TargetGroup {
+			add("CRD/%s spec.group %q must equal %q", crd.Name, crd.Spec.Group, opts.TargetGroup)
+		}
+		plural := crd.Spec.Names.Plural
+		if len(allowedPlurals) > 0 && !allowedPlurals[plural] {
+			add("CRD/%s plural %q is not declared in target config (%v)", crd.Name, plural, opts.Plurals)
+		}
+		expectedName := config.PreviewCRDName(plural, opts.TargetGroup)
+		if crd.Name != expectedName {
+			add("CRD metadata.name %q must equal %q", crd.Name, expectedName)
+		}
+		storageCount := 0
+		for _, v := range crd.Spec.Versions {
+			if v.Storage {
+				storageCount++
+			}
+		}
+		if len(crd.Spec.Versions) > 0 && storageCount != 1 {
+			add("CRD/%s must have exactly 1 storage version, got %d", crd.Name, storageCount)
+		}
+		validateCRDConversion(crd, systemNS, webhookSvc, add)
+	}
+}
+
+func validateCRDConversion(crd *apiextensionsv1.CustomResourceDefinition, systemNS, webhookSvc string, add func(string, ...any)) {
+	if crd.Spec.Conversion == nil || crd.Spec.Conversion.Strategy != apiextensionsv1.WebhookConverter {
+		return
+	}
+	wh := crd.Spec.Conversion.Webhook
+	if wh == nil || wh.ClientConfig == nil {
+		add("CRD/%s conversion webhook clientConfig must not be nil", crd.Name)
+		return
+	}
+	if !slices.Contains(wh.ConversionReviewVersions, "v1") {
+		add("CRD/%s conversion webhook conversionReviewVersions must contain \"v1\"", crd.Name)
+	}
+	if wh.ClientConfig.URL != nil && *wh.ClientConfig.URL != "" {
+		add("CRD/%s conversion webhook external URL is forbidden (must use in-cluster Service in %q)", crd.Name, systemNS)
+	}
+	if wh.ClientConfig.Service == nil {
+		add("CRD/%s conversion webhook must reference an in-cluster Service in namespace %q", crd.Name, systemNS)
+	} else {
+		svc := wh.ClientConfig.Service
+		if svc.Namespace != systemNS {
+			add("CRD/%s conversion webhook namespace %q must equal system namespace %q", crd.Name, svc.Namespace, systemNS)
+		}
+		if svc.Name != webhookSvc {
+			add("CRD/%s conversion webhook service name %q must equal %q", crd.Name, svc.Name, webhookSvc)
+		}
+		if svc.Path == nil || !strings.HasPrefix(*svc.Path, "/") {
+			add("CRD/%s conversion webhook service path must start with \"/\"", crd.Name)
+		}
+	}
+	if len(wh.ClientConfig.CABundle) == 0 {
+		add("CRD/%s conversion webhook clientConfig.caBundle must not be empty", crd.Name)
 	}
 }
 
 func validateRBAC(
 	cr *rbacv1.ClusterRole,
 	crb *rbacv1.ClusterRoleBinding,
-	baseGroup, targetGroup, plural, systemNS string,
+	opts ValidateOptions,
+	mode config.SliceMode,
+	systemNS string,
 	add func(string, ...any),
 ) {
+	crdAllowed := map[string]bool{}
+	for _, p := range opts.Plurals {
+		crdAllowed[p] = true
+		crdAllowed[p+"/status"] = true
+		crdAllowed[p+"/finalizers"] = true
+	}
+	allowedGroup := opts.TargetGroup
+	if mode == config.ModeShard {
+		allowedGroup = opts.BaseGroup
+	}
 	allowedResources := map[string]map[string]bool{
-		targetGroup: {
-			plural:                 true,
-			plural + "/status":     true,
-			plural + "/finalizers": true,
-		},
+		allowedGroup: crdAllowed,
 		"": {
 			"namespaces":     true,
 			"services":       true,
@@ -147,6 +248,21 @@ func validateRBAC(
 		"apps": {
 			"deployments": true,
 		},
+	}
+	// Merge declared extra allowed resources while refusing forbidden groups/secrets/wildcards.
+	for _, extra := range opts.ExtraAllowedResources {
+		if forbiddenRBACGroups[extra.APIGroup] || (mode == config.ModeGroup && extra.APIGroup == opts.BaseGroup) {
+			continue
+		}
+		if allowedResources[extra.APIGroup] == nil {
+			allowedResources[extra.APIGroup] = map[string]bool{}
+		}
+		for _, r := range extra.Resources {
+			if r == "*" || r == "secrets" {
+				continue
+			}
+			allowedResources[extra.APIGroup][r] = true
+		}
 	}
 
 	if cr == nil {
@@ -162,8 +278,8 @@ func validateRBAC(
 					add("%s rules[%d]: forbidden apiGroup %q", owner, i, g)
 					continue
 				}
-				if g == baseGroup {
-					add("%s rules[%d]: must not grant access to base apiGroup %q", owner, i, baseGroup)
+				if mode == config.ModeGroup && g == opts.BaseGroup {
+					add("%s rules[%d]: must not grant access to base apiGroup %q", owner, i, opts.BaseGroup)
 					continue
 				}
 				allowedRes, ok := allowedResources[g]
@@ -204,7 +320,7 @@ func validateRBAC(
 	}
 }
 
-func validateWebhook(vwc *admissionregistrationv1.ValidatingWebhookConfiguration, baseGroup, targetGroup, previewID, systemNS string, add func(string, ...any)) {
+func validateValidatingWebhook(vwc *admissionregistrationv1.ValidatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS string, add func(string, ...any)) {
 	if vwc == nil {
 		add("ValidatingWebhookConfiguration is missing")
 		return
@@ -215,44 +331,84 @@ func validateWebhook(vwc *admissionregistrationv1.ValidatingWebhookConfiguration
 	}
 	for i, wh := range vwc.Webhooks {
 		prefix := fmt.Sprintf("ValidatingWebhookConfiguration/%s webhooks[%d]", vwc.Name, i)
-		if len(wh.Rules) == 0 {
-			add("%s: rules must not be empty", prefix)
+		validateWebhookCommon(prefix, wh.Rules, wh.NamespaceSelector, wh.ObjectSelector, wh.FailurePolicy, wh.TimeoutSeconds, wh.SideEffects, wh.MatchPolicy, wh.AdmissionReviewVersions, wh.ClientConfig, opts, mode, systemNS, add)
+	}
+}
+
+func validateMutatingWebhook(mwc *admissionregistrationv1.MutatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS string, add func(string, ...any)) {
+	if len(mwc.Webhooks) == 0 {
+		add("MutatingWebhookConfiguration/%s must define at least one webhook", mwc.Name)
+		return
+	}
+	for i, wh := range mwc.Webhooks {
+		prefix := fmt.Sprintf("MutatingWebhookConfiguration/%s webhooks[%d]", mwc.Name, i)
+		validateWebhookCommon(prefix, wh.Rules, wh.NamespaceSelector, wh.ObjectSelector, wh.FailurePolicy, wh.TimeoutSeconds, wh.SideEffects, wh.MatchPolicy, wh.AdmissionReviewVersions, wh.ClientConfig, opts, mode, systemNS, add)
+	}
+}
+
+func validateWebhookCommon(
+	prefix string,
+	rules []admissionregistrationv1.RuleWithOperations,
+	nsSelector, objSelector *metav1.LabelSelector,
+	failurePolicy *admissionregistrationv1.FailurePolicyType,
+	timeoutSeconds *int32,
+	sideEffects *admissionregistrationv1.SideEffectClass,
+	matchPolicy *admissionregistrationv1.MatchPolicyType,
+	reviewVersions []string,
+	clientConfig admissionregistrationv1.WebhookClientConfig,
+	opts ValidateOptions,
+	mode config.SliceMode,
+	systemNS string,
+	add func(string, ...any),
+) {
+	expectedGroup := opts.TargetGroup
+	if mode == config.ModeShard {
+		expectedGroup = opts.BaseGroup
+	}
+	if len(rules) == 0 {
+		add("%s: rules must not be empty", prefix)
+	}
+	for j, rule := range rules {
+		if len(rule.APIGroups) != 1 || rule.APIGroups[0] != expectedGroup {
+			add("%s rules[%d]: apiGroups must be strictly [%q], got %v", prefix, j, expectedGroup, rule.APIGroups)
 		}
-		for j, rule := range wh.Rules {
-			if len(rule.APIGroups) != 1 || rule.APIGroups[0] != targetGroup {
-				add("%s rules[%d]: apiGroups must be strictly [%q], got %v", prefix, j, targetGroup, rule.APIGroups)
+		for _, g := range rule.APIGroups {
+			if g == "*" || (mode == config.ModeGroup && g == opts.BaseGroup) {
+				add("%s rules[%d]: forbidden apiGroup %q", prefix, j, g)
 			}
-			for _, g := range rule.APIGroups {
-				if g == baseGroup || g == "*" {
-					add("%s rules[%d]: forbidden apiGroup %q", prefix, j, g)
-				}
-			}
 		}
-		if wh.NamespaceSelector == nil {
-			add("%s: namespaceSelector is required", prefix)
-		} else if wh.NamespaceSelector.MatchLabels[config.LabelPreviewID] != previewID {
-			add("%s: namespaceSelector must lock %s=%q", prefix, config.LabelPreviewID, previewID)
+	}
+	if nsSelector == nil {
+		add("%s: namespaceSelector is required", prefix)
+	} else if nsSelector.MatchLabels[config.LabelPreviewID] != opts.PreviewID {
+		add("%s: namespaceSelector must lock %s=%q", prefix, config.LabelPreviewID, opts.PreviewID)
+	}
+	if mode == config.ModeShard {
+		if objSelector == nil {
+			add("%s: objectSelector is required in shard mode", prefix)
+		} else if objSelector.MatchLabels[config.LabelPreviewID] != opts.PreviewID {
+			add("%s: objectSelector must lock %s=%q in shard mode", prefix, config.LabelPreviewID, opts.PreviewID)
 		}
-		if wh.FailurePolicy == nil || *wh.FailurePolicy != admissionregistrationv1.Fail {
-			add("%s: failurePolicy must be Fail", prefix)
-		}
-		if wh.TimeoutSeconds == nil || *wh.TimeoutSeconds < 1 || *wh.TimeoutSeconds > 10 {
-			add("%s: timeoutSeconds must be set within [1, 10]", prefix)
-		}
-		if wh.SideEffects == nil || *wh.SideEffects != admissionregistrationv1.SideEffectClassNone {
-			add("%s: sideEffects must be None", prefix)
-		}
-		if wh.MatchPolicy == nil || *wh.MatchPolicy != admissionregistrationv1.Exact {
-			add("%s: matchPolicy must be Exact", prefix)
-		}
-		if !slices.Contains(wh.AdmissionReviewVersions, "v1") {
-			add("%s: admissionReviewVersions must contain \"v1\"", prefix)
-		}
-		if wh.ClientConfig.Service == nil || wh.ClientConfig.Service.Namespace != systemNS {
-			add("%s: clientConfig.service.namespace must equal %q", prefix, systemNS)
-		}
-		if len(wh.ClientConfig.CABundle) == 0 {
-			add("%s: clientConfig.caBundle must not be empty", prefix)
-		}
+	}
+	if failurePolicy == nil || *failurePolicy != admissionregistrationv1.Fail {
+		add("%s: failurePolicy must be Fail", prefix)
+	}
+	if timeoutSeconds == nil || *timeoutSeconds < 1 || *timeoutSeconds > 10 {
+		add("%s: timeoutSeconds must be set within [1, 10]", prefix)
+	}
+	if sideEffects == nil || *sideEffects != admissionregistrationv1.SideEffectClassNone {
+		add("%s: sideEffects must be None", prefix)
+	}
+	if matchPolicy == nil || *matchPolicy != admissionregistrationv1.Exact {
+		add("%s: matchPolicy must be Exact", prefix)
+	}
+	if !slices.Contains(reviewVersions, "v1") {
+		add("%s: admissionReviewVersions must contain \"v1\"", prefix)
+	}
+	if clientConfig.Service == nil || clientConfig.Service.Namespace != systemNS {
+		add("%s: clientConfig.service.namespace must equal %q", prefix, systemNS)
+	}
+	if len(clientConfig.CABundle) == 0 {
+		add("%s: clientConfig.caBundle must not be empty", prefix)
 	}
 }

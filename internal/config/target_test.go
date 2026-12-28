@@ -1,0 +1,251 @@
+package config
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoadTargetConfigMultiCRDAndLegacyFallback(t *testing.T) {
+	t.Run("apislice.yaml multi-CRD", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `apiVersion: apislice.sh05.dev/v1alpha1
+kind: SliceConfig
+name: demo-operator
+baseGroup: workloads.example.io
+crds:
+  - kind: AppWorkload
+    plural: appworkloads
+    versions: [v1alpha1, v1beta1]
+    storageVersion: v1beta1
+    conversion: true
+  - kind: AppRoute
+    plural: approutes
+    versions: [v1alpha1]
+kustomize:
+  overlay: config/apislice
+goReferenceFiles:
+  - api/...
+  - internal/...
+manifestDirs:
+  - config
+apiDiffPaths:
+  - api/
+  - config/crd/
+  - apislice.yaml
+`
+		if err := os.WriteFile(filepath.Join(dir, TargetConfigFileName), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadTargetConfig(dir)
+		if err != nil {
+			t.Fatalf("LoadTargetConfig: %v", err)
+		}
+		if len(cfg.CRDs) != 2 {
+			t.Fatalf("expected 2 CRDs, got %d", len(cfg.CRDs))
+		}
+		if cfg.CRDs[0].StorageVersion != "v1beta1" || !cfg.CRDs[0].Conversion {
+			t.Fatalf("unexpected primary CRD: %+v", cfg.CRDs[0])
+		}
+		if cfg.CRDs[1].EffectiveStorageVersion() != "v1alpha1" {
+			t.Fatalf("expected default storageVersion v1alpha1, got %q", cfg.CRDs[1].EffectiveStorageVersion())
+		}
+		if cfg.KustomizeOverlay() != filepath.Join("config", "apislice") {
+			t.Fatalf("unexpected overlay: %s", cfg.KustomizeOverlay())
+		}
+		if got := strings.Join(cfg.AllPlurals(), ","); got != "appworkloads,approutes" {
+			t.Fatalf("unexpected plurals: %s", got)
+		}
+		if defOp := cfg.EffectiveOperator(); defOp.DeploymentName != OperatorDeploymentName || defOp.WebhookServiceName != WebhookServiceName {
+			t.Fatalf("unexpected default operator config: %+v", defOp)
+		}
+	})
+
+	t.Run("custom operator names and extraAllowedResources", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `name: custom-op
+baseGroup: workloads.example.io
+crds:
+  - kind: AppWorkload
+    plural: appworkloads
+    versions: [v1alpha1]
+operator:
+  serviceAccountName: custom-sa
+  deploymentName: custom-ctrl
+  webhookServiceName: custom-wh
+  webhookTLSSecretName: custom-tls
+extraAllowedResources:
+  - apiGroup: networking.k8s.io
+    resources: [ingresses]
+goReferenceFiles: [api/...]
+manifestDirs: [config]
+`
+		if err := os.WriteFile(filepath.Join(dir, TargetConfigFileName), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadTargetConfig(dir)
+		if err != nil {
+			t.Fatalf("LoadTargetConfig: %v", err)
+		}
+		op := cfg.EffectiveOperator()
+		if op.ServiceAccountName != "custom-sa" || op.DeploymentName != "custom-ctrl" || op.WebhookServiceName != "custom-wh" || op.WebhookTLSSecretName != "custom-tls" {
+			t.Fatalf("unexpected custom operator config: %+v", op)
+		}
+		if len(cfg.ExtraAllowedResources) != 1 || cfg.ExtraAllowedResources[0].APIGroup != "networking.k8s.io" {
+			t.Fatalf("unexpected extraAllowedResources: %+v", cfg.ExtraAllowedResources)
+		}
+	})
+
+	t.Run("legacy preview-target.yaml fallback", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `name: legacy-operator
+baseGroup: workloads.example.io
+version: v1alpha1
+kind: AppWorkload
+plural: appworkloads
+goReferenceFiles:
+  - api/v1alpha1/groupversion_info.go
+manifestDirs:
+  - config/crd/bases
+`
+		if err := os.WriteFile(filepath.Join(dir, LegacyTargetConfigFileName), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadTargetConfig(dir)
+		if err != nil {
+			t.Fatalf("LoadTargetConfig legacy: %v", err)
+		}
+		if len(cfg.CRDs) != 1 || cfg.CRDs[0].Kind != "AppWorkload" || cfg.CRDs[0].Plural != "appworkloads" {
+			t.Fatalf("unexpected normalized legacy CRDs: %+v", cfg.CRDs)
+		}
+	})
+
+	t.Run("invalid duplicate plural and bad storageVersion", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `name: bad
+baseGroup: workloads.example.io
+crds:
+  - kind: A
+    plural: things
+    versions: [v1alpha1]
+    storageVersion: v1beta1
+  - kind: B
+    plural: things
+    versions: [v1alpha1]
+goReferenceFiles: [api/...]
+manifestDirs: [config]
+`
+		if err := os.WriteFile(filepath.Join(dir, TargetConfigFileName), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadTargetConfig(dir)
+		if err == nil || !strings.Contains(err.Error(), "duplicated") || !strings.Contains(err.Error(), "storageVersion") {
+			t.Fatalf("expected duplicate plural and storageVersion errors, got: %v", err)
+		}
+	})
+}
+
+func TestResolveMode(t *testing.T) {
+	ctx := t.Context()
+	target := &TargetConfig{APIDiffPaths: []string{"api/", "config/crd/"}}
+
+	t.Run("explicit modes", func(t *testing.T) {
+		m, _, _, err := ResolveMode(ctx, ModeShard, "", "", "", target)
+		if err != nil || m != ModeShard {
+			t.Fatalf("expected shard, got %q err=%v", m, err)
+		}
+		m, _, _, err = ResolveMode(ctx, ModeGroup, "", "", "", target)
+		if err != nil || m != ModeGroup {
+			t.Fatalf("expected group, got %q err=%v", m, err)
+		}
+	})
+
+	t.Run("auto default safe fallback to group", func(t *testing.T) {
+		m, reason, _, err := ResolveMode(ctx, ModeAuto, "", "", "", target)
+		if err != nil || m != ModeGroup || !strings.Contains(reason, "defaulting safely") {
+			t.Fatalf("expected safe group fallback, got mode=%q reason=%q err=%v", m, reason, err)
+		}
+	})
+
+	t.Run("auto vs base-source", func(t *testing.T) {
+		base := t.TempDir()
+		same := t.TempDir()
+		changed := t.TempDir()
+
+		write := func(root, rel, data string) {
+			p := filepath.Join(root, rel)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		write(base, "api/v1alpha1/types.go", "package v1alpha1\n// v1\n")
+		write(base, "internal/controller/c.go", "package controller\n// v1\n")
+
+		write(same, "api/v1alpha1/types.go", "package v1alpha1\n// v1\n")
+		write(same, "internal/controller/c.go", "package controller\n// logic change only\n")
+
+		write(changed, "api/v1alpha1/types.go", "package v1alpha1\n// v2 schema\n")
+		write(changed, "internal/controller/c.go", "package controller\n// v1\n")
+
+		m, _, files, err := ResolveMode(ctx, ModeAuto, same, base, "", target)
+		if err != nil || m != ModeShard || len(files) != 0 {
+			t.Fatalf("expected shard when only internal/ changed, got mode=%q files=%v err=%v", m, files, err)
+		}
+		m, _, files, err = ResolveMode(ctx, ModeAuto, changed, base, "", target)
+		if err != nil || m != ModeGroup || len(files) != 1 || files[0] != "api/v1alpha1/types.go" {
+			t.Fatalf("expected group when api/ changed, got mode=%q files=%v err=%v", m, files, err)
+		}
+	})
+
+	t.Run("auto vs base-ref git", func(t *testing.T) {
+		repo := t.TempDir()
+		run := func(args ...string) {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repo
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "api", "v1alpha1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "internal"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "api", "v1alpha1", "types.go"), []byte("package v1alpha1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "internal", "ctrl.go"), []byte("package internal\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run("init")
+		run("add", ".")
+		run("commit", "-m", "base")
+
+		if err := os.WriteFile(filepath.Join(repo, "internal", "ctrl.go"), []byte("package internal\n// changed\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m, _, _, err := ResolveMode(ctx, ModeAuto, repo, "", "HEAD", target)
+		if err != nil || m != ModeShard {
+			t.Fatalf("expected shard for internal-only git diff, got mode=%q err=%v", m, err)
+		}
+
+		if err := os.WriteFile(filepath.Join(repo, "api", "v1alpha1", "new_types.go"), []byte("package v1alpha1\n// new\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m, _, files, err := ResolveMode(ctx, ModeAuto, repo, "", "HEAD", target)
+		if err != nil || m != ModeGroup || len(files) != 1 {
+			t.Fatalf("expected group for untracked api/ file, got mode=%q files=%v err=%v", m, files, err)
+		}
+	})
+}

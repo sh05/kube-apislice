@@ -12,17 +12,52 @@ import (
 	"time"
 )
 
+const (
+	// DefaultCertTTL is the default lifetime for slice-local self-signed TLS certificates.
+	DefaultCertTTL = 24 * time.Hour
+
+	// CertTTLBuffer is added on top of slice TTL when auto-sizing certificate lifetime.
+	CertTTLBuffer = 6 * time.Hour
+)
+
 // Bundle holds a self-signed CA and matching server TLS certificate/key pair.
 type Bundle struct {
 	CABundle   []byte
 	ServerCert []byte
 	ServerKey  []byte
+	NotAfter   time.Time
+}
+
+// EffectiveCertTTL computes the TLS certificate lifetime from explicit certTTL and sliceTTL.
+// Explicit certTTL wins; otherwise sliceTTL + 6h (floored at 24h); otherwise 24h.
+func EffectiveCertTTL(certTTL, sliceTTL time.Duration) time.Duration {
+	if certTTL > 0 {
+		return certTTL
+	}
+	if sliceTTL > 0 {
+		candidate := sliceTTL + CertTTLBuffer
+		if candidate > DefaultCertTTL {
+			return candidate
+		}
+	}
+	return DefaultCertTTL
 }
 
 // GenerateWebhookTLS generates an ECDSA P-256 CA and server certificate valid for 24h
 // covering <serviceName>.<namespace>.svc and <serviceName>.<namespace>.svc.cluster.local.
 func GenerateWebhookTLS(serviceName, namespace string) (*Bundle, error) {
+	return GenerateWebhookTLSWithTTL(serviceName, namespace, DefaultCertTTL)
+}
+
+// GenerateWebhookTLSWithTTL generates an ECDSA P-256 CA and server certificate valid for ttl
+// (defaulting to DefaultCertTTL when ttl <= 0).
+func GenerateWebhookTLSWithTTL(serviceName, namespace string, ttl time.Duration) (*Bundle, error) {
+	if ttl <= 0 {
+		ttl = DefaultCertTTL
+	}
 	now := time.Now().UTC()
+	notAfter := now.Add(ttl)
+
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate CA key: %w", err)
@@ -37,7 +72,7 @@ func GenerateWebhookTLS(serviceName, namespace string) (*Bundle, error) {
 			CommonName: fmt.Sprintf("pr-preview-ca-%s-%s", namespace, serviceName),
 		},
 		NotBefore:             now.Add(-5 * time.Minute),
-		NotAfter:              now.Add(24 * time.Hour),
+		NotAfter:              notAfter,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
@@ -70,7 +105,7 @@ func GenerateWebhookTLS(serviceName, namespace string) (*Bundle, error) {
 		},
 		DNSNames:              dnsNames,
 		NotBefore:             now.Add(-5 * time.Minute),
-		NotAfter:              now.Add(24 * time.Hour),
+		NotAfter:              notAfter,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
@@ -88,7 +123,21 @@ func GenerateWebhookTLS(serviceName, namespace string) (*Bundle, error) {
 		CABundle:   pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
 		ServerCert: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srvDER}),
 		ServerKey:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: srvKeyDER}),
+		NotAfter:   notAfter,
 	}, nil
+}
+
+// ParseLeafNotAfter returns the expiration timestamp of a PEM-encoded leaf certificate.
+func ParseLeafNotAfter(certPEM []byte) (time.Time, error) {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return time.Time{}, fmt.Errorf("failed to decode PEM certificate")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parse certificate: %w", err)
+	}
+	return cert.NotAfter.UTC(), nil
 }
 
 func randomSerial() (*big.Int, error) {

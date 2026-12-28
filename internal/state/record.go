@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -35,18 +36,56 @@ const (
 	PhaseFailed            Phase = "Failed"
 )
 
+// CRDRecord describes one CRD tracked by a PreviewRecord.
+type CRDRecord struct {
+	Name              string                    `json:"name"`
+	Kind              string                    `json:"kind"`
+	Plural            string                    `json:"plural"`
+	Versions          []string                  `json:"versions"`
+	StorageVersion    string                    `json:"storageVersion"`
+	ConversionEnabled bool                      `json:"conversionEnabled,omitempty"`
+	ProbeSpec         map[string]any            `json:"probeSpec,omitempty"`
+	VersionProbeSpecs map[string]map[string]any `json:"versionProbeSpecs,omitempty"`
+}
+
+// ProbeSpecForVersion returns the readiness DryRun probe spec for a version.
+func (c CRDRecord) ProbeSpecForVersion(version string) map[string]any {
+	if c.VersionProbeSpecs != nil {
+		if spec, ok := c.VersionProbeSpecs[version]; ok && len(spec) > 0 {
+			return spec
+		}
+	}
+	if len(c.ProbeSpec) > 0 {
+		return c.ProbeSpec
+	}
+	return nil
+}
+
 // OwnedResources tracks every platform-applied resource owned by an apislice ApplySet.
 type OwnedResources struct {
 	SystemNamespace    string   `json:"systemNamespace"`
 	TenantNamespaces   []string `json:"tenantNamespaces"`
-	CRD                string   `json:"crd"`
-	ValidatingWebhook  string   `json:"validatingWebhook"`
+	CRD                string   `json:"crd,omitempty"`
+	CRDs               []string `json:"crds,omitempty"`
+	ValidatingWebhook  string   `json:"validatingWebhook,omitempty"`
+	MutatingWebhook    string   `json:"mutatingWebhook,omitempty"`
 	ClusterRole        string   `json:"clusterRole"`
 	ClusterRoleBinding string   `json:"clusterRoleBinding"`
 	ServiceAccount     string   `json:"serviceAccount"`
 	Deployment         string   `json:"deployment"`
 	Service            string   `json:"service"`
 	TLSSecret          string   `json:"tlsSecret"`
+}
+
+// EffectiveCRDs returns all owned CRD names, falling back to legacy single CRD field.
+func (o OwnedResources) EffectiveCRDs() []string {
+	if len(o.CRDs) > 0 {
+		return o.CRDs
+	}
+	if o.CRD != "" {
+		return []string{o.CRD}
+	}
+	return nil
 }
 
 // VerificationScope explicitly states what is verified against real shared staging and what is out of scope.
@@ -57,6 +96,7 @@ type VerificationScope struct {
 
 // RemainingCRInfo describes a CR that has not finished deleting.
 type RemainingCRInfo struct {
+	CRD               string   `json:"crd,omitempty"`
 	Namespace         string   `json:"namespace"`
 	Name              string   `json:"name"`
 	DeletionTimestamp string   `json:"deletionTimestamp,omitempty"`
@@ -81,23 +121,30 @@ type StallDiagnostics struct {
 	RecordedAt                 time.Time         `json:"recordedAt"`
 	RemainingCRs               []RemainingCRInfo `json:"remainingCRs,omitempty"`
 	RemainingManagedNamespaces []string          `json:"remainingManagedNamespaces,omitempty"`
+	ConversionProtectedCRDs    []string          `json:"conversionProtectedCRDs,omitempty"`
 	ControllerPods             []PodHealthInfo   `json:"controllerPods,omitempty"`
 }
 
 // PreviewRecord persists ownership, ApplySet membership, lifecycle phase, verification scope, and diagnostics.
 type PreviewRecord struct {
 	PreviewID         string               `json:"previewID"`
+	Mode              config.SliceMode     `json:"mode,omitempty"`
+	ModeReason        string               `json:"modeReason,omitempty"`
 	ApplySetID        string               `json:"applySetID"`
 	BaseGroup         string               `json:"baseGroup"`
 	TargetGroup       string               `json:"targetGroup"`
 	Version           string               `json:"version"`
 	Kind              string               `json:"kind"`
 	Plural            string               `json:"plural"`
+	CRDs              []CRDRecord          `json:"crds,omitempty"`
 	SystemNamespace   string               `json:"systemNamespace"`
 	TenantNamespaces  []string             `json:"tenantNamespaces"`
 	NamespacePrefix   string               `json:"namespacePrefix"`
 	Image             string               `json:"image"`
 	Phase             Phase                `json:"phase"`
+	TTL               string               `json:"ttl,omitempty"`
+	CertExpiresAt     time.Time            `json:"certExpiresAt,omitempty"`
+	CreatedAt         time.Time            `json:"createdAt,omitempty"`
 	UpdatedAt         time.Time            `json:"updatedAt"`
 	Members           []applyset.MemberRef `json:"members,omitempty"`
 	OwnedResources    OwnedResources       `json:"ownedResources"`
@@ -105,48 +152,173 @@ type PreviewRecord struct {
 	StallDiagnostics  *StallDiagnostics    `json:"stallDiagnostics,omitempty"`
 }
 
+// EffectiveMode returns the slice mode, defaulting to ModeGroup for legacy records.
+func (r *PreviewRecord) EffectiveMode() config.SliceMode {
+	if r.Mode == config.ModeShard {
+		return config.ModeShard
+	}
+	return config.ModeGroup
+}
+
+// EffectiveCRDs returns all CRD records, falling back to legacy single-CRD fields.
+func (r *PreviewRecord) EffectiveCRDs() []CRDRecord {
+	if len(r.CRDs) > 0 {
+		return r.CRDs
+	}
+	if r.Plural != "" && r.Version != "" && r.Kind != "" {
+		name := r.OwnedResources.CRD
+		if name == "" {
+			name = config.PreviewCRDName(r.Plural, r.TargetGroup)
+		}
+		return []CRDRecord{{
+			Name:           name,
+			Kind:           r.Kind,
+			Plural:         r.Plural,
+			Versions:       []string{r.Version},
+			StorageVersion: r.Version,
+		}}
+	}
+	return nil
+}
+
+// NewCRDRecords builds CRDRecord entries from TargetConfig and targetGroup.
+func NewCRDRecords(target *config.TargetConfig, targetGroup string) []CRDRecord {
+	out := make([]CRDRecord, 0, len(target.CRDs))
+	for _, c := range target.CRDs {
+		out = append(out, CRDRecord{
+			Name:              config.PreviewCRDName(c.Plural, targetGroup),
+			Kind:              c.Kind,
+			Plural:            c.Plural,
+			Versions:          append([]string(nil), c.Versions...),
+			StorageVersion:    c.EffectiveStorageVersion(),
+			ConversionEnabled: c.Conversion && len(c.Versions) > 1,
+			ProbeSpec:         c.ProbeSpec,
+			VersionProbeSpecs: c.VersionProbeSpecs,
+		})
+	}
+	return out
+}
+
 // NewVerificationScope returns the explicit staging verification matrix for a slice.
-func NewVerificationScope(baseGroup, targetGroup, version, kind string) VerificationScope {
+func NewVerificationScope(mode config.SliceMode, baseGroup, targetGroup string, crds []CRDRecord) VerificationScope {
+	verified := []string{
+		"Controller-created runtime Namespaces carry staging.example.io/workload-namespace=true and are evaluated by shared staging policies",
+		"Standard apps/v1 Deployments created inside runtime Namespaces are validated by shared staging ValidatingAdmissionPolicy",
+		"Standard v1 Services created inside runtime Namespaces are reconciled by shared staging staging-policy-controller into NetworkPolicies",
+		"Preview controller Namespace and workload mutations are fenced to its own as-<id>-* prefix via ValidatingAdmissionPolicy",
+	}
+	if mode == config.ModeShard {
+		verified = append(verified, fmt.Sprintf("Shared base CRDs (%s) are unchanged; webhooks and reconcilers are isolated via %s label", baseGroup, config.LabelPreviewID))
+		return VerificationScope{
+			VerifiedAgainstStaging: verified,
+			OutOfScope: []string{
+				"CRD schema, validation rule, or version/conversion changes (use --mode=group when API types change)",
+				"Untrusted PR code execution (shared cluster sharding is not a security sandbox)",
+			},
+		}
+	}
+	var kinds []string
+	hasConv := false
+	for _, c := range crds {
+		kinds = append(kinds, fmt.Sprintf("%s/%s %s", baseGroup, c.StorageVersion, c.Kind))
+		if c.ConversionEnabled {
+			hasConv = true
+		}
+	}
+	if hasConv {
+		verified = append(verified, "Multi-version CRD conversion webhook traffic is served from as-<id>-system with slice-local CA bundle and preserved until CR teardown completes")
+	}
 	return VerificationScope{
-		VerifiedAgainstStaging: []string{
-			"Controller-created runtime Namespaces carry staging.example.io/workload-namespace=true and are evaluated by shared staging policies",
-			"Standard apps/v1 Deployments created inside runtime Namespaces are validated by shared staging ValidatingAdmissionPolicy",
-			"Standard v1 Services created inside runtime Namespaces are reconciled by shared staging staging-policy-controller into NetworkPolicies",
-			"Preview controller Namespace and workload mutations are fenced to its own as-<id>-* prefix via ValidatingAdmissionPolicy",
-		},
+		VerifiedAgainstStaging: verified,
 		OutOfScope: []string{
-			fmt.Sprintf("Shared cluster components watching the original GVK (%s/%s %s) directly will not observe slice CRs under %s", baseGroup, version, kind, targetGroup),
+			fmt.Sprintf("Shared cluster components watching the original GVK(s) (%v) directly will not observe slice CRs under %s", kinds, targetGroup),
 			"Untrusted PR code execution (shared cluster slicing is not a security sandbox)",
 		},
 	}
 }
 
-// NewOwnedResources builds canonical resource names for a slice.
-func NewOwnedResources(previewID, targetGroup, plural string, tenantNSNames []string) OwnedResources {
+// NewOwnedResources builds canonical resource names for a slice using default operator naming.
+func NewOwnedResources(previewID string, mode config.SliceMode, crdNames []string, hasValidating, hasMutating bool, tenantNSNames []string) OwnedResources {
+	return NewOwnedResourcesWithOperator(previewID, mode, config.OperatorConfig{
+		ServiceAccountName:   config.OperatorServiceAccountName,
+		DeploymentName:       config.OperatorDeploymentName,
+		WebhookServiceName:   config.WebhookServiceName,
+		WebhookTLSSecretName: config.WebhookTLSSecretName,
+	}, crdNames, hasValidating, hasMutating, tenantNSNames)
+}
+
+// NewOwnedResourcesWithOperator builds canonical resource names using target-specific operator naming.
+func NewOwnedResourcesWithOperator(previewID string, mode config.SliceMode, op config.OperatorConfig, crdNames []string, hasValidating, hasMutating bool, tenantNSNames []string) OwnedResources {
+	if op.ServiceAccountName == "" {
+		op.ServiceAccountName = config.OperatorServiceAccountName
+	}
+	if op.DeploymentName == "" {
+		op.DeploymentName = config.OperatorDeploymentName
+	}
+	if op.WebhookServiceName == "" {
+		op.WebhookServiceName = config.WebhookServiceName
+	}
+	if op.WebhookTLSSecretName == "" {
+		op.WebhookTLSSecretName = config.WebhookTLSSecretName
+	}
 	crName := config.PreviewClusterRoleName(previewID)
 	tenants := append([]string(nil), tenantNSNames...)
+	var ownedCRDs []string
+	primaryCRD := ""
+	if mode != config.ModeShard && len(crdNames) > 0 {
+		ownedCRDs = append([]string(nil), crdNames...)
+		primaryCRD = ownedCRDs[0]
+	}
+	var vwc, mwc string
+	if hasValidating {
+		vwc = config.PreviewWebhookConfigName(previewID)
+	}
+	if hasMutating {
+		mwc = config.PreviewMutatingWebhookConfigName(previewID)
+	}
 	return OwnedResources{
 		SystemNamespace:    config.SystemNamespace(previewID),
 		TenantNamespaces:   tenants,
-		CRD:                config.PreviewCRDName(plural, targetGroup),
-		ValidatingWebhook:  config.PreviewWebhookConfigName(previewID),
+		CRD:                primaryCRD,
+		CRDs:               ownedCRDs,
+		ValidatingWebhook:  vwc,
+		MutatingWebhook:    mwc,
 		ClusterRole:        crName,
 		ClusterRoleBinding: crName,
-		ServiceAccount:     config.OperatorServiceAccountName,
-		Deployment:         config.OperatorDeploymentName,
-		Service:            config.WebhookServiceName,
-		TLSSecret:          config.WebhookTLSSecretName,
+		ServiceAccount:     op.ServiceAccountName,
+		Deployment:         op.DeploymentName,
+		Service:            op.WebhookServiceName,
+		TLSSecret:          op.WebhookTLSSecretName,
 	}
 }
 
 // Save writes or updates the PreviewRecord / KEP-3659 ApplySet parent ConfigMap in config.PlatformNamespace.
 func Save(ctx context.Context, kube kubernetes.Interface, rec *PreviewRecord) error {
-	rec.UpdatedAt = time.Now().UTC()
+	now := time.Now().UTC()
+	cmName := config.PreviewRecordName(rec.PreviewID)
+
+	existing, err := kube.CoreV1().ConfigMaps(config.PlatformNamespace).Get(ctx, cmName, metav1.GetOptions{})
+	getNotFound := apierrors.IsNotFound(err)
+	if err != nil && !getNotFound {
+		return err
+	}
+	if err == nil && rec.CreatedAt.IsZero() {
+		if raw, ok := existing.Data[RecordDataKey]; ok {
+			var prev PreviewRecord
+			if jsonErr := json.Unmarshal([]byte(raw), &prev); jsonErr == nil && !prev.CreatedAt.IsZero() {
+				rec.CreatedAt = prev.CreatedAt
+			}
+		}
+	}
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = now
+	}
+	rec.UpdatedAt = now
+
 	data, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal PreviewRecord: %w", err)
 	}
-	cmName := config.PreviewRecordName(rec.PreviewID)
 	allNS := make([]string, 0, 1+len(rec.TenantNamespaces))
 	if rec.SystemNamespace != "" {
 		allNS = append(allNS, rec.SystemNamespace)
@@ -154,10 +326,10 @@ func Save(ctx context.Context, kube kubernetes.Interface, rec *PreviewRecord) er
 	allNS = append(allNS, rec.TenantNamespaces...)
 
 	parentLabels := applyset.ParentLabels(rec.ApplySetID, rec.PreviewID)
+	parentLabels[config.LabelShardMode] = string(rec.EffectiveMode())
 	parentAnnotations := applyset.ParentAnnotations(rec.Members, allNS)
 
-	existing, err := kube.CoreV1().ConfigMaps(config.PlatformNamespace).Get(ctx, cmName, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
+	if getNotFound {
 		cm := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        cmName,
@@ -168,9 +340,6 @@ func Save(ctx context.Context, kube kubernetes.Interface, rec *PreviewRecord) er
 			Data: map[string]string{RecordDataKey: string(data)},
 		}
 		_, err = kube.CoreV1().ConfigMaps(config.PlatformNamespace).Create(ctx, cm, metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
 		return err
 	}
 	if existing.Labels == nil {
@@ -209,6 +378,35 @@ func Load(ctx context.Context, kube kubernetes.Interface, previewID string) (*Pr
 		return nil, fmt.Errorf("unmarshal PreviewRecord: %w", err)
 	}
 	return &rec, nil
+}
+
+// List returns all managed PreviewRecords stored in config.PlatformNamespace sorted by PreviewID.
+func List(ctx context.Context, kube kubernetes.Interface) ([]*PreviewRecord, error) {
+	list, err := kube.CoreV1().ConfigMaps(config.PlatformNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: config.LabelManagedBy + "=" + config.LabelManagedByValue,
+	})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*PreviewRecord, 0, len(list.Items))
+	for _, cm := range list.Items {
+		raw, ok := cm.Data[RecordDataKey]
+		if !ok {
+			continue
+		}
+		var rec PreviewRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			return nil, fmt.Errorf("unmarshal PreviewRecord from %s/%s: %w", cm.Namespace, cm.Name, err)
+		}
+		out = append(out, &rec)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].PreviewID < out[j].PreviewID
+	})
+	return out, nil
 }
 
 // Delete removes the PreviewRecord / ApplySet parent ConfigMap for previewID.

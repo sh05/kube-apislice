@@ -2,6 +2,7 @@ package kube
 
 import (
 	"fmt"
+	"os"
 
 	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	"k8s.io/client-go/dynamic"
@@ -18,8 +19,14 @@ type Clients struct {
 	Dynamic dynamic.Interface
 }
 
-// NewClients loads a kubeconfig file with an explicit context override.
+// NewClients loads an explicit kubeconfig/context, or uses in-cluster config when running inside a Pod
+// without kubeconfig flags/env, falling back to standard clientcmd loading rules.
 func NewClients(kubeconfigPath, contextName string) (*Clients, error) {
+	if kubeconfigPath == "" && contextName == "" && os.Getenv("KUBECONFIG") == "" {
+		if cfg, err := rest.InClusterConfig(); err == nil {
+			return NewClientsFromConfig(cfg)
+		}
+	}
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
 	if kubeconfigPath != "" {
 		loadingRules.ExplicitPath = kubeconfigPath

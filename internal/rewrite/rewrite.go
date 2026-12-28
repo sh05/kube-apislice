@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/sh05/kube-apislice/internal/config"
@@ -43,7 +44,8 @@ var (
 )
 
 // Rewrite copies SourceDir into BaselineDir and OutputDir, runs controller-gen on BaselineDir,
-// rewrites API group references in OutputDir, and regenerates deepcopy/CRD/RBAC/webhook manifests.
+// rewrites API group references in OutputDir (Go AST, markers, samples, Kustomize YAML), and
+// regenerates deepcopy/CRD/RBAC/webhook manifests.
 func Rewrite(ctx context.Context, opts Options) (*RewriteResult, error) {
 	if opts.Target == nil {
 		return nil, fmt.Errorf("target config is required")
@@ -67,12 +69,17 @@ func Rewrite(ctx context.Context, opts Options) (*RewriteResult, error) {
 		return nil, fmt.Errorf("copy output workspace: %w", err)
 	}
 
-	if err := runControllerGen(ctx, controllerGen, opts.BaselineDir); err != nil {
+	if err := runControllerGen(ctx, controllerGen, opts.BaselineDir, opts.Target); err != nil {
 		return nil, fmt.Errorf("run controller-gen on baseline: %w", err)
 	}
 
+	goFiles, err := expandGoReferenceFiles(opts.OutputDir, opts.Target.GoReferenceFiles)
+	if err != nil {
+		return nil, fmt.Errorf("expand goReferenceFiles: %w", err)
+	}
+
 	var rewritten []string
-	for _, rel := range opts.Target.GoReferenceFiles {
+	for _, rel := range goFiles {
 		path := filepath.Join(opts.OutputDir, rel)
 		changed, err := rewriteGoFile(path, opts.Target.BaseGroup, targetGroup, baseDashed, targetDashed)
 		if err != nil {
@@ -83,19 +90,24 @@ func Rewrite(ctx context.Context, opts Options) (*RewriteResult, error) {
 		}
 	}
 
-	sampleDir := filepath.Join(opts.OutputDir, "config", "samples")
-	sampleFiles, err := rewriteSampleDir(sampleDir, opts.Target.BaseGroup, targetGroup, opts.Target.Version)
+	sampleDir := filepath.Join(opts.OutputDir, opts.Target.SamplesDir())
+	sampleFiles, err := rewriteSampleDir(sampleDir, opts.Target.SamplesDir(), opts.Target.BaseGroup, targetGroup, opts.Target.AllVersions())
 	if err != nil {
 		return nil, fmt.Errorf("rewrite samples: %w", err)
 	}
 	rewritten = append(rewritten, sampleFiles...)
 
-	oldCRD := filepath.Join(opts.OutputDir, "config", "crd", "bases", config.PreviewCRDFilename(opts.Target.BaseGroup, opts.Target.Plural))
-	if err := os.Remove(oldCRD); err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("remove old CRD %s: %w", oldCRD, err)
+	kustomizeFiles, err := rewriteKustomizeYAML(opts.OutputDir, opts.Target, opts.Target.BaseGroup, targetGroup, baseDashed, targetDashed)
+	if err != nil {
+		return nil, fmt.Errorf("rewrite kustomize manifests: %w", err)
+	}
+	rewritten = append(rewritten, kustomizeFiles...)
+
+	if err := removeBaseCRDFiles(filepath.Join(opts.OutputDir, opts.Target.CRDBasesDir()), opts.Target.BaseGroup); err != nil {
+		return nil, err
 	}
 
-	if err := runControllerGen(ctx, controllerGen, opts.OutputDir); err != nil {
+	if err := runControllerGen(ctx, controllerGen, opts.OutputDir, opts.Target); err != nil {
 		return nil, fmt.Errorf("run controller-gen on rewritten output: %w", err)
 	}
 
@@ -107,6 +119,83 @@ func Rewrite(ctx context.Context, opts Options) (*RewriteResult, error) {
 		OutputDir:      opts.OutputDir,
 		RewrittenFiles: rewritten,
 	}, nil
+}
+
+func expandGoReferenceFiles(root string, patterns []string) ([]string, error) {
+	seen := map[string]bool{}
+	var out []string
+	for _, pat := range patterns {
+		pat = filepath.ToSlash(strings.TrimSpace(pat))
+		if pat == "" {
+			continue
+		}
+		if strings.HasSuffix(pat, "/...") {
+			sub := strings.TrimSuffix(pat, "/...")
+			sub = strings.TrimPrefix(sub, "./")
+			dir := filepath.Join(root, filepath.FromSlash(sub))
+			if _, err := os.Stat(dir); os.IsNotExist(err) {
+				continue
+			}
+			err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if d.IsDir() {
+					if d.Name() == ".git" || d.Name() == "bin" {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				name := d.Name()
+				if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || name == "zz_generated.deepcopy.go" {
+					return nil
+				}
+				rel, err := filepath.Rel(root, path)
+				if err != nil {
+					return err
+				}
+				if !seen[rel] {
+					seen[rel] = true
+					out = append(out, rel)
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		rel := filepath.FromSlash(strings.TrimPrefix(pat, "./"))
+		if !seen[rel] {
+			seen[rel] = true
+			out = append(out, rel)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func removeBaseCRDFiles(crdBasesDir, baseGroup string) error {
+	entries, err := os.ReadDir(crdBasesDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read CRD bases dir %s: %w", crdBasesDir, err)
+	}
+	prefix := baseGroup + "_"
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(e.Name(), prefix) && (strings.HasSuffix(e.Name(), ".yaml") || strings.HasSuffix(e.Name(), ".yml")) {
+			p := filepath.Join(crdBasesDir, e.Name())
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove old CRD %s: %w", p, err)
+			}
+		}
+	}
+	return nil
 }
 
 func resolveControllerGen(configured string) (string, error) {
@@ -132,17 +221,28 @@ func resolveControllerGen(configured string) (string, error) {
 	return found, nil
 }
 
-func runControllerGen(ctx context.Context, bin, dir string) error {
+func runControllerGen(ctx context.Context, bin, dir string, target *config.TargetConfig) error {
+	cg := target.EffectiveControllerGen()
+	crdBasesDir := filepath.ToSlash(target.CRDBasesDir())
+	rbacDir := filepath.ToSlash(filepath.Dir(target.RBACFile()))
+	webhookDir := filepath.ToSlash(filepath.Dir(target.WebhookFile()))
+
+	// Stage 1: deepcopy generation so subsequent CRD/RBAC/webhook stages see fresh generated methods.
+	objCmd := exec.CommandContext(ctx, bin, "object", "paths="+cg.APIPaths)
+	objCmd.Dir = dir
+	if out, err := objCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("controller-gen object failed in %s: %w\n%s", dir, err, string(out))
+	}
+
+	// Stage 2: CRD, RBAC, and webhook generation.
 	args := []string{
-		`object`, `paths=./api/...`,
-		`crd`, `paths=./api/...`, `output:crd:artifacts:config=config/crd/bases`,
-		`rbac:roleName=app-operator-role`, `paths=./internal/...`, `output:rbac:artifacts:config=config/rbac`,
-		`webhook`, `paths=./internal/...`, `output:webhook:artifacts:config=config/webhook`,
+		"crd", "paths=" + cg.APIPaths, "output:crd:artifacts:config=" + crdBasesDir,
+		"rbac:roleName=" + cg.RBACRoleName, "paths=" + cg.InternalPaths, "output:rbac:artifacts:config=" + rbacDir,
+		"webhook", "paths=" + cg.InternalPaths, "output:webhook:artifacts:config=" + webhookDir,
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("controller-gen failed in %s: %w\n%s", dir, err, string(out))
 	}
 	return nil
@@ -217,13 +317,9 @@ func rewriteGoFile(path, baseGroup, targetGroup, baseDashed, targetDashed string
 	}
 
 	// Apply edits in descending offset order to keep earlier offsets valid.
-	for i := 0; i < len(edits); i++ {
-		for j := i + 1; j < len(edits); j++ {
-			if edits[j].start > edits[i].start {
-				edits[i], edits[j] = edits[j], edits[i]
-			}
-		}
-	}
+	sort.Slice(edits, func(i, j int) bool {
+		return edits[i].start > edits[j].start
+	})
 
 	out := string(src)
 	for _, ed := range edits {
@@ -255,15 +351,15 @@ func rewriteKubebuilderComment(text, baseGroup, targetGroup, baseDashed, targetD
 	case strings.Contains(text, "+kubebuilder:rbac:"):
 		return strings.ReplaceAll(text, "groups="+baseGroup, "groups="+targetGroup)
 	case strings.Contains(text, "+kubebuilder:webhook:"):
-		updated := strings.ReplaceAll(text, baseGroup, targetGroup)
-		updated = strings.ReplaceAll(updated, baseDashed, targetDashed)
+		updated := replaceAvoidingTarget(text, baseGroup, targetGroup)
+		updated = replaceAvoidingTarget(updated, baseDashed, targetDashed)
 		return updated
 	default:
 		return text
 	}
 }
 
-func rewriteSampleDir(sampleDir, baseGroup, targetGroup, version string) ([]string, error) {
+func rewriteSampleDir(sampleDir, relSampleDir, baseGroup, targetGroup string, versions []string) ([]string, error) {
 	entries, err := os.ReadDir(sampleDir)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -271,8 +367,10 @@ func rewriteSampleDir(sampleDir, baseGroup, targetGroup, version string) ([]stri
 	if err != nil {
 		return nil, err
 	}
-	oldAV := baseGroup + "/" + version
-	newAV := targetGroup + "/" + version
+	verSet := map[string]bool{}
+	for _, v := range versions {
+		verSet[v] = true
+	}
 	var changed []string
 	for _, e := range entries {
 		if e.IsDir() {
@@ -288,8 +386,15 @@ func rewriteSampleDir(sampleDir, baseGroup, targetGroup, version string) ([]stri
 		}
 		updated := apiVersionRe.ReplaceAllStringFunc(string(data), func(m string) string {
 			sub := apiVersionRe.FindStringSubmatch(m)
-			if len(sub) == 3 && sub[2] == oldAV {
-				return sub[1] + newAV
+			if len(sub) != 3 {
+				return m
+			}
+			prefix := baseGroup + "/"
+			if strings.HasPrefix(sub[2], prefix) {
+				ver := strings.TrimPrefix(sub[2], prefix)
+				if len(verSet) == 0 || verSet[ver] {
+					return sub[1] + targetGroup + "/" + ver
+				}
 			}
 			return m
 		})
@@ -297,10 +402,85 @@ func rewriteSampleDir(sampleDir, baseGroup, targetGroup, version string) ([]stri
 			if err := os.WriteFile(p, []byte(updated), 0o644); err != nil {
 				return nil, err
 			}
-			changed = append(changed, filepath.Join("config", "samples", e.Name()))
+			changed = append(changed, filepath.Join(relSampleDir, e.Name()))
 		}
 	}
 	return changed, nil
+}
+
+func rewriteKustomizeYAML(outputDir string, target *config.TargetConfig, baseGroup, targetGroup, baseDashed, targetDashed string) ([]string, error) {
+	skipFiles := map[string]bool{
+		filepath.Clean(target.RBACFile()):    true,
+		filepath.Clean(target.WebhookFile()): true,
+	}
+	skipDirs := []string{
+		filepath.Clean(target.CRDBasesDir()),
+		filepath.Clean(target.SamplesDir()),
+	}
+	isSkippedDir := func(rel string) bool {
+		clean := filepath.Clean(rel)
+		for _, sd := range skipDirs {
+			if clean == sd || strings.HasPrefix(clean, sd+string(filepath.Separator)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	seen := map[string]bool{}
+	var changed []string
+	for _, md := range target.ManifestDirs {
+		absDir := filepath.Join(outputDir, filepath.Clean(md))
+		if _, err := os.Stat(absDir); os.IsNotExist(err) {
+			continue
+		}
+		err := filepath.WalkDir(absDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), ".yaml") && !strings.HasSuffix(d.Name(), ".yml") {
+				return nil
+			}
+			rel, err := filepath.Rel(outputDir, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.Clean(rel)
+			if seen[rel] || skipFiles[rel] || isSkippedDir(rel) {
+				return nil
+			}
+			seen[rel] = true
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			orig := string(data)
+			updated := replaceAvoidingTarget(orig, baseGroup, targetGroup)
+			updated = replaceAvoidingTarget(updated, baseDashed, targetDashed)
+			if updated != orig {
+				if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+					return err
+				}
+				changed = append(changed, rel)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	sort.Strings(changed)
+	return changed, nil
+}
+
+func replaceAvoidingTarget(s, base, target string) string {
+	const placeholder = "\x00__APISLICE_TARGET__\x00"
+	masked := strings.ReplaceAll(s, target, placeholder)
+	masked = strings.ReplaceAll(masked, base, target)
+	return strings.ReplaceAll(masked, placeholder, target)
 }
 
 func resetAndCopyDir(src, dst string) error {
@@ -342,7 +522,7 @@ func copyFile(src, dst string, mode fs.FileMode) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err

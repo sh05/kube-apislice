@@ -34,6 +34,8 @@ func TestRewriteAndAuditsForMainAndPRPatches(t *testing.T) {
 		{name: "base", previewID: "pr-base"},
 		{name: "pr-a", previewID: "pr-a", patchFile: filepath.Join(repoRoot, "e2e", "fixtures", "pr-a.patch")},
 		{name: "pr-b", previewID: "pr-b", patchFile: filepath.Join(repoRoot, "e2e", "fixtures", "pr-b.patch")},
+		{name: "pr-shard", previewID: "pr-shard", patchFile: filepath.Join(repoRoot, "e2e", "fixtures", "pr-shard.patch")},
+		{name: "pr-conv", previewID: "pr-conv", patchFile: filepath.Join(repoRoot, "e2e", "fixtures", "pr-conv.patch")},
 	}
 
 	for _, tc := range cases {
@@ -69,7 +71,7 @@ func TestRewriteAndAuditsForMainAndPRPatches(t *testing.T) {
 				t.Fatalf("Rewrite: %v", err)
 			}
 
-			diffRep, err := DiffAudit(baselineDir, outputDir, target.BaseGroup, res.TargetGroup, target.Plural)
+			diffRep, err := DiffAudit(baselineDir, outputDir, target.BaseGroup, res.TargetGroup, target.CRDBasesDir())
 			if err != nil {
 				t.Fatalf("DiffAudit: %v", err)
 			}
@@ -124,7 +126,7 @@ func TestDiffAuditDetectsUnintendedChange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	diffRep, err := DiffAudit(baselineDir, outputDir, target.BaseGroup, res.TargetGroup, target.Plural)
+	diffRep, err := DiffAudit(baselineDir, outputDir, target.BaseGroup, res.TargetGroup, target.CRDBasesDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +163,7 @@ func TestResidualAuditDetectsUnconvertedReferences(t *testing.T) {
 		{
 			name:    "CRD leftover",
 			relPath: filepath.Join("config", "crd", "bases", "pr-res.workloads.example.io_appworkloads.yaml"),
-			content: "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: appworkloads.workloads.example.io\nspec:\n  group: workloads.example.io\n",
+			content: "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: appworkloads.workloads.example.io\nspec:\n  group: workloads.example.io\n  names:\n    plural: appworkloads\n",
 			wantHit: "spec.group",
 		},
 		{

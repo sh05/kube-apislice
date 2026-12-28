@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 // Bundle holds all Kubernetes objects synthesized by apislice for a single slice (or main).
 type Bundle struct {
 	PreviewID          string
+	Mode               config.SliceMode
 	ApplySetID         string
 	BaseGroup          string
 	TargetGroup        string
@@ -39,19 +41,21 @@ type Bundle struct {
 	TenantNSNames      []string
 	Image              string
 	Secret             *corev1.Secret
-	CRD                *apiextensionsv1.CustomResourceDefinition
+	CRDs               []*apiextensionsv1.CustomResourceDefinition
 	ServiceAccount     *corev1.ServiceAccount
 	ClusterRole        *rbacv1.ClusterRole
 	ClusterRoleBinding *rbacv1.ClusterRoleBinding
 	Deployment         *appsv1.Deployment
 	Service            *corev1.Service
 	ValidatingWebhook  *admissionregistrationv1.ValidatingWebhookConfiguration
+	MutatingWebhook    *admissionregistrationv1.MutatingWebhookConfiguration
 	Samples            []*unstructured.Unstructured
 }
 
 // BuildOptions configures BuildBundle.
 type BuildOptions struct {
 	PreviewID        string
+	Mode             config.SliceMode
 	OutputDir        string
 	Target           *config.TargetConfig
 	Image            string
@@ -59,8 +63,25 @@ type BuildOptions struct {
 	TenantNamespaces []string
 }
 
+type loadedArtifacts struct {
+	CRDs              []*apiextensionsv1.CustomResourceDefinition
+	ClusterRole       *rbacv1.ClusterRole
+	ServiceAccount    *corev1.ServiceAccount
+	Deployment        *appsv1.Deployment
+	Service           *corev1.Service
+	ValidatingWebhook *admissionregistrationv1.ValidatingWebhookConfiguration
+	MutatingWebhook   *admissionregistrationv1.MutatingWebhookConfiguration
+}
+
 // BuildBundle constructs a multi-tenant, ApplySet-labeled, VAP-fenced preview Bundle.
+// In ModeGroup it isolates all CRDs under <previewID>.<baseGroup>.
+// In ModeShard it omits shared CRDs and locks webhooks + samples with apislice.sh05.dev/preview-id.
 func BuildBundle(opts BuildOptions) (*Bundle, error) {
+	return BuildBundleContext(context.Background(), opts)
+}
+
+// BuildBundleContext constructs a preview Bundle using ctx for optional Kustomize rendering.
+func BuildBundleContext(ctx context.Context, opts BuildOptions) (*Bundle, error) {
 	if opts.Target == nil {
 		return nil, fmt.Errorf("target config is required")
 	}
@@ -73,6 +94,64 @@ func BuildBundle(opts BuildOptions) (*Bundle, error) {
 	if strings.TrimSpace(opts.Image) == "" {
 		return nil, fmt.Errorf("image is required")
 	}
+
+	art, err := loadArtifacts(ctx, opts.OutputDir, opts.Target)
+	if err != nil {
+		return nil, err
+	}
+	return assembleBundle(opts, art)
+}
+
+// BuildBundleFromManifestDocs constructs a preview Bundle from raw YAML manifest documents
+// (used by the in-cluster PreviewSlice Operator so it never touches a source repo checkout).
+func BuildBundleFromManifestDocs(opts BuildOptions, docs map[string][]byte) (*Bundle, error) {
+	if opts.Target == nil {
+		return nil, fmt.Errorf("target config is required")
+	}
+	if err := config.ValidatePreviewID(opts.PreviewID); err != nil {
+		return nil, err
+	}
+	if opts.TLS == nil || len(opts.TLS.CABundle) == 0 {
+		return nil, fmt.Errorf("TLS bundle is required")
+	}
+	if strings.TrimSpace(opts.Image) == "" {
+		return nil, fmt.Errorf("image is required")
+	}
+
+	var combined bytes.Buffer
+	keys := make([]string, 0, len(docs))
+	for k := range docs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		data := bytes.TrimSpace(docs[k])
+		if len(data) == 0 {
+			continue
+		}
+		if combined.Len() > 0 {
+			combined.WriteString("\n---\n")
+		}
+		combined.Write(data)
+		combined.WriteByte('\n')
+	}
+	art, err := decodeArtifactsYAML(combined.Bytes(), "BundleConfigMap")
+	if err != nil {
+		return nil, err
+	}
+	return assembleBundle(opts, art)
+}
+
+func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
+	mode := opts.Mode
+	if mode == "" || mode == config.ModeAuto {
+		mode = config.ModeGroup
+	}
+	if mode != config.ModeGroup && mode != config.ModeShard {
+		return nil, fmt.Errorf("unsupported bundle mode %q", mode)
+	}
+
+	op := opts.Target.EffectiveOperator()
 
 	logicalTenants := opts.TenantNamespaces
 	if len(logicalTenants) == 0 {
@@ -94,11 +173,15 @@ func BuildBundle(opts BuildOptions) (*Bundle, error) {
 	sort.Strings(tenantNSNames)
 
 	targetGroup := config.TargetGroup(opts.PreviewID, opts.Target.BaseGroup)
+	if mode == config.ModeShard {
+		targetGroup = opts.Target.BaseGroup
+	}
 	prefix := config.NamespacePrefix(opts.PreviewID)
 	systemNSName := config.SystemNamespace(opts.PreviewID)
 	recordName := config.PreviewRecordName(opts.PreviewID)
 	applySetID := applyset.ComputeID(recordName, config.PlatformNamespace, "ConfigMap", "")
 	memberLabels := applyset.MemberLabels(applySetID, opts.PreviewID)
+	memberLabels[config.LabelShardMode] = string(mode)
 
 	systemNS := &corev1.Namespace{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
@@ -125,21 +208,27 @@ func BuildBundle(opts BuildOptions) (*Bundle, error) {
 		})
 	}
 
-	crd, err := loadCRD(filepath.Join(opts.OutputDir, "config", "crd", "bases", config.PreviewCRDFilename(targetGroup, opts.Target.Plural)))
-	if err != nil {
-		return nil, err
-	}
-	crd.Labels = mergeMaps(crd.Labels, memberLabels)
-
-	rawRole, err := loadClusterRole(filepath.Join(opts.OutputDir, "config", "rbac", "role.yaml"))
-	if err != nil {
-		return nil, err
+	var crds []*apiextensionsv1.CustomResourceDefinition
+	if mode == config.ModeGroup {
+		if len(art.CRDs) == 0 {
+			return nil, fmt.Errorf("no CRDs loaded for group mode")
+		}
+		for _, crd := range art.CRDs {
+			crdCopy := crd.DeepCopy()
+			crdCopy.Labels = mergeMaps(crdCopy.Labels, memberLabels)
+			var crdCfg *config.CRDConfig
+			if cfg, ok := opts.Target.FindCRD(crdCopy.Spec.Names.Plural); ok {
+				crdCfg = &cfg
+			}
+			wireCRDConversion(crdCopy, crdCfg, systemNSName, op.WebhookServiceName, opts.TLS.CABundle)
+			crds = append(crds, crdCopy)
+		}
 	}
 
 	sa := &corev1.ServiceAccount{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceAccount"},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      config.OperatorServiceAccountName,
+			Name:      op.ServiceAccountName,
 			Namespace: systemNSName,
 			Labels:    memberLabels,
 		},
@@ -152,7 +241,7 @@ func BuildBundle(opts BuildOptions) (*Bundle, error) {
 			Name:   crName,
 			Labels: memberLabels,
 		},
-		Rules: rawRole.Rules,
+		Rules: art.ClusterRole.Rules,
 	}
 	clusterRoleBinding := &rbacv1.ClusterRoleBinding{
 		TypeMeta: metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRoleBinding"},
@@ -177,7 +266,7 @@ func BuildBundle(opts BuildOptions) (*Bundle, error) {
 	secret := &corev1.Secret{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      config.WebhookTLSSecretName,
+			Name:      op.WebhookTLSSecretName,
 			Namespace: systemNSName,
 			Labels:    memberLabels,
 		},
@@ -189,30 +278,83 @@ func BuildBundle(opts BuildOptions) (*Bundle, error) {
 		},
 	}
 
-	dep := buildOperatorDeployment(systemNSName, opts.PreviewID, opts.PreviewID, prefix, opts.Image, memberLabels, opts.TLS.ServerCert)
-	svc := buildWebhookService(systemNSName, opts.PreviewID, memberLabels)
-
-	vwc, err := loadAndHardenWebhook(
-		filepath.Join(opts.OutputDir, "config", "webhook", "manifests.yaml"),
-		config.PreviewWebhookConfigName(opts.PreviewID),
+	dep := normalizeOperatorDeployment(
+		art.Deployment,
+		op,
 		systemNSName,
-		opts.TLS.CABundle,
+		opts.PreviewID,
+		opts.PreviewID,
+		prefix,
+		mode == config.ModeShard,
+		opts.Image,
 		memberLabels,
-		map[string]string{
+		opts.TLS.ServerCert,
+	)
+	svc := buildWebhookService(op, systemNSName, opts.PreviewID, memberLabels)
+
+	nsSelector := &metav1.LabelSelector{
+		MatchLabels: map[string]string{
 			config.LabelPreviewID: opts.PreviewID,
 		},
-	)
-	if err != nil {
-		return nil, err
+	}
+	var objSelector *metav1.LabelSelector
+	if mode == config.ModeShard {
+		objSelector = &metav1.LabelSelector{
+			MatchLabels: map[string]string{
+				config.LabelPreviewID: opts.PreviewID,
+			},
+		}
 	}
 
-	samples, err := loadSamples(filepath.Join(opts.OutputDir, "config", "samples"), tenantNSNames[0])
-	if err != nil {
-		return nil, err
+	var vwc *admissionregistrationv1.ValidatingWebhookConfiguration
+	if art.ValidatingWebhook != nil {
+		vwc = hardenValidatingWebhook(
+			art.ValidatingWebhook,
+			config.PreviewWebhookConfigName(opts.PreviewID),
+			systemNSName,
+			op.WebhookServiceName,
+			opts.TLS.CABundle,
+			memberLabels,
+			nsSelector,
+			objSelector,
+		)
+	}
+	var mwc *admissionregistrationv1.MutatingWebhookConfiguration
+	if art.MutatingWebhook != nil {
+		mwc = hardenMutatingWebhook(
+			art.MutatingWebhook,
+			config.PreviewMutatingWebhookConfigName(opts.PreviewID),
+			systemNSName,
+			op.WebhookServiceName,
+			opts.TLS.CABundle,
+			memberLabels,
+			nsSelector,
+			objSelector,
+		)
+	}
+
+	var samples []*unstructured.Unstructured
+	if opts.OutputDir != "" {
+		var err error
+		samples, err = loadSamples(filepath.Join(opts.OutputDir, opts.Target.SamplesDir()), tenantNSNames[0])
+		if err != nil {
+			return nil, err
+		}
+		if mode == config.ModeShard {
+			for _, s := range samples {
+				lbls := s.GetLabels()
+				if lbls == nil {
+					lbls = map[string]string{}
+				}
+				lbls[config.LabelPreviewID] = opts.PreviewID
+				s.SetLabels(lbls)
+			}
+		}
 	}
 
 	return &Bundle{
 		PreviewID:          opts.PreviewID,
+		Mode:               mode,
 		ApplySetID:         applySetID,
 		BaseGroup:          opts.Target.BaseGroup,
 		TargetGroup:        targetGroup,
@@ -223,13 +365,14 @@ func BuildBundle(opts BuildOptions) (*Bundle, error) {
 		TenantNSNames:      tenantNSNames,
 		Image:              opts.Image,
 		Secret:             secret,
-		CRD:                crd,
+		CRDs:               crds,
 		ServiceAccount:     sa,
 		ClusterRole:        clusterRole,
 		ClusterRoleBinding: clusterRoleBinding,
 		Deployment:         dep,
 		Service:            svc,
 		ValidatingWebhook:  vwc,
+		MutatingWebhook:    mwc,
 		Samples:            samples,
 	}, nil
 }
@@ -247,9 +390,9 @@ func (b *Bundle) MemberRefs() []applyset.MemberRef {
 			Group: "", Version: "v1", Kind: "Namespace", Resource: "namespaces", Name: ns.Name,
 		})
 	}
-	if b.CRD != nil {
+	for _, crd := range b.CRDs {
 		refs = append(refs, applyset.MemberRef{
-			Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition", Resource: "customresourcedefinitions", Name: b.CRD.Name,
+			Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition", Resource: "customresourcedefinitions", Name: crd.Name,
 		})
 	}
 	if b.Secret != nil {
@@ -287,6 +430,11 @@ func (b *Bundle) MemberRefs() []applyset.MemberRef {
 			Group: "admissionregistration.k8s.io", Version: "v1", Kind: "ValidatingWebhookConfiguration", Resource: "validatingwebhookconfigurations", Name: b.ValidatingWebhook.Name,
 		})
 	}
+	if b.MutatingWebhook != nil {
+		refs = append(refs, applyset.MemberRef{
+			Group: "admissionregistration.k8s.io", Version: "v1", Kind: "MutatingWebhookConfiguration", Resource: "mutatingwebhookconfigurations", Name: b.MutatingWebhook.Name,
+		})
+	}
 	return refs
 }
 
@@ -302,30 +450,37 @@ func (b *Bundle) AllNamespaces() []string {
 }
 
 // BuildMainBundle constructs the baseline multi-tenant main operator bundle
-// (control plane in app-system, webhooks covering namespaces labeled apislice.sh05.dev/main-tenant=true).
+// (control plane in app-system, webhooks covering main tenants and excluding preview-id CRs).
 func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string, tls *certs.Bundle) (*Bundle, error) {
 	const operatorNS = "app-system"
 	labels := map[string]string{
 		"app.kubernetes.io/name":    "app-operator",
 		"app.kubernetes.io/part-of": "app-operator-main",
 	}
-	crd, err := loadCRD(filepath.Join(sourceDir, "config", "crd", "bases", config.PreviewCRDFilename(target.BaseGroup, target.Plural)))
+	art, err := loadArtifacts(context.Background(), sourceDir, target)
 	if err != nil {
 		return nil, err
 	}
-	rawRole, err := loadClusterRole(filepath.Join(sourceDir, "config", "rbac", "role.yaml"))
-	if err != nil {
-		return nil, err
+	op := target.EffectiveOperator()
+	crds := make([]*apiextensionsv1.CustomResourceDefinition, 0, len(art.CRDs))
+	for _, crd := range art.CRDs {
+		c := crd.DeepCopy()
+		var crdCfg *config.CRDConfig
+		if cfg, ok := target.FindCRD(c.Spec.Names.Plural); ok {
+			crdCfg = &cfg
+		}
+		wireCRDConversion(c, crdCfg, operatorNS, op.WebhookServiceName, tls.CABundle)
+		crds = append(crds, c)
 	}
 
 	sa := &corev1.ServiceAccount{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceAccount"},
-		ObjectMeta: metav1.ObjectMeta{Name: config.OperatorServiceAccountName, Namespace: operatorNS, Labels: labels},
+		ObjectMeta: metav1.ObjectMeta{Name: op.ServiceAccountName, Namespace: operatorNS, Labels: labels},
 	}
 	clusterRole := &rbacv1.ClusterRole{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRole"},
 		ObjectMeta: metav1.ObjectMeta{Name: "app-operator-main-controller", Labels: labels},
-		Rules:      rawRole.Rules,
+		Rules:      art.ClusterRole.Rules,
 	}
 	clusterRoleBinding := &rbacv1.ClusterRoleBinding{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRoleBinding"},
@@ -335,7 +490,7 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 	}
 	secret := &corev1.Secret{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
-		ObjectMeta: metav1.ObjectMeta{Name: config.WebhookTLSSecretName, Namespace: operatorNS, Labels: labels},
+		ObjectMeta: metav1.ObjectMeta{Name: op.WebhookTLSSecretName, Namespace: operatorNS, Labels: labels},
 		Type:       corev1.SecretTypeTLS,
 		Data: map[string][]byte{
 			"ca.crt":  tls.CABundle,
@@ -343,37 +498,49 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 			"tls.key": tls.ServerKey,
 		},
 	}
-	dep := buildOperatorDeployment(operatorNS, "main", "", "", image, labels, tls.ServerCert)
-	svc := buildWebhookService(operatorNS, "main", labels)
-	vwc, err := loadAndHardenWebhook(
-		filepath.Join(sourceDir, "config", "webhook", "manifests.yaml"),
-		"app-operator-main-validating",
-		operatorNS,
-		tls.CABundle,
-		labels,
-		map[string]string{
+	dep := normalizeOperatorDeployment(art.Deployment, op, operatorNS, "main", "", "", false, image, labels, tls.ServerCert)
+	svc := buildWebhookService(op, operatorNS, "main", labels)
+
+	nsSelector := &metav1.LabelSelector{
+		MatchLabels: map[string]string{
 			config.LabelMainTenant: "true",
 		},
-	)
-	if err != nil {
-		return nil, err
+	}
+	objSelector := &metav1.LabelSelector{
+		MatchExpressions: []metav1.LabelSelectorRequirement{
+			{
+				Key:      config.LabelPreviewID,
+				Operator: metav1.LabelSelectorOpDoesNotExist,
+			},
+		},
+	}
+
+	var vwc *admissionregistrationv1.ValidatingWebhookConfiguration
+	if art.ValidatingWebhook != nil {
+		vwc = hardenValidatingWebhook(art.ValidatingWebhook, "app-operator-main-validating", operatorNS, op.WebhookServiceName, tls.CABundle, labels, nsSelector, objSelector)
+	}
+	var mwc *admissionregistrationv1.MutatingWebhookConfiguration
+	if art.MutatingWebhook != nil {
+		mwc = hardenMutatingWebhook(art.MutatingWebhook, "app-operator-main-mutating", operatorNS, op.WebhookServiceName, tls.CABundle, labels, nsSelector, objSelector)
 	}
 
 	return &Bundle{
 		PreviewID:          "main",
+		Mode:               config.ModeGroup,
 		BaseGroup:          target.BaseGroup,
 		TargetGroup:        target.BaseGroup,
 		SystemNSName:       operatorNS,
 		TenantNSNames:      append([]string(nil), config.DefaultTenantNamespaces...),
 		Image:              image,
 		Secret:             secret,
-		CRD:                crd,
+		CRDs:               crds,
 		ServiceAccount:     sa,
 		ClusterRole:        clusterRole,
 		ClusterRoleBinding: clusterRoleBinding,
 		Deployment:         dep,
 		Service:            svc,
 		ValidatingWebhook:  vwc,
+		MutatingWebhook:    mwc,
 	}, nil
 }
 
@@ -401,8 +568,10 @@ func (b *Bundle) RenderYAMLFiles() (map[string][]byte, error) {
 			return nil, err
 		}
 	}
-	if err := add("10-crd.yaml", b.CRD); err != nil {
-		return nil, err
+	for i, crd := range b.CRDs {
+		if err := add(fmt.Sprintf("10-crd-%02d-%s.yaml", i, crd.Spec.Names.Plural), crd); err != nil {
+			return nil, err
+		}
 	}
 	if err := add("20-secret-tls.yaml", b.Secret); err != nil {
 		return nil, err
@@ -422,8 +591,15 @@ func (b *Bundle) RenderYAMLFiles() (map[string][]byte, error) {
 	if err := add("41-service.yaml", b.Service); err != nil {
 		return nil, err
 	}
-	if err := add("50-validatingwebhook.yaml", b.ValidatingWebhook); err != nil {
-		return nil, err
+	if b.ValidatingWebhook != nil {
+		if err := add("50-validatingwebhook.yaml", b.ValidatingWebhook); err != nil {
+			return nil, err
+		}
+	}
+	if b.MutatingWebhook != nil {
+		if err := add("51-mutatingwebhook.yaml", b.MutatingWebhook); err != nil {
+			return nil, err
+		}
 	}
 	for i, s := range b.Samples {
 		if err := add(fmt.Sprintf("90-sample-%02d-%s.yaml", i, s.GetName()), s.Object); err != nil {
@@ -433,7 +609,231 @@ func (b *Bundle) RenderYAMLFiles() (map[string][]byte, error) {
 	return files, nil
 }
 
-func buildOperatorDeployment(nsName, handlerID, previewID, managedPrefix, image string, extraLabels map[string]string, tlsCertPEM []byte) *appsv1.Deployment {
+func loadArtifacts(ctx context.Context, rootDir string, target *config.TargetConfig) (*loadedArtifacts, error) {
+	if overlay := target.KustomizeOverlay(); overlay != "" {
+		overlayDir := filepath.Join(rootDir, overlay)
+		if _, err := os.Stat(overlayDir); err == nil {
+			return loadArtifactsFromKustomize(ctx, overlayDir)
+		}
+	}
+	return loadArtifactsFromFiles(rootDir, target)
+}
+
+func loadArtifactsFromKustomize(ctx context.Context, overlayDir string) (*loadedArtifacts, error) {
+	raw, err := BuildKustomize(ctx, overlayDir)
+	if err != nil {
+		return nil, err
+	}
+	return decodeArtifactsYAML(raw, overlayDir)
+}
+
+func decodeArtifactsYAML(raw []byte, source string) (*loadedArtifacts, error) {
+	art := &loadedArtifacts{}
+	dec := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+	for {
+		var m map[string]any
+		err := dec.Decode(&m)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode manifests from %s: %w", source, err)
+		}
+		if len(m) == 0 {
+			continue
+		}
+		docBytes, err := yaml.Marshal(m)
+		if err != nil {
+			return nil, err
+		}
+		u := &unstructured.Unstructured{Object: m}
+		switch u.GetKind() {
+		case "CustomResourceDefinition":
+			var crd apiextensionsv1.CustomResourceDefinition
+			if err := yaml.Unmarshal(docBytes, &crd); err != nil {
+				return nil, fmt.Errorf("parse CRD from %s: %w", source, err)
+			}
+			crd.TypeMeta = metav1.TypeMeta{APIVersion: "apiextensions.k8s.io/v1", Kind: "CustomResourceDefinition"}
+			art.CRDs = append(art.CRDs, &crd)
+		case "ClusterRole":
+			var cr rbacv1.ClusterRole
+			if err := yaml.Unmarshal(docBytes, &cr); err != nil {
+				return nil, fmt.Errorf("parse ClusterRole from %s: %w", source, err)
+			}
+			if art.ClusterRole == nil {
+				art.ClusterRole = &cr
+			} else {
+				art.ClusterRole.Rules = append(art.ClusterRole.Rules, cr.Rules...)
+			}
+		case "ServiceAccount":
+			var sa corev1.ServiceAccount
+			if err := yaml.Unmarshal(docBytes, &sa); err != nil {
+				return nil, fmt.Errorf("parse ServiceAccount from %s: %w", source, err)
+			}
+			art.ServiceAccount = &sa
+		case "Deployment":
+			var dep appsv1.Deployment
+			if err := yaml.Unmarshal(docBytes, &dep); err != nil {
+				return nil, fmt.Errorf("parse Deployment from %s: %w", source, err)
+			}
+			art.Deployment = &dep
+		case "Service":
+			var svc corev1.Service
+			if err := yaml.Unmarshal(docBytes, &svc); err != nil {
+				return nil, fmt.Errorf("parse Service from %s: %w", source, err)
+			}
+			art.Service = &svc
+		case "ValidatingWebhookConfiguration":
+			var vwc admissionregistrationv1.ValidatingWebhookConfiguration
+			if err := yaml.Unmarshal(docBytes, &vwc); err != nil {
+				return nil, fmt.Errorf("parse ValidatingWebhookConfiguration from %s: %w", source, err)
+			}
+			if art.ValidatingWebhook == nil {
+				art.ValidatingWebhook = &vwc
+			} else {
+				art.ValidatingWebhook.Webhooks = append(art.ValidatingWebhook.Webhooks, vwc.Webhooks...)
+			}
+		case "MutatingWebhookConfiguration":
+			var mwc admissionregistrationv1.MutatingWebhookConfiguration
+			if err := yaml.Unmarshal(docBytes, &mwc); err != nil {
+				return nil, fmt.Errorf("parse MutatingWebhookConfiguration from %s: %w", source, err)
+			}
+			if art.MutatingWebhook == nil {
+				art.MutatingWebhook = &mwc
+			} else {
+				art.MutatingWebhook.Webhooks = append(art.MutatingWebhook.Webhooks, mwc.Webhooks...)
+			}
+		default:
+			return nil, fmt.Errorf("unsupported resource kind %q (%s) in %s", u.GetKind(), u.GetName(), source)
+		}
+	}
+	sort.Slice(art.CRDs, func(i, j int) bool {
+		return art.CRDs[i].Name < art.CRDs[j].Name
+	})
+	if art.ClusterRole == nil {
+		return nil, fmt.Errorf("%s did not produce a ClusterRole", source)
+	}
+	return art, nil
+}
+
+func loadArtifactsFromFiles(rootDir string, target *config.TargetConfig) (*loadedArtifacts, error) {
+	art := &loadedArtifacts{}
+	crdDir := filepath.Join(rootDir, target.CRDBasesDir())
+	entries, err := os.ReadDir(crdDir)
+	if err != nil {
+		return nil, fmt.Errorf("read CRD dir %s: %w", crdDir, err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || (!strings.HasSuffix(e.Name(), ".yaml") && !strings.HasSuffix(e.Name(), ".yml")) {
+			continue
+		}
+		crd, err := loadCRD(filepath.Join(crdDir, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		art.CRDs = append(art.CRDs, crd)
+	}
+	sort.Slice(art.CRDs, func(i, j int) bool {
+		return art.CRDs[i].Name < art.CRDs[j].Name
+	})
+
+	cr, err := loadClusterRole(filepath.Join(rootDir, target.RBACFile()))
+	if err != nil {
+		return nil, err
+	}
+	art.ClusterRole = cr
+
+	whPath := filepath.Join(rootDir, target.WebhookFile())
+	if raw, err := os.ReadFile(whPath); err == nil {
+		dec := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+		for {
+			var m map[string]any
+			err := dec.Decode(&m)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return nil, fmt.Errorf("parse webhook manifest %s: %w", whPath, err)
+			}
+			if len(m) == 0 {
+				continue
+			}
+			docBytes, err := yaml.Marshal(m)
+			if err != nil {
+				return nil, err
+			}
+			u := &unstructured.Unstructured{Object: m}
+			switch u.GetKind() {
+			case "ValidatingWebhookConfiguration":
+				var vwc admissionregistrationv1.ValidatingWebhookConfiguration
+				if err := yaml.Unmarshal(docBytes, &vwc); err != nil {
+					return nil, err
+				}
+				if art.ValidatingWebhook == nil {
+					art.ValidatingWebhook = &vwc
+				} else {
+					art.ValidatingWebhook.Webhooks = append(art.ValidatingWebhook.Webhooks, vwc.Webhooks...)
+				}
+			case "MutatingWebhookConfiguration":
+				var mwc admissionregistrationv1.MutatingWebhookConfiguration
+				if err := yaml.Unmarshal(docBytes, &mwc); err != nil {
+					return nil, err
+				}
+				if art.MutatingWebhook == nil {
+					art.MutatingWebhook = &mwc
+				} else {
+					art.MutatingWebhook.Webhooks = append(art.MutatingWebhook.Webhooks, mwc.Webhooks...)
+				}
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read webhook manifest %s: %w", whPath, err)
+	}
+	return art, nil
+}
+
+func wireCRDConversion(crd *apiextensionsv1.CustomResourceDefinition, crdCfg *config.CRDConfig, systemNS, webhookServiceName string, caBundle []byte) {
+	shouldWire := (crd.Spec.Conversion != nil && crd.Spec.Conversion.Strategy == apiextensionsv1.WebhookConverter) ||
+		(crdCfg != nil && crdCfg.Conversion && len(crd.Spec.Versions) > 1)
+	if !shouldWire {
+		return
+	}
+	path := "/convert"
+	if crd.Spec.Conversion != nil &&
+		crd.Spec.Conversion.Webhook != nil &&
+		crd.Spec.Conversion.Webhook.ClientConfig != nil &&
+		crd.Spec.Conversion.Webhook.ClientConfig.Service != nil &&
+		crd.Spec.Conversion.Webhook.ClientConfig.Service.Path != nil &&
+		strings.TrimSpace(*crd.Spec.Conversion.Webhook.ClientConfig.Service.Path) != "" {
+		path = *crd.Spec.Conversion.Webhook.ClientConfig.Service.Path
+	}
+	port := int32(443)
+	crd.Spec.Conversion = &apiextensionsv1.CustomResourceConversion{
+		Strategy: apiextensionsv1.WebhookConverter,
+		Webhook: &apiextensionsv1.WebhookConversion{
+			ConversionReviewVersions: []string{"v1"},
+			ClientConfig: &apiextensionsv1.WebhookClientConfig{
+				CABundle: append([]byte(nil), caBundle...),
+				Service: &apiextensionsv1.ServiceReference{
+					Namespace: systemNS,
+					Name:      webhookServiceName,
+					Path:      &path,
+					Port:      &port,
+				},
+			},
+		},
+	}
+}
+
+func normalizeOperatorDeployment(
+	base *appsv1.Deployment,
+	op config.OperatorConfig,
+	nsName, handlerID, previewID, managedPrefix string,
+	shardMode bool,
+	image string,
+	extraLabels map[string]string,
+	tlsCertPEM []byte,
+) *appsv1.Deployment {
 	replicas := int32(1)
 	runAsNonRoot := true
 	runAsUser := int64(65532)
@@ -441,123 +841,134 @@ func buildOperatorDeployment(nsName, handlerID, previewID, managedPrefix, image 
 	readOnlyRootFS := true
 
 	labels := mergeMaps(extraLabels, map[string]string{
-		"app.kubernetes.io/name":        config.OperatorDeploymentName,
+		"app.kubernetes.io/name":        op.DeploymentName,
 		"app.kubernetes.io/instance":    handlerID,
 		"staging.example.io/managed-by": config.LabelManagedByValue,
 	})
 	selectorLabels := map[string]string{
-		"app.kubernetes.io/name":     config.OperatorDeploymentName,
+		"app.kubernetes.io/name":     op.DeploymentName,
 		"app.kubernetes.io/instance": handlerID,
 	}
 
-	args := []string{
-		"--handler-id=" + handlerID,
-		"--preview-id=" + previewID,
-		"--managed-namespace-prefix=" + managedPrefix,
-		"--metrics-bind-address=0",
-		"--health-probe-bind-address=:8081",
-		"--webhook-cert-dir=/tmp/k8s-webhook-server/serving-certs",
-		"--webhook-port=9443",
+	var dep *appsv1.Deployment
+	if base != nil {
+		dep = base.DeepCopy()
+	} else {
+		dep = &appsv1.Deployment{}
+	}
+	dep.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}
+	dep.Name = op.DeploymentName
+	dep.Namespace = nsName
+	dep.Labels = mergeMaps(dep.Labels, labels)
+	dep.Spec.Replicas = &replicas
+	dep.Spec.Selector = &metav1.LabelSelector{MatchLabels: selectorLabels}
+	dep.Spec.Template.Labels = mergeMaps(dep.Spec.Template.Labels, labels)
+	dep.Spec.Template.Annotations = mergeMaps(dep.Spec.Template.Annotations, map[string]string{
+		"apislice.sh05.dev/tls-sha256": fmt.Sprintf("%x", sha256.Sum256(tlsCertPEM)),
+	})
+	dep.Spec.Template.Spec.ServiceAccountName = op.ServiceAccountName
+	dep.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
+		RunAsNonRoot: &runAsNonRoot,
+		RunAsUser:    &runAsUser,
+		SeccompProfile: &corev1.SeccompProfile{
+			Type: corev1.SeccompProfileTypeRuntimeDefault,
+		},
 	}
 
-	return &appsv1.Deployment{
-		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      config.OperatorDeploymentName,
-			Namespace: nsName,
-			Labels:    labels,
+	var c corev1.Container
+	if len(dep.Spec.Template.Spec.Containers) > 0 {
+		c = dep.Spec.Template.Spec.Containers[0]
+	}
+	c.Name = "manager"
+	c.Image = image
+	c.ImagePullPolicy = corev1.PullIfNotPresent
+	shardVal := "false"
+	if shardMode {
+		shardVal = "true"
+	}
+	args := c.Args
+	args = upsertArg(args, "--handler-id", handlerID)
+	args = upsertArg(args, "--preview-id", previewID)
+	args = upsertArg(args, "--shard-mode", shardVal)
+	args = upsertArg(args, "--managed-namespace-prefix", managedPrefix)
+	args = upsertArg(args, "--metrics-bind-address", "0")
+	args = upsertArg(args, "--health-probe-bind-address", ":8081")
+	args = upsertArg(args, "--webhook-cert-dir", "/tmp/k8s-webhook-server/serving-certs")
+	args = upsertArg(args, "--webhook-port", "9443")
+	c.Args = args
+	c.Ports = []corev1.ContainerPort{
+		{Name: "webhook", ContainerPort: 9443, Protocol: corev1.ProtocolTCP},
+		{Name: "health", ContainerPort: 8081, Protocol: corev1.ProtocolTCP},
+	}
+	c.SecurityContext = &corev1.SecurityContext{
+		RunAsNonRoot:             &runAsNonRoot,
+		RunAsUser:                &runAsUser,
+		AllowPrivilegeEscalation: &allowPrivilegeEscalation,
+		ReadOnlyRootFilesystem:   &readOnlyRootFS,
+	}
+	c.VolumeMounts = []corev1.VolumeMount{
+		{
+			Name:      "webhook-certs",
+			MountPath: "/tmp/k8s-webhook-server/serving-certs",
+			ReadOnly:  true,
 		},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: &replicas,
-			Selector: &metav1.LabelSelector{MatchLabels: selectorLabels},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: labels,
-					Annotations: map[string]string{
-						"apislice.sh05.dev/tls-sha256": fmt.Sprintf("%x", sha256.Sum256(tlsCertPEM)),
-					},
-				},
-				Spec: corev1.PodSpec{
-					ServiceAccountName: config.OperatorServiceAccountName,
-					SecurityContext: &corev1.PodSecurityContext{
-						RunAsNonRoot: &runAsNonRoot,
-						RunAsUser:    &runAsUser,
-						SeccompProfile: &corev1.SeccompProfile{
-							Type: corev1.SeccompProfileTypeRuntimeDefault,
-						},
-					},
-					Containers: []corev1.Container{
-						{
-							Name:            "manager",
-							Image:           image,
-							ImagePullPolicy: corev1.PullIfNotPresent,
-							Args:            args,
-							Ports: []corev1.ContainerPort{
-								{Name: "webhook", ContainerPort: 9443, Protocol: corev1.ProtocolTCP},
-								{Name: "health", ContainerPort: 8081, Protocol: corev1.ProtocolTCP},
-							},
-							SecurityContext: &corev1.SecurityContext{
-								RunAsNonRoot:             &runAsNonRoot,
-								RunAsUser:                &runAsUser,
-								AllowPrivilegeEscalation: &allowPrivilegeEscalation,
-								ReadOnlyRootFilesystem:   &readOnlyRootFS,
-							},
-							VolumeMounts: []corev1.VolumeMount{
-								{
-									Name:      "webhook-certs",
-									MountPath: "/tmp/k8s-webhook-server/serving-certs",
-									ReadOnly:  true,
-								},
-							},
-							LivenessProbe: &corev1.Probe{
-								ProbeHandler: corev1.ProbeHandler{
-									HTTPGet: &corev1.HTTPGetAction{
-										Path: "/healthz",
-										Port: intstr.FromInt32(8081),
-									},
-								},
-								InitialDelaySeconds: 5,
-								PeriodSeconds:       10,
-							},
-							ReadinessProbe: &corev1.Probe{
-								ProbeHandler: corev1.ProbeHandler{
-									HTTPGet: &corev1.HTTPGetAction{
-										Path: "/readyz",
-										Port: intstr.FromInt32(8081),
-									},
-								},
-								InitialDelaySeconds: 2,
-								PeriodSeconds:       3,
-							},
-						},
-					},
-					Volumes: []corev1.Volume{
-						{
-							Name: "webhook-certs",
-							VolumeSource: corev1.VolumeSource{
-								Secret: &corev1.SecretVolumeSource{
-									SecretName: config.WebhookTLSSecretName,
-								},
-							},
-						},
-					},
+	}
+	c.LivenessProbe = &corev1.Probe{
+		ProbeHandler: corev1.ProbeHandler{
+			HTTPGet: &corev1.HTTPGetAction{
+				Path: "/healthz",
+				Port: intstr.FromInt32(8081),
+			},
+		},
+		InitialDelaySeconds: 5,
+		PeriodSeconds:       10,
+	}
+	c.ReadinessProbe = &corev1.Probe{
+		ProbeHandler: corev1.ProbeHandler{
+			HTTPGet: &corev1.HTTPGetAction{
+				Path: "/readyz",
+				Port: intstr.FromInt32(8081),
+			},
+		},
+		InitialDelaySeconds: 2,
+		PeriodSeconds:       3,
+	}
+	dep.Spec.Template.Spec.Containers = []corev1.Container{c}
+	dep.Spec.Template.Spec.Volumes = []corev1.Volume{
+		{
+			Name: "webhook-certs",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: op.WebhookTLSSecretName,
 				},
 			},
 		},
 	}
+	return dep
 }
 
-func buildWebhookService(nsName, instance string, extraLabels map[string]string) *corev1.Service {
+func upsertArg(args []string, key, value string) []string {
+	prefix := key + "="
+	for i, a := range args {
+		if strings.HasPrefix(a, prefix) {
+			args[i] = prefix + value
+			return args
+		}
+	}
+	return append(args, prefix+value)
+}
+
+func buildWebhookService(op config.OperatorConfig, nsName, instance string, extraLabels map[string]string) *corev1.Service {
 	return &corev1.Service{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      config.WebhookServiceName,
+			Name:      op.WebhookServiceName,
 			Namespace: nsName,
 			Labels:    extraLabels,
 		},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{
-				"app.kubernetes.io/name":     config.OperatorDeploymentName,
+				"app.kubernetes.io/name":     op.DeploymentName,
 				"app.kubernetes.io/instance": instance,
 			},
 			Ports: []corev1.ServicePort{
@@ -597,15 +1008,14 @@ func loadClusterRole(path string) (*rbacv1.ClusterRole, error) {
 	return &cr, nil
 }
 
-func loadAndHardenWebhook(path, name, svcNS string, caBundle []byte, labels, nsSelector map[string]string) (*admissionregistrationv1.ValidatingWebhookConfiguration, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read webhook manifest %s: %w", path, err)
-	}
-	var vwc admissionregistrationv1.ValidatingWebhookConfiguration
-	if err := yaml.Unmarshal(data, &vwc); err != nil {
-		return nil, fmt.Errorf("parse webhook manifest %s: %w", path, err)
-	}
+func hardenValidatingWebhook(
+	src *admissionregistrationv1.ValidatingWebhookConfiguration,
+	name, svcNS, svcName string,
+	caBundle []byte,
+	labels map[string]string,
+	nsSelector, objSelector *metav1.LabelSelector,
+) *admissionregistrationv1.ValidatingWebhookConfiguration {
+	vwc := src.DeepCopy()
 	vwc.TypeMeta = metav1.TypeMeta{APIVersion: "admissionregistration.k8s.io/v1", Kind: "ValidatingWebhookConfiguration"}
 	vwc.Name = name
 	vwc.Labels = mergeMaps(vwc.Labels, labels)
@@ -623,16 +1033,19 @@ func loadAndHardenWebhook(path, name, svcNS string, caBundle []byte, labels, nsS
 			svcPath = wh.ClientConfig.Service.Path
 		}
 		wh.ClientConfig = admissionregistrationv1.WebhookClientConfig{
-			CABundle: caBundle,
+			CABundle: append([]byte(nil), caBundle...),
 			Service: &admissionregistrationv1.ServiceReference{
 				Namespace: svcNS,
-				Name:      config.WebhookServiceName,
+				Name:      svcName,
 				Path:      svcPath,
 				Port:      &port,
 			},
 		}
-		wh.NamespaceSelector = &metav1.LabelSelector{
-			MatchLabels: nsSelector,
+		wh.NamespaceSelector = nsSelector.DeepCopy()
+		if objSelector != nil {
+			wh.ObjectSelector = objSelector.DeepCopy()
+		} else {
+			wh.ObjectSelector = nil
 		}
 		wh.FailurePolicy = &failPolicy
 		wh.TimeoutSeconds = &timeout
@@ -640,7 +1053,55 @@ func loadAndHardenWebhook(path, name, svcNS string, caBundle []byte, labels, nsS
 		wh.MatchPolicy = &matchPolicy
 		wh.AdmissionReviewVersions = []string{"v1"}
 	}
-	return &vwc, nil
+	return vwc
+}
+
+func hardenMutatingWebhook(
+	src *admissionregistrationv1.MutatingWebhookConfiguration,
+	name, svcNS, svcName string,
+	caBundle []byte,
+	labels map[string]string,
+	nsSelector, objSelector *metav1.LabelSelector,
+) *admissionregistrationv1.MutatingWebhookConfiguration {
+	mwc := src.DeepCopy()
+	mwc.TypeMeta = metav1.TypeMeta{APIVersion: "admissionregistration.k8s.io/v1", Kind: "MutatingWebhookConfiguration"}
+	mwc.Name = name
+	mwc.Labels = mergeMaps(mwc.Labels, labels)
+
+	failPolicy := admissionregistrationv1.Fail
+	sideEffects := admissionregistrationv1.SideEffectClassNone
+	matchPolicy := admissionregistrationv1.Exact
+	timeout := int32(5)
+	port := int32(443)
+
+	for i := range mwc.Webhooks {
+		wh := &mwc.Webhooks[i]
+		var svcPath *string
+		if wh.ClientConfig.Service != nil {
+			svcPath = wh.ClientConfig.Service.Path
+		}
+		wh.ClientConfig = admissionregistrationv1.WebhookClientConfig{
+			CABundle: append([]byte(nil), caBundle...),
+			Service: &admissionregistrationv1.ServiceReference{
+				Namespace: svcNS,
+				Name:      svcName,
+				Path:      svcPath,
+				Port:      &port,
+			},
+		}
+		wh.NamespaceSelector = nsSelector.DeepCopy()
+		if objSelector != nil {
+			wh.ObjectSelector = objSelector.DeepCopy()
+		} else {
+			wh.ObjectSelector = nil
+		}
+		wh.FailurePolicy = &failPolicy
+		wh.TimeoutSeconds = &timeout
+		wh.SideEffects = &sideEffects
+		wh.MatchPolicy = &matchPolicy
+		wh.AdmissionReviewVersions = []string{"v1"}
+	}
+	return mwc
 }
 
 func loadSamples(sampleDir, namespace string) ([]*unstructured.Unstructured, error) {

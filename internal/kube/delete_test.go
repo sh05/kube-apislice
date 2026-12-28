@@ -27,7 +27,7 @@ import (
 	"github.com/sh05/kube-apislice/internal/state"
 )
 
-func setupFakeSlice(t *testing.T, previewID string, withStuckCR bool, withStuckRuntimeNS bool) (*Clients, *state.PreviewRecord) {
+func setupFakeSlice(t *testing.T, previewID string, mode config.SliceMode, withStuckCR bool, withStuckRuntimeNS bool) (*Clients, *state.PreviewRecord) {
 	t.Helper()
 	const (
 		baseGroup = "workloads.example.io"
@@ -36,29 +36,42 @@ func setupFakeSlice(t *testing.T, previewID string, withStuckCR bool, withStuckR
 		plural    = "appworkloads"
 	)
 	targetGroup := config.TargetGroup(previewID, baseGroup)
+	if mode == config.ModeShard {
+		targetGroup = baseGroup
+	}
 	systemNS := config.SystemNamespace(previewID)
 	tenantA := config.TenantNamespace(previewID, "team-alpha")
 	tenantB := config.TenantNamespace(previewID, "team-beta")
 	tenants := []string{tenantA, tenantB}
 	applySetID := applyset.ComputeID(config.PreviewRecordName(previewID), config.PlatformNamespace, "ConfigMap", "")
 	memberLabels := applyset.MemberLabels(applySetID, previewID)
-	owned := state.NewOwnedResources(previewID, targetGroup, plural, tenants)
+	crdName := config.PreviewCRDName(plural, targetGroup)
+	owned := state.NewOwnedResources(previewID, mode, []string{crdName}, true, false, tenants)
+	crdRec := state.CRDRecord{
+		Name:           crdName,
+		Kind:           kind,
+		Plural:         plural,
+		Versions:       []string{version},
+		StorageVersion: version,
+	}
 
 	rec := &state.PreviewRecord{
 		PreviewID:         previewID,
+		Mode:              mode,
 		ApplySetID:        applySetID,
 		BaseGroup:         baseGroup,
 		TargetGroup:       targetGroup,
 		Version:           version,
 		Kind:              kind,
 		Plural:            plural,
+		CRDs:              []state.CRDRecord{crdRec},
 		SystemNamespace:   systemNS,
 		TenantNamespaces:  tenants,
 		NamespacePrefix:   config.NamespacePrefix(previewID),
 		Image:             "example.local/app-operator:" + previewID,
 		Phase:             state.PhaseReady,
 		OwnedResources:    owned,
-		VerificationScope: state.NewVerificationScope(baseGroup, targetGroup, version, kind),
+		VerificationScope: state.NewVerificationScope(mode, baseGroup, targetGroup, []state.CRDRecord{crdRec}),
 		Members: []applyset.MemberRef{
 			{Group: "", Version: "v1", Kind: "Namespace", Resource: "namespaces", Name: systemNS},
 			{Group: "", Version: "v1", Kind: "Namespace", Resource: "namespaces", Name: tenantA},
@@ -99,8 +112,12 @@ func setupFakeSlice(t *testing.T, previewID string, withStuckCR bool, withStuckR
 	}
 
 	kubeClient := kubefake.NewClientset(objs...)
+	crdLabels := memberLabels
+	if mode == config.ModeShard {
+		crdLabels = map[string]string{"app.kubernetes.io/part-of": "app-operator-main"}
+	}
 	apiExtClient := apiextfake.NewSimpleClientset(
-		&apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: owned.CRD, Labels: memberLabels}},
+		&apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: crdName, Labels: crdLabels}},
 	)
 
 	scheme := runtime.NewScheme()
@@ -109,18 +126,35 @@ func setupFakeSlice(t *testing.T, previewID string, withStuckCR bool, withStuckR
 
 	var dynObjs []runtime.Object
 	if !withStuckRuntimeNS || withStuckCR {
+		meta := map[string]any{
+			"name":       "demo-cr",
+			"namespace":  tenantB,
+			"finalizers": []any{"appworkload." + targetGroup + "/finalizer"},
+		}
+		if mode == config.ModeShard {
+			meta["labels"] = map[string]any{config.LabelPreviewID: previewID}
+		}
 		dynObjs = append(dynObjs, &unstructured.Unstructured{
 			Object: map[string]any{
 				"apiVersion": targetGroup + "/" + version,
 				"kind":       kind,
-				"metadata": map[string]any{
-					"name":       "demo-cr",
-					"namespace":  tenantB,
-					"finalizers": []any{"appworkload." + targetGroup + "/finalizer"},
-				},
+				"metadata":   meta,
 				"status": map[string]any{
 					"phase":   "Terminating",
 					"message": "holding finalizer",
+				},
+			},
+		})
+	}
+	if mode == config.ModeShard {
+		// Unrelated main CR on the same shared CRD must NEVER be deleted by shard teardown.
+		dynObjs = append(dynObjs, &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": baseGroup + "/" + version,
+				"kind":       kind,
+				"metadata": map[string]any{
+					"name":      "main-cr",
+					"namespace": "team-alpha",
 				},
 			},
 		})
@@ -143,7 +177,7 @@ func setupFakeSlice(t *testing.T, previewID string, withStuckCR bool, withStuckR
 }
 
 func TestDeleteHappyPathOrder(t *testing.T) {
-	clients, rec := setupFakeSlice(t, "pr-ok", false, false)
+	clients, rec := setupFakeSlice(t, "pr-ok", config.ModeGroup, false, false)
 	var order []string
 	record := func(step string) {
 		order = append(order, step)
@@ -172,10 +206,10 @@ func TestDeleteHappyPathOrder(t *testing.T) {
 	if idx("cr") < 0 || idx("validatingwebhookconfigurations") < 0 || idx("deployments") < 0 || idx("crd") < 0 || idx("namespaces") < 0 {
 		t.Fatalf("missing expected deletion steps: %v", order)
 	}
-	if !(idx("cr") < idx("validatingwebhookconfigurations") &&
-		idx("validatingwebhookconfigurations") < idx("deployments") &&
-		idx("deployments") < idx("crd") &&
-		idx("crd") < idx("namespaces")) {
+	if idx("cr") >= idx("validatingwebhookconfigurations") ||
+		idx("validatingwebhookconfigurations") >= idx("deployments") ||
+		idx("deployments") >= idx("crd") ||
+		idx("crd") >= idx("namespaces") {
 		t.Fatalf("unexpected deletion order: %v", order)
 	}
 	if _, err := state.Load(t.Context(), clients.Kube, rec.PreviewID); err == nil {
@@ -183,8 +217,25 @@ func TestDeleteHappyPathOrder(t *testing.T) {
 	}
 }
 
+func TestDeleteShardModePreservesSharedCRDAndMainCR(t *testing.T) {
+	clients, rec := setupFakeSlice(t, "pr-sh", config.ModeShard, false, false)
+	if _, err := Delete(context.Background(), clients, DeleteOptions{PreviewID: "pr-sh", Timeout: 5 * time.Second}); err != nil {
+		t.Fatalf("shard Delete failed: %v", err)
+	}
+	if _, err := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(t.Context(), rec.CRDs[0].Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("shared CRD must remain after shard delete: %v", err)
+	}
+	gvr := schema.GroupVersionResource{Group: rec.BaseGroup, Version: rec.Version, Resource: rec.Plural}
+	if _, err := clients.Dynamic.Resource(gvr).Namespace("team-alpha").Get(t.Context(), "main-cr", metav1.GetOptions{}); err != nil {
+		t.Fatalf("main CR must remain after shard delete: %v", err)
+	}
+	if _, err := clients.Dynamic.Resource(gvr).Namespace(rec.TenantNamespaces[1]).Get(t.Context(), "demo-cr", metav1.GetOptions{}); err == nil {
+		t.Fatalf("shard CR should have been deleted")
+	}
+}
+
 func TestDeleteStalledOnCRAndManagedRuntimeNamespace(t *testing.T) {
-	clients, rec := setupFakeSlice(t, "pr-stuck", true, true)
+	clients, rec := setupFakeSlice(t, "pr-stuck", config.ModeGroup, true, true)
 	_, err := Delete(context.Background(), clients, DeleteOptions{PreviewID: "pr-stuck", Timeout: 700 * time.Millisecond})
 	var stallErr *StallError
 	if !errors.As(err, &stallErr) {
@@ -203,7 +254,6 @@ func TestDeleteStalledOnCRAndManagedRuntimeNamespace(t *testing.T) {
 		t.Fatalf("expected controller pod health in diagnostics, got %+v", stallErr.Diagnostics.ControllerPods)
 	}
 
-	// Verify Controller, Webhook, ClusterRole, CRD, and Tenant NS remain intact!
 	if _, err := clients.Kube.AppsV1().Deployments(rec.SystemNamespace).Get(t.Context(), rec.OwnedResources.Deployment, metav1.GetOptions{}); err != nil {
 		t.Fatalf("Deployment should stay intact on stall: %v", err)
 	}
@@ -216,8 +266,7 @@ func TestDeleteStalledOnCRAndManagedRuntimeNamespace(t *testing.T) {
 }
 
 func TestPruneRemovedTenantNamespace(t *testing.T) {
-	clients, rec := setupFakeSlice(t, "pr-prune", false, false)
-	// Add a third tenant namespace with ApplySet labels.
+	clients, rec := setupFakeSlice(t, "pr-prune", config.ModeGroup, false, false)
 	gamma := "as-pr-prune-team-gamma"
 	gammaNS := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
@@ -229,7 +278,6 @@ func TestPruneRemovedTenantNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Happy path: empty tenant namespace is pruned cleanly.
 	removed := []applyset.MemberRef{{Group: "", Version: "v1", Kind: "Namespace", Resource: "namespaces", Name: gamma}}
 	if err := pruneRemovedMembers(t.Context(), clients, rec, removed); err != nil {
 		t.Fatalf("pruneRemovedMembers failed: %v", err)
@@ -238,11 +286,10 @@ func TestPruneRemovedTenantNamespace(t *testing.T) {
 		t.Fatalf("expected pruned namespace %s to be deleted", gamma)
 	}
 
-	// Guard: refuse to prune tenant namespace with a live CR.
 	err := pruneRemovedMembers(t.Context(), clients, rec, []applyset.MemberRef{
 		{Group: "", Version: "v1", Kind: "Namespace", Resource: "namespaces", Name: "as-pr-prune-team-beta"},
 	})
-	if err == nil || !strings.Contains(err.Error(), "live CR(s) still exist") {
+	if err == nil || !strings.Contains(err.Error(), "live CR(s)") {
 		t.Fatalf("expected refusal when live CR exists, got: %v", err)
 	}
 }

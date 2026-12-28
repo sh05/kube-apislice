@@ -19,7 +19,8 @@ import (
 )
 
 // StallError indicates that ordered teardown halted because CR deletion or controller-created
-// runtime namespace cleanup did not finish before timeout. All ApplySet members stay intact.
+// runtime namespace cleanup did not finish before timeout. All ApplySet members (including any
+// CRD conversion backend) stay intact.
 type StallError struct {
 	PreviewID   string
 	Diagnostics *state.StallDiagnostics
@@ -30,8 +31,8 @@ func (e *StallError) Error() string {
 	fmt.Fprintf(&b, "delete stalled for apislice %q at phase %s: %s",
 		e.PreviewID, e.Diagnostics.StalledPhase, e.Diagnostics.Reason)
 	for _, cr := range e.Diagnostics.RemainingCRs {
-		fmt.Fprintf(&b, "\n  - CR %s/%s (deletionTimestamp=%s, finalizers=%v, status=%s %q)",
-			cr.Namespace, cr.Name, cr.DeletionTimestamp, cr.Finalizers, cr.StatusPhase, cr.StatusMessage)
+		fmt.Fprintf(&b, "\n  - CR %s %s/%s (deletionTimestamp=%s, finalizers=%v, status=%s %q)",
+			cr.CRD, cr.Namespace, cr.Name, cr.DeletionTimestamp, cr.Finalizers, cr.StatusPhase, cr.StatusMessage)
 	}
 	for _, ns := range e.Diagnostics.RemainingManagedNamespaces {
 		fmt.Fprintf(&b, "\n  - managed runtime Namespace %s still exists", ns)
@@ -74,11 +75,12 @@ func ManagedRuntimeNamespaces(ctx context.Context, clients *Clients, previewID s
 }
 
 // Delete executes two-phase ordered teardown for a multi-tenant apislice:
-// 1. Delete all CRs across all namespaces while keeping Controller, Webhook, RBAC, TLS Secret, CRD, TenantNSs, SystemNS intact.
-// 2. Wait until 0 CRs AND 0 controller-created runtime namespaces remain. On timeout, persist DeleteStalled diagnostics and return *StallError.
-// 3. Delete ValidatingWebhookConfiguration.
+// 1. Delete all owned CRs across all namespaces while keeping Controller, Webhook/Conversion backend, RBAC, TLS Secret, CRD, TenantNSs, SystemNS intact.
+//    In shard mode, only CRs carrying apislice.sh05.dev/preview-id=<id> are targeted.
+// 2. Wait until 0 owned CRs AND 0 controller-created runtime namespaces remain. On timeout, persist DeleteStalled diagnostics and return *StallError.
+// 3. Delete ValidatingWebhookConfiguration (and MutatingWebhookConfiguration if present).
 // 4. Delete Controller Deployment, Service, Secret, ClusterRoleBinding, ClusterRole, ServiceAccount.
-// 5. Delete CRD and wait for NotFound.
+// 5. (group mode only) Delete owned CRDs and wait for NotFound.
 // 6. Delete ApplySet Tenant Namespaces + System Namespace and wait for NotFound.
 // 7. Delete ApplySet parent ConfigMap (unless KeepRecord is true).
 func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.PreviewRecord, error) {
@@ -103,18 +105,28 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 		for _, t := range config.DefaultTenantNamespaces {
 			tenants = append(tenants, config.TenantNamespace(opts.PreviewID, t))
 		}
+		crdName := config.PreviewCRDName(opts.FallbackPlural, targetGroup)
+		crdRec := state.CRDRecord{
+			Name:           crdName,
+			Kind:           opts.FallbackKind,
+			Plural:         opts.FallbackPlural,
+			Versions:       []string{opts.FallbackVersion},
+			StorageVersion: opts.FallbackVersion,
+		}
 		rec = &state.PreviewRecord{
 			PreviewID:         opts.PreviewID,
+			Mode:              config.ModeGroup,
 			BaseGroup:         opts.FallbackBaseGroup,
 			TargetGroup:       targetGroup,
 			Version:           opts.FallbackVersion,
 			Kind:              opts.FallbackKind,
 			Plural:            opts.FallbackPlural,
+			CRDs:              []state.CRDRecord{crdRec},
 			SystemNamespace:   config.SystemNamespace(opts.PreviewID),
 			TenantNamespaces:  tenants,
 			NamespacePrefix:   config.NamespacePrefix(opts.PreviewID),
-			OwnedResources:    state.NewOwnedResources(opts.PreviewID, targetGroup, opts.FallbackPlural, tenants),
-			VerificationScope: state.NewVerificationScope(opts.FallbackBaseGroup, targetGroup, opts.FallbackVersion, opts.FallbackKind),
+			OwnedResources:    state.NewOwnedResources(opts.PreviewID, config.ModeGroup, []string{crdName}, true, false, tenants),
+			VerificationScope: state.NewVerificationScope(config.ModeGroup, opts.FallbackBaseGroup, targetGroup, []state.CRDRecord{crdRec}),
 		}
 	}
 
@@ -124,28 +136,48 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 		_ = state.Save(ctx, clients.Kube, rec)
 	}
 
-	gvr := schema.GroupVersionResource{
-		Group:    rec.TargetGroup,
-		Version:  rec.Version,
-		Resource: rec.Plural,
+	crds := rec.EffectiveCRDs()
+	listOpts := crListOptionsForRecord(rec)
+
+	// Stage 1: Delete CRs across all namespaces while leaving Controller, Webhook/Conversion backend, RBAC, TLS Secret, CRD, and Namespaces running.
+	existingCRDs := map[string]bool{}
+	for _, crdRec := range crds {
+		crdName := crdRec.Name
+		if crdName == "" {
+			crdName = config.PreviewCRDName(crdRec.Plural, rec.TargetGroup)
+		}
+		exists, err := existsCRD(ctx, clients, crdName)
+		if err != nil {
+			return rec, err
+		}
+		existingCRDs[crdName] = exists
 	}
 
-	// Stage 1: Delete CRs across all namespaces while leaving Controller, Webhook, RBAC, TLS Secret, CRD, and Namespaces running.
-	crdExists, err := existsCRD(ctx, clients, rec.OwnedResources.CRD)
-	if err != nil {
-		return rec, err
-	}
-	if crdExists {
+	if len(crds) > 0 {
 		recordPhase(state.PhaseDeletingCRs)
-		list, err := clients.Dynamic.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return rec, fmt.Errorf("list CRs for %s: %w", rec.OwnedResources.CRD, err)
-		}
-		if list != nil {
-			for _, item := range list.Items {
-				err := clients.Dynamic.Resource(gvr).Namespace(item.GetNamespace()).Delete(ctx, item.GetName(), metav1.DeleteOptions{})
-				if err != nil && !apierrors.IsNotFound(err) {
-					return rec, fmt.Errorf("delete CR %s/%s: %w", item.GetNamespace(), item.GetName(), err)
+		for _, crdRec := range crds {
+			crdName := crdRec.Name
+			if crdName == "" {
+				crdName = config.PreviewCRDName(crdRec.Plural, rec.TargetGroup)
+			}
+			if !existingCRDs[crdName] {
+				continue
+			}
+			gvr := schema.GroupVersionResource{
+				Group:    rec.TargetGroup,
+				Version:  crdRec.StorageVersion,
+				Resource: crdRec.Plural,
+			}
+			list, err := clients.Dynamic.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, listOpts)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return rec, fmt.Errorf("list CRs for %s: %w", crdName, err)
+			}
+			if list != nil {
+				for _, item := range list.Items {
+					err := clients.Dynamic.Resource(gvr).Namespace(item.GetNamespace()).Delete(ctx, item.GetName(), metav1.DeleteOptions{})
+					if err != nil && !apierrors.IsNotFound(err) {
+						return rec, fmt.Errorf("delete CR %s %s/%s: %w", crdRec.Plural, item.GetNamespace(), item.GetName(), err)
+					}
 				}
 			}
 		}
@@ -155,14 +187,28 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 	recordPhase(state.PhaseWaitingCRDeletion)
 	deadline := time.Now().Add(opts.Timeout)
 	for {
-		var remItems []unstructured.Unstructured
-		if crdExists {
-			rem, err := clients.Dynamic.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+		var remItems []remainingCRWithCRD
+		for _, crdRec := range crds {
+			crdName := crdRec.Name
+			if crdName == "" {
+				crdName = config.PreviewCRDName(crdRec.Plural, rec.TargetGroup)
+			}
+			if !existingCRDs[crdName] {
+				continue
+			}
+			gvr := schema.GroupVersionResource{
+				Group:    rec.TargetGroup,
+				Version:  crdRec.StorageVersion,
+				Resource: crdRec.Plural,
+			}
+			rem, err := clients.Dynamic.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, listOpts)
 			if err != nil && !apierrors.IsNotFound(err) {
-				return rec, fmt.Errorf("poll CR deletion for %s: %w", rec.OwnedResources.CRD, err)
+				return rec, fmt.Errorf("poll CR deletion for %s: %w", crdName, err)
 			}
 			if rem != nil {
-				remItems = rem.Items
+				for _, item := range rem.Items {
+					remItems = append(remItems, remainingCRWithCRD{CRD: crdName, Item: item})
+				}
 			}
 		}
 		remNS, err := ManagedRuntimeNamespaces(ctx, clients, opts.PreviewID)
@@ -189,10 +235,17 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 		}
 	}
 
-	// Stage 3: Delete ValidatingWebhookConfiguration (verify ownership labels first).
+	// Stage 3: Delete Validating/Mutating WebhookConfigurations (verify ownership labels first).
 	recordPhase(state.PhaseDeletingWebhook)
-	if err := deleteOwnedWebhook(ctx, clients, rec.OwnedResources.ValidatingWebhook, opts.PreviewID, rec.ApplySetID); err != nil {
-		return rec, err
+	if rec.OwnedResources.ValidatingWebhook != "" {
+		if err := deleteOwnedWebhook(ctx, clients, rec.OwnedResources.ValidatingWebhook, opts.PreviewID, rec.ApplySetID); err != nil {
+			return rec, err
+		}
+	}
+	if rec.OwnedResources.MutatingWebhook != "" {
+		if err := deleteOwnedMutatingWebhook(ctx, clients, rec.OwnedResources.MutatingWebhook, opts.PreviewID, rec.ApplySetID); err != nil {
+			return rec, err
+		}
 	}
 
 	// Stage 4: Delete Controller Deployment, Service, Secret, RBAC, ServiceAccount.
@@ -216,19 +269,29 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 		return rec, fmt.Errorf("delete ServiceAccount: %w", err)
 	}
 
-	// Stage 5: Delete CRD and wait for NotFound.
-	recordPhase(state.PhaseDeletingCRD)
-	if err := deleteOwnedCRD(ctx, clients, rec.OwnedResources.CRD, opts.PreviewID, rec.ApplySetID); err != nil {
-		return rec, err
-	}
-	if err := pollUntil(ctx, time.Now().Add(opts.Timeout), 500*time.Millisecond, func(ctx context.Context) (bool, string, error) {
-		exists, err := existsCRD(ctx, clients, rec.OwnedResources.CRD)
-		if err != nil {
-			return false, "", err
+	// Stage 5: Delete owned CRDs and wait for NotFound (group mode only; NEVER delete shared CRDs in shard mode).
+	if rec.EffectiveMode() == config.ModeGroup {
+		ownedCRDs := rec.OwnedResources.EffectiveCRDs()
+		if len(ownedCRDs) > 0 {
+			recordPhase(state.PhaseDeletingCRD)
+			for _, crdName := range ownedCRDs {
+				if err := deleteOwnedCRD(ctx, clients, crdName, opts.PreviewID, rec.ApplySetID); err != nil {
+					return rec, err
+				}
+			}
+			for _, crdName := range ownedCRDs {
+				name := crdName
+				if err := pollUntil(ctx, time.Now().Add(opts.Timeout), 500*time.Millisecond, func(ctx context.Context) (bool, string, error) {
+					exists, err := existsCRD(ctx, clients, name)
+					if err != nil {
+						return false, "", err
+					}
+					return !exists, fmt.Sprintf("CRD %s still terminating", name), nil
+				}); err != nil {
+					return rec, fmt.Errorf("wait CRD %s deleted: %w", name, err)
+				}
+			}
 		}
-		return !exists, fmt.Sprintf("CRD %s still terminating", rec.OwnedResources.CRD), nil
-	}); err != nil {
-		return rec, fmt.Errorf("wait CRD deleted: %w", err)
 	}
 
 	// Stage 6: Delete ApplySet Tenant Namespaces + System Namespace and wait for NotFound.
@@ -266,14 +329,27 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 	return rec, nil
 }
 
-func buildStallDiagnostics(ctx context.Context, clients *Clients, rec *state.PreviewRecord, remaining []unstructured.Unstructured, remainingNS []string) *state.StallDiagnostics {
+type remainingCRWithCRD struct {
+	CRD  string
+	Item unstructured.Unstructured
+}
+
+func buildStallDiagnostics(ctx context.Context, clients *Clients, rec *state.PreviewRecord, remaining []remainingCRWithCRD, remainingNS []string) *state.StallDiagnostics {
+	var convProtected []string
+	for _, c := range rec.EffectiveCRDs() {
+		if c.ConversionEnabled {
+			convProtected = append(convProtected, c.Name)
+		}
+	}
 	diag := &state.StallDiagnostics{
 		StalledPhase:               state.PhaseWaitingCRDeletion,
 		Reason:                     fmt.Sprintf("%d CR(s) and %d managed runtime namespace(s) remained after waiting for finalizer cleanup", len(remaining), len(remainingNS)),
 		RecordedAt:                 time.Now().UTC(),
 		RemainingManagedNamespaces: remainingNS,
+		ConversionProtectedCRDs:    convProtected,
 	}
-	for _, item := range remaining {
+	for _, rc := range remaining {
+		item := rc.Item
 		delTS := ""
 		if ts := item.GetDeletionTimestamp(); ts != nil {
 			delTS = ts.UTC().Format(time.RFC3339)
@@ -281,6 +357,7 @@ func buildStallDiagnostics(ctx context.Context, clients *Clients, rec *state.Pre
 		phase, _, _ := unstructured.NestedString(item.Object, "status", "phase")
 		msg, _, _ := unstructured.NestedString(item.Object, "status", "message")
 		diag.RemainingCRs = append(diag.RemainingCRs, state.RemainingCRInfo{
+			CRD:               rc.CRD,
 			Namespace:         item.GetNamespace(),
 			Name:              item.GetName(),
 			DeletionTimestamp: delTS,
@@ -352,6 +429,20 @@ func deleteOwnedWebhook(ctx context.Context, c *Clients, name, previewID, applyS
 		return err
 	}
 	return ignoreNotFound(c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Delete(ctx, name, metav1.DeleteOptions{}))
+}
+
+func deleteOwnedMutatingWebhook(ctx context.Context, c *Clients, name, previewID, applySetID string) error {
+	obj, err := c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := verifyOwnedLabels("MutatingWebhookConfiguration", name, obj.Labels, previewID, applySetID); err != nil {
+		return err
+	}
+	return ignoreNotFound(c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(ctx, name, metav1.DeleteOptions{}))
 }
 
 func deleteOwnedClusterRoleBinding(ctx context.Context, c *Clients, name, previewID, applySetID string) error {
