@@ -3,8 +3,14 @@ KIND_CLUSTER ?= apislice-e2e
 KUBECONFIG_E2E ?= $(CURDIR)/.tmp/kind-kubeconfig.yaml
 CONTEXT_E2E := kind-$(KIND_CLUSTER)
 CONTROLLER_GEN := $(CURDIR)/bin/controller-gen
+VERSION ?= dev
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS := -X github.com/sh05/kube-apislice/internal/version.Version=$(VERSION) \
+	-X github.com/sh05/kube-apislice/internal/version.Commit=$(COMMIT) \
+	-X github.com/sh05/kube-apislice/internal/version.Date=$(DATE)
 
-.PHONY: tools build test kind-up kind-down e2e
+.PHONY: tools build test lint vulncheck kind-up kind-down e2e
 
 tools:
 	@mkdir -p bin
@@ -12,14 +18,24 @@ tools:
 
 build:
 	@mkdir -p bin
-	go build -o bin/apislice ./cmd/apislice
+	go build -ldflags "$(LDFLAGS)" -o bin/apislice ./cmd/apislice
+	go build -ldflags "$(LDFLAGS)" -o bin/apislice-operator ./cmd/apislice-operator
 	go build -o /dev/null ./cmd/staging-policy-controller
 	cd examples/app-operator && go build -o /dev/null ./...
 
+lint:
+	go vet ./api/... ./internal/... ./cmd/...
+	cd examples/app-operator && go vet ./...
+	golangci-lint run ./api/... ./internal/... ./cmd/...
+
 test: tools
 	go mod tidy
-	go test -v ./internal/... ./cmd/...
-	cd examples/app-operator && go test ./...
+	go test -race -v ./api/... ./internal/... ./cmd/...
+	cd examples/app-operator && go test -race ./...
+
+vulncheck:
+	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+	cd examples/app-operator && go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
 kind-up:
 	@mkdir -p .tmp

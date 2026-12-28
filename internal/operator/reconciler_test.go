@@ -1,0 +1,453 @@
+package operator
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiextfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	dynfake "k8s.io/client-go/dynamic/fake"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
+
+	platformv1alpha1 "github.com/sh05/kube-apislice/api/v1alpha1"
+	"github.com/sh05/kube-apislice/internal/certs"
+	"github.com/sh05/kube-apislice/internal/config"
+	"github.com/sh05/kube-apislice/internal/kube"
+	"github.com/sh05/kube-apislice/internal/manifest"
+	"github.com/sh05/kube-apislice/internal/state"
+)
+
+func newTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := platformv1alpha1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func newTestSubmission(t *testing.T, previewID string) (*corev1.ConfigMap, *platformv1alpha1.PreviewSlice) {
+	t.Helper()
+	srcDir, err := filepath.Abs(filepath.Join("..", "..", "examples", "app-operator"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := config.LoadTargetConfig(srcDir)
+	if err != nil {
+		t.Fatalf("LoadTargetConfig: %v", err)
+	}
+	opCfg := target.EffectiveOperator()
+	systemNS := config.SystemNamespace(previewID)
+	tlsBundle, err := certs.GenerateWebhookTLSWithTTL(opCfg.WebhookServiceName, systemNS, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateWebhookTLSWithTTL: %v", err)
+	}
+	bundle, err := manifest.BuildBundleContext(context.Background(), manifest.BuildOptions{
+		PreviewID:        previewID,
+		Mode:             config.ModeShard,
+		OutputDir:        srcDir,
+		Target:           target,
+		Image:            "example.local/app-operator:" + previewID,
+		TLS:              tlsBundle,
+		TenantNamespaces: []string{"team-alpha"},
+	})
+	if err != nil {
+		t.Fatalf("BuildBundleContext: %v", err)
+	}
+	crdRecords := state.NewCRDRecords(target, target.BaseGroup)
+	primary := target.PrimaryCRD()
+	rec := &state.PreviewRecord{
+		PreviewID:         previewID,
+		Mode:              config.ModeShard,
+		ApplySetID:        bundle.ApplySetID,
+		BaseGroup:         target.BaseGroup,
+		TargetGroup:       target.BaseGroup,
+		Version:           primary.EffectiveStorageVersion(),
+		Kind:              primary.Kind,
+		Plural:            primary.Plural,
+		CRDs:              crdRecords,
+		SystemNamespace:   bundle.SystemNSName,
+		TenantNamespaces:  bundle.TenantNSNames,
+		NamespacePrefix:   bundle.NamespacePrefix,
+		Image:             bundle.Image,
+		TTL:               "24h",
+		CertExpiresAt:     tlsBundle.NotAfter,
+		Members:           bundle.MemberRefs(),
+		OwnedResources:    state.NewOwnedResourcesWithOperator(previewID, config.ModeShard, opCfg, nil, bundle.ValidatingWebhook != nil, bundle.MutatingWebhook != nil, bundle.TenantNSNames),
+		VerificationScope: state.NewVerificationScope(config.ModeShard, target.BaseGroup, target.BaseGroup, crdRecords),
+	}
+	cm, ps, err := manifest.BuildPreviewSliceSubmission(bundle, rec, target, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("BuildPreviewSliceSubmission: %v", err)
+	}
+	return cm, ps
+}
+
+func newFakeKubeClients(previewID string) (*kube.Clients, *kubefake.Clientset, *dynfake.FakeDynamicClient) {
+	kubeClient := kubefake.NewClientset(&corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: config.PlatformNamespace},
+	})
+	apiExtClient := apiextfake.NewSimpleClientset(
+		&apiextensionsv1.CustomResourceDefinition{
+			ObjectMeta: metav1.ObjectMeta{Name: "appworkloads.workloads.example.io"},
+			Status: apiextensionsv1.CustomResourceDefinitionStatus{
+				Conditions: []apiextensionsv1.CustomResourceDefinitionCondition{
+					{Type: apiextensionsv1.Established, Status: apiextensionsv1.ConditionTrue},
+				},
+			},
+		},
+		&apiextensionsv1.CustomResourceDefinition{
+			ObjectMeta: metav1.ObjectMeta{Name: "approutes.workloads.example.io"},
+			Status: apiextensionsv1.CustomResourceDefinitionStatus{
+				Conditions: []apiextensionsv1.CustomResourceDefinitionCondition{
+					{Type: apiextensionsv1.Established, Status: apiextensionsv1.ConditionTrue},
+				},
+			},
+		},
+	)
+	listKinds := map[schema.GroupVersionResource]string{
+		{Group: "workloads.example.io", Version: "v1alpha1", Resource: "appworkloads"}: "AppWorkloadList",
+		{Group: "workloads.example.io", Version: "v1alpha1", Resource: "approutes"}:    "AppRouteList",
+	}
+	dynClient := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds)
+	_ = previewID
+	return &kube.Clients{
+		Kube:    kubeClient,
+		APIExt:  apiExtClient,
+		Dynamic: dynClient,
+	}, kubeClient, dynClient
+}
+
+func TestReconcileValidShardToReady(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+	cm, ps := newTestSubmission(t, "pr-op-ok")
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).
+		WithObjects(cm, ps).
+		Build()
+	kc, kubeCS, _ := newFakeKubeClients("pr-op-ok")
+
+	r := &PreviewSliceReconciler{
+		Client:        cl,
+		Scheme:        scheme,
+		KubeClients:   kc,
+		DeleteTimeout: 200 * time.Millisecond,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-op-ok"}}
+
+	// 1) First reconcile adds finalizer.
+	res, err := r.Reconcile(ctx, req)
+	if err != nil || res.RequeueAfter <= 0 {
+		t.Fatalf("expected finalizer requeue, got res=%+v err=%v", res, err)
+	}
+
+	// 2) Second reconcile applies bundle and reports Applying until rollout/EndpointSlice are ready.
+	res, err = r.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("apply reconcile failed: %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("expected RequeueAfter while Deployment not ready, got %+v", res)
+	}
+	var got platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != PhaseApplying {
+		t.Fatalf("expected Phase=%s, got %q (msg=%q)", PhaseApplying, got.Status.Phase, got.Status.Message)
+	}
+	if got.Status.SystemNamespace != "as-pr-op-ok-system" {
+		t.Fatalf("unexpected systemNamespace: %q", got.Status.SystemNamespace)
+	}
+	if got.Status.CertExpiresAt == nil {
+		t.Fatal("expected CertExpiresAt to be populated")
+	}
+
+	// Simulate ready Deployment and EndpointSlice.
+	dep, err := kubeCS.AppsV1().Deployments("as-pr-op-ok-system").Get(ctx, config.OperatorDeploymentName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get applied Deployment: %v", err)
+	}
+	dep.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: dep.Generation,
+		Replicas:           1,
+		UpdatedReplicas:    1,
+		ReadyReplicas:      1,
+		Conditions: []appsv1.DeploymentCondition{
+			{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue},
+		},
+	}
+	if _, err := kubeCS.AppsV1().Deployments("as-pr-op-ok-system").UpdateStatus(ctx, dep, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	readyTrue := true
+	if _, err := kubeCS.DiscoveryV1().EndpointSlices("as-pr-op-ok-system").Create(ctx, &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "app-operator-webhook-ep",
+			Namespace: "as-pr-op-ok-system",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: config.WebhookServiceName},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints: []discoveryv1.Endpoint{
+			{Addresses: []string{"10.0.0.1"}, Conditions: discoveryv1.EndpointConditions{Ready: &readyTrue}},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3) Third reconcile transitions to Ready.
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("ready reconcile failed: %v", err)
+	}
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != PhaseReady {
+		t.Fatalf("expected Phase=%s, got %q (msg=%q)", PhaseReady, got.Status.Phase, got.Status.Message)
+	}
+	if v := testutil.ToFloat64(slicePhaseGauge.WithLabelValues("pr-op-ok", string(config.ModeShard), PhaseReady)); v != 1 {
+		t.Fatalf("expected slice_phase Ready=1, got %v", v)
+	}
+	if v := testutil.ToFloat64(certExpirySeconds.WithLabelValues("pr-op-ok")); v <= 0 {
+		t.Fatalf("expected cert_expiry_timestamp_seconds > 0, got %v", v)
+	}
+}
+
+func TestReconcileTamperedClusterRoleRejected(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+	cm, ps := newTestSubmission(t, "pr-evil")
+
+	var cr rbacv1.ClusterRole
+	if err := yaml.Unmarshal([]byte(cm.Data["clusterrole.yaml"]), &cr); err != nil {
+		t.Fatalf("unmarshal clusterrole.yaml: %v", err)
+	}
+	cr.Rules = append(cr.Rules, rbacv1.PolicyRule{
+		APIGroups: []string{""},
+		Resources: []string{"secrets"},
+		Verbs:     []string{"get", "list"},
+	})
+	rawCR, err := yaml.Marshal(&cr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data["clusterrole.yaml"] = string(rawCR)
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).
+		WithObjects(cm, ps).
+		Build()
+	kc, kubeCS, _ := newFakeKubeClients("pr-evil")
+
+	r := &PreviewSliceReconciler{
+		Client:      cl,
+		Scheme:      scheme,
+		KubeClients: kc,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-evil"}}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	beforeRej := testutil.ToFloat64(guardrailRejectionsTotal)
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("guardrail rejection should not return error: %v", err)
+	}
+	if afterRej := testutil.ToFloat64(guardrailRejectionsTotal); afterRej != beforeRej+1 {
+		t.Fatalf("expected guardrail_rejections_total to increment (%v -> %v)", beforeRej, afterRej)
+	}
+
+	var got platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != PhaseFailed {
+		t.Fatalf("expected Phase=%s, got %q", PhaseFailed, got.Status.Phase)
+	}
+	if !strings.Contains(got.Status.Message, "secrets") {
+		t.Fatalf("expected guardrail failure mentioning secrets, got %q", got.Status.Message)
+	}
+	foundGuardrailFalse := false
+	for _, c := range got.Status.Conditions {
+		if c.Type == "GuardrailPassed" && c.Status == metav1.ConditionFalse {
+			foundGuardrailFalse = true
+		}
+	}
+	if !foundGuardrailFalse {
+		t.Fatalf("expected GuardrailPassed=False condition, got %+v", got.Status.Conditions)
+	}
+	if _, err := kubeCS.CoreV1().Namespaces().Get(ctx, "as-pr-evil-system", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("rejected slice must not create system namespace, got err=%v", err)
+	}
+}
+
+func TestReconcileDeleteStalledThenCompletes(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+	cm, ps := newTestSubmission(t, "pr-del")
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).
+		WithObjects(cm, ps).
+		Build()
+	kc, kubeCS, dynClient := newFakeKubeClients("pr-del")
+
+	r := &PreviewSliceReconciler{
+		Client:        cl,
+		Scheme:        scheme,
+		KubeClients:   kc,
+		DeleteTimeout: 200 * time.Millisecond,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-del"}}
+
+	// Add finalizer and apply bundle.
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a stuck CR and intercept deletes so DeleteStalled triggers.
+	gvr := schema.GroupVersionResource{Group: "workloads.example.io", Version: "v1alpha1", Resource: "appworkloads"}
+	stuckCR := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "workloads.example.io/v1alpha1",
+			"kind":       "AppWorkload",
+			"metadata": map[string]any{
+				"name":       "stuck",
+				"namespace":  "as-pr-del-team-alpha",
+				"labels":     map[string]any{config.LabelPreviewID: "pr-del"},
+				"finalizers": []any{"appworkload.workloads.example.io/finalizer"},
+			},
+		},
+	}
+	if _, err := dynClient.Resource(gvr).Namespace("as-pr-del-team-alpha").Create(ctx, stuckCR, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	blockDelete := true
+	dynClient.PrependReactor("delete", "appworkloads", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if blockDelete {
+			return true, nil, nil
+		}
+		return false, nil, nil
+	})
+
+	// Request deletion of PreviewSlice (keeps object because of finalizer).
+	var toDel platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req.NamespacedName, &toDel); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Delete(ctx, &toDel); err != nil {
+		t.Fatal(err)
+	}
+
+	// First delete reconcile must stall and keep finalizer + resources.
+	res, err := r.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("expected nil err on DeleteStalled requeue, got %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("expected RequeueAfter > 0 on DeleteStalled, got %+v", res)
+	}
+	var stalled platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req.NamespacedName, &stalled); err != nil {
+		t.Fatal(err)
+	}
+	if stalled.Status.Phase != PhaseDeleteStalled {
+		t.Fatalf("expected Phase=%s, got %q", PhaseDeleteStalled, stalled.Status.Phase)
+	}
+	if stalled.Status.RemainingCRCount != 1 {
+		t.Fatalf("expected RemainingCRCount=1, got %d", stalled.Status.RemainingCRCount)
+	}
+	if _, err := kubeCS.CoreV1().Namespaces().Get(ctx, "as-pr-del-system", metav1.GetOptions{}); err != nil {
+		t.Fatalf("system namespace must stay intact during DeleteStalled: %v", err)
+	}
+
+	// Unblock CR deletion and reconcile again; slice, BundleConfigMap, and system NS must vanish.
+	blockDelete = false
+	res, err = r.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("unblocked delete reconcile failed: %v", err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Fatalf("expected no requeue after cleanup, got %+v", res)
+	}
+	if err := cl.Get(ctx, req.NamespacedName, &stalled); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected PreviewSlice to be deleted after finalizer removal, got err=%v", err)
+	}
+	var gotCM corev1.ConfigMap
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: config.PlatformNamespace, Name: manifest.BundleConfigMapName("pr-del")}, &gotCM); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected BundleConfigMap to be deleted, got err=%v", err)
+	}
+	if _, err := kubeCS.CoreV1().Namespaces().Get(ctx, "as-pr-del-system", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected system namespace to be deleted, got err=%v", err)
+	}
+	if v := testutil.ToFloat64(certExpirySeconds.WithLabelValues("pr-del")); v != 0 {
+		t.Fatalf("expected cert_expiry metric cleared after deletion, got %v", v)
+	}
+}
+
+func TestReconcileTTLExpirationTriggersDelete(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	cm, ps := newTestSubmission(t, "pr-ttl")
+	ps.Finalizers = []string{FinalizerName}
+	ps.Spec.TTL = "10m"
+	ps.CreationTimestamp = metav1.NewTime(now.Add(-20 * time.Minute))
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).
+		WithObjects(cm, ps).
+		Build()
+	kc, _, _ := newFakeKubeClients("pr-ttl")
+
+	r := &PreviewSliceReconciler{
+		Client:      cl,
+		Scheme:      scheme,
+		KubeClients: kc,
+		Now:         func() time.Time { return now },
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-ttl"}}
+
+	res, err := r.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("TTL reconcile failed: %v", err)
+	}
+	if res.RequeueAfter != 1*time.Second {
+		t.Fatalf("expected 1s requeue after TTL delete trigger, got %+v", res)
+	}
+	var got platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.DeletionTimestamp.IsZero() {
+		t.Fatal("expected expired PreviewSlice to have DeletionTimestamp set")
+	}
+}

@@ -15,15 +15,20 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/yaml"
 
 	"github.com/sh05/kube-apislice/internal/build"
 	"github.com/sh05/kube-apislice/internal/certs"
 	"github.com/sh05/kube-apislice/internal/config"
+	"github.com/sh05/kube-apislice/internal/doctor"
 	"github.com/sh05/kube-apislice/internal/guardrail"
+	"github.com/sh05/kube-apislice/internal/initcfg"
 	"github.com/sh05/kube-apislice/internal/kube"
 	"github.com/sh05/kube-apislice/internal/manifest"
+	"github.com/sh05/kube-apislice/internal/report"
 	"github.com/sh05/kube-apislice/internal/rewrite"
 	"github.com/sh05/kube-apislice/internal/state"
+	"github.com/sh05/kube-apislice/internal/version"
 )
 
 func main() {
@@ -44,6 +49,18 @@ func main() {
 		err = cmdDelete(ctx, os.Args[2:])
 	case "status":
 		err = cmdStatus(ctx, os.Args[2:])
+	case "list":
+		err = cmdList(ctx, os.Args[2:])
+	case "gc":
+		err = cmdGC(ctx, os.Args[2:])
+	case "doctor":
+		err = cmdDoctor(ctx, os.Args[2:])
+	case "init":
+		err = cmdInit(os.Args[2:])
+	case "completion":
+		err = cmdCompletion(os.Args[2:])
+	case "version", "-v", "--version":
+		err = cmdVersion(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -61,21 +78,33 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage: apislice <command> [flags]
 
 commands:
-  render  Rewrite API group, run diff/residual/guardrail checks, write KEP-3659 ApplySet manifests offline
-  apply   Rewrite, audit, validate, build/load image, apply multi-tenant slice, and prune removed members
-  wait    Wait until CRD, controller rollout, webhook endpoints, and tenant DryRun probe are ready
-  delete  Two-phase teardown (CRs + controller-created runtime NSs -> ApplySet members -> parent)
-  status  Show ApplySet ID, system/tenant/runtime namespaces, CR count, pod health, and verification scope`)
+  render  Resolve mode, optionally rewrite API group, audit, validate, and write KEP-3659 ApplySet manifests offline
+  apply   Resolve mode, build/load image, apply multi-tenant slice, and prune removed members
+  wait    Wait until CRD(s), controller rollout, webhook endpoints, and tenant DryRun probes are ready
+  delete  Two-phase teardown (owned CRs + runtime NSs -> webhooks -> workload -> CRDs [group only] -> namespaces -> parent)
+  status  Show mode, ApplySet ID, system/tenant/runtime namespaces, CR count, pod health, and verification scope
+  list    List all managed slices in apislice-system with mode, phase, age, TTL, and certificate expiry
+  gc      Reclaim expired or DeleteStalled slices via ordered two-phase teardown
+  doctor     Verify local prerequisites and (with --kubeconfig) cluster readiness
+  init       Scaffold apislice.yaml from an existing Kubebuilder / Operator SDK repo
+  completion Generate shell completion script (bash, zsh, or fish)
+  version    Print build version, commit, date, and Go runtime version`)
 }
 
 type preparedSlice struct {
 	Target         *config.TargetConfig
+	Mode           config.SliceMode
+	ModeReason     string
+	ChangedFiles   []string
+	TargetGroup    string
+	BuildDir       string
 	RewriteResult  *rewrite.RewriteResult
 	DiffReport     *rewrite.DiffAuditReport
 	ResidualReport *rewrite.ResidualAuditReport
 	Bundle         *manifest.Bundle
 	RenderedFiles  map[string][]byte
 	Record         *state.PreviewRecord
+	CertTTL        time.Duration
 }
 
 func parseTenants(raw string) []string {
@@ -93,56 +122,108 @@ func parseTenants(raw string) []string {
 	return out
 }
 
-func prepareSlice(ctx context.Context, id, sourceDir, workRoot, image, controllerGen string, tenants []string) (*preparedSlice, error) {
-	if err := config.ValidatePreviewID(id); err != nil {
+type prepareOptions struct {
+	ID            string
+	SourceDir     string
+	BaseSourceDir string
+	BaseRef       string
+	Mode          config.SliceMode
+	WorkRoot      string
+	Image         string
+	ControllerGen string
+	Tenants       []string
+	TTL           string
+	CertTTL       time.Duration
+}
+
+func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, error) {
+	if err := config.ValidatePreviewID(opts.ID); err != nil {
 		return nil, err
 	}
-	target, err := config.LoadTargetConfig(sourceDir)
+	var parsedTTL time.Duration
+	if opts.TTL != "" {
+		var err error
+		parsedTTL, err = time.ParseDuration(opts.TTL)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --ttl %q: %w", opts.TTL, err)
+		}
+	}
+	target, err := config.LoadTargetConfig(opts.SourceDir)
 	if err != nil {
 		return nil, err
 	}
-	baselineDir := filepath.Join(workRoot, "baseline")
-	outputDir := filepath.Join(workRoot, "rewritten")
-	rwRes, err := rewrite.Rewrite(ctx, rewrite.Options{
-		SourceDir:         sourceDir,
-		BaselineDir:       baselineDir,
-		OutputDir:         outputDir,
-		PreviewID:         id,
-		Target:            target,
-		ControllerGenPath: controllerGen,
-	})
+	mode, modeReason, changedFiles, err := config.ResolveMode(ctx, opts.Mode, opts.SourceDir, opts.BaseSourceDir, opts.BaseRef, target)
 	if err != nil {
-		return nil, fmt.Errorf("rewrite: %w", err)
+		return nil, err
 	}
 
-	diffReport, err := rewrite.DiffAudit(baselineDir, outputDir, target.BaseGroup, rwRes.TargetGroup, target.Plural)
-	if err != nil {
-		return nil, fmt.Errorf("diff audit error: %w", err)
-	}
-	if !diffReport.Passed() {
-		raw, _ := json.MarshalIndent(diffReport, "", "  ")
-		return nil, fmt.Errorf("diff audit failed:\n%s", string(raw))
+	var (
+		rwRes          *rewrite.RewriteResult
+		diffReport     *rewrite.DiffAuditReport
+		residualReport *rewrite.ResidualAuditReport
+		bundleInputDir string
+		targetGroup    string
+	)
+
+	if mode == config.ModeGroup {
+		baselineDir := filepath.Join(opts.WorkRoot, "baseline")
+		outputDir := filepath.Join(opts.WorkRoot, "rewritten")
+		rwRes, err = rewrite.Rewrite(ctx, rewrite.Options{
+			SourceDir:         opts.SourceDir,
+			BaselineDir:       baselineDir,
+			OutputDir:         outputDir,
+			PreviewID:         opts.ID,
+			Target:            target,
+			ControllerGenPath: opts.ControllerGen,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("rewrite: %w", err)
+		}
+		diffReport, err = rewrite.DiffAudit(baselineDir, outputDir, target.BaseGroup, rwRes.TargetGroup, target.CRDBasesDir())
+		if err != nil {
+			return nil, fmt.Errorf("diff audit error: %w", err)
+		}
+		if !diffReport.Passed() {
+			raw, _ := json.MarshalIndent(diffReport, "", "  ")
+			return nil, fmt.Errorf("diff audit failed:\n%s", string(raw))
+		}
+		bundleInputDir = outputDir
+		targetGroup = rwRes.TargetGroup
+	} else {
+		bundleInputDir = opts.SourceDir
+		targetGroup = target.BaseGroup
 	}
 
-	systemNS := config.SystemNamespace(id)
-	tlsBundle, err := certs.GenerateWebhookTLS(config.WebhookServiceName, systemNS)
+	opCfg := target.EffectiveOperator()
+	systemNS := config.SystemNamespace(opts.ID)
+	certTTL := certs.EffectiveCertTTL(opts.CertTTL, parsedTTL)
+	tlsBundle, err := certs.GenerateWebhookTLSWithTTL(opCfg.WebhookServiceName, systemNS, certTTL)
 	if err != nil {
 		return nil, fmt.Errorf("generate webhook TLS: %w", err)
 	}
 
-	bundle, err := manifest.BuildBundle(manifest.BuildOptions{
-		PreviewID:        id,
-		OutputDir:        outputDir,
+	bundle, err := manifest.BuildBundleContext(ctx, manifest.BuildOptions{
+		PreviewID:        opts.ID,
+		Mode:             mode,
+		OutputDir:        bundleInputDir,
 		Target:           target,
-		Image:            image,
+		Image:            opts.Image,
 		TLS:              tlsBundle,
-		TenantNamespaces: tenants,
+		TenantNamespaces: opts.Tenants,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build bundle: %w", err)
 	}
 
-	if err := guardrail.ValidateBundle(bundle, target.BaseGroup, rwRes.TargetGroup, id, target.Plural); err != nil {
+	if err := guardrail.ValidateBundle(bundle, guardrail.ValidateOptions{
+		BaseGroup:             target.BaseGroup,
+		TargetGroup:           targetGroup,
+		PreviewID:             opts.ID,
+		Plurals:               target.AllPlurals(),
+		Mode:                  mode,
+		WebhookServiceName:    opCfg.WebhookServiceName,
+		ExtraAllowedResources: target.ExtraAllowedResources,
+	}); err != nil {
 		return nil, err
 	}
 
@@ -151,41 +232,61 @@ func prepareSlice(ctx context.Context, id, sourceDir, workRoot, image, controlle
 		return nil, fmt.Errorf("render manifests: %w", err)
 	}
 
-	residualReport, err := rewrite.ResidualAudit(outputDir, target, rwRes.TargetGroup, rendered)
-	if err != nil {
-		return nil, fmt.Errorf("residual audit error: %w", err)
-	}
-	if !residualReport.Passed() {
-		raw, _ := json.MarshalIndent(residualReport, "", "  ")
-		return nil, fmt.Errorf("residual audit failed:\n%s", string(raw))
+	if mode == config.ModeGroup {
+		residualReport, err = rewrite.ResidualAudit(bundleInputDir, target, targetGroup, rendered)
+		if err != nil {
+			return nil, fmt.Errorf("residual audit error: %w", err)
+		}
+		if !residualReport.Passed() {
+			raw, _ := json.MarshalIndent(residualReport, "", "  ")
+			return nil, fmt.Errorf("residual audit failed:\n%s", string(raw))
+		}
 	}
 
+	crdRecords := state.NewCRDRecords(target, targetGroup)
+	var crdNames []string
+	for _, c := range bundle.CRDs {
+		crdNames = append(crdNames, c.Name)
+	}
+	primary := target.PrimaryCRD()
+
 	rec := &state.PreviewRecord{
-		PreviewID:         id,
+		PreviewID:         opts.ID,
+		Mode:              mode,
+		ModeReason:        modeReason,
 		ApplySetID:        bundle.ApplySetID,
 		BaseGroup:         target.BaseGroup,
-		TargetGroup:       rwRes.TargetGroup,
-		Version:           target.Version,
-		Kind:              target.Kind,
-		Plural:            target.Plural,
+		TargetGroup:       targetGroup,
+		Version:           primary.EffectiveStorageVersion(),
+		Kind:              primary.Kind,
+		Plural:            primary.Plural,
+		CRDs:              crdRecords,
 		SystemNamespace:   bundle.SystemNSName,
 		TenantNamespaces:  bundle.TenantNSNames,
 		NamespacePrefix:   bundle.NamespacePrefix,
-		Image:             image,
+		Image:             opts.Image,
 		Phase:             state.PhaseApplying,
+		TTL:               opts.TTL,
+		CertExpiresAt:     tlsBundle.NotAfter,
 		Members:           bundle.MemberRefs(),
-		OwnedResources:    state.NewOwnedResources(id, rwRes.TargetGroup, target.Plural, bundle.TenantNSNames),
-		VerificationScope: state.NewVerificationScope(target.BaseGroup, rwRes.TargetGroup, target.Version, target.Kind),
+		OwnedResources:    state.NewOwnedResourcesWithOperator(opts.ID, mode, opCfg, crdNames, bundle.ValidatingWebhook != nil, bundle.MutatingWebhook != nil, bundle.TenantNSNames),
+		VerificationScope: state.NewVerificationScope(mode, target.BaseGroup, targetGroup, crdRecords),
 	}
 
 	return &preparedSlice{
 		Target:         target,
+		Mode:           mode,
+		ModeReason:     modeReason,
+		ChangedFiles:   changedFiles,
+		TargetGroup:    targetGroup,
+		BuildDir:       bundleInputDir,
 		RewriteResult:  rwRes,
 		DiffReport:     diffReport,
 		ResidualReport: residualReport,
 		Bundle:         bundle,
 		RenderedFiles:  rendered,
 		Record:         rec,
+		CertTTL:        certTTL,
 	}, nil
 }
 
@@ -193,21 +294,43 @@ func cmdRender(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("render", flag.ContinueOnError)
 	id := fs.String("id", "", "Slice ID (DNS-1123 label, 1..20 chars)")
 	source := fs.String("source", "examples/app-operator", "Source operator directory")
+	baseSource := fs.String("base-source", "", "Optional baseline operator directory for --mode=auto diff detection")
+	baseRef := fs.String("base-ref", "", "Optional git ref (e.g. origin/main) for --mode=auto diff detection")
+	modeFlag := fs.String("mode", string(config.ModeAuto), "Slice mode: auto, group, or shard")
+	ttl := fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)")
+	certTTL := fs.Duration("cert-ttl", 0, "Optional TLS certificate lifetime (0 auto-sizes from --ttl with 6h buffer, min 24h)")
 	out := fs.String("out", "", "Output directory for rendered manifests and audit reports")
 	image := fs.String("image", "", "Container image tag for the slice operator")
 	tenants := fs.String("tenant-namespaces", strings.Join(config.DefaultTenantNamespaces, ","), "Comma-separated logical tenant namespace names")
 	controllerGen := fs.String("controller-gen", "", "Path to controller-gen binary")
+	emitCR := fs.Bool("emit-cr", false, "Emit PreviewSlice CR and BundleConfigMap YAML for apislice-operator submission")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *id == "" || *out == "" {
 		return fmt.Errorf("--id and --out are required")
 	}
+	mode, err := config.ParseSliceMode(*modeFlag)
+	if err != nil {
+		return err
+	}
 	if *image == "" {
 		*image = "example.local/app-operator:" + *id
 	}
 
-	prep, err := prepareSlice(ctx, *id, *source, *out, *image, *controllerGen, parseTenants(*tenants))
+	prep, err := prepareSlice(ctx, prepareOptions{
+		ID:            *id,
+		SourceDir:     *source,
+		BaseSourceDir: *baseSource,
+		BaseRef:       *baseRef,
+		Mode:          mode,
+		WorkRoot:      *out,
+		Image:         *image,
+		ControllerGen: *controllerGen,
+		Tenants:       parseTenants(*tenants),
+		TTL:           *ttl,
+		CertTTL:       *certTTL,
+	})
 	if err != nil {
 		return err
 	}
@@ -221,17 +344,52 @@ func cmdRender(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	if err := writeJSON(filepath.Join(*out, "diff-audit.json"), prep.DiffReport); err != nil {
-		return err
+	if prep.DiffReport != nil {
+		if err := writeJSON(filepath.Join(*out, "diff-audit.json"), prep.DiffReport); err != nil {
+			return err
+		}
 	}
-	if err := writeJSON(filepath.Join(*out, "residual-audit.json"), prep.ResidualReport); err != nil {
-		return err
+	if prep.ResidualReport != nil {
+		if err := writeJSON(filepath.Join(*out, "residual-audit.json"), prep.ResidualReport); err != nil {
+			return err
+		}
 	}
 	if err := writeJSON(filepath.Join(*out, "preview-record.json"), prep.Record); err != nil {
 		return err
 	}
-	fmt.Printf("rendered apislice %s (applySet=%s group=%s systemNS=%s tenantNS=%v substitutions=%d manifests=%d)\n",
-		*id, prep.Record.ApplySetID, prep.RewriteResult.TargetGroup, prep.Record.SystemNamespace, prep.Record.TenantNamespaces, prep.DiffReport.TotalSubstitutions, len(prep.RenderedFiles))
+	if *emitCR {
+		cm, ps, err := manifest.BuildPreviewSliceSubmission(prep.Bundle, prep.Record, prep.Target, prep.CertTTL)
+		if err != nil {
+			return fmt.Errorf("build PreviewSlice submission: %w", err)
+		}
+		cmYAML, err := yaml.Marshal(cm)
+		if err != nil {
+			return fmt.Errorf("marshal BundleConfigMap: %w", err)
+		}
+		psYAML, err := yaml.Marshal(ps)
+		if err != nil {
+			return fmt.Errorf("marshal PreviewSlice CR: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(*out, "previewslice-bundle-cm.yaml"), cmYAML, 0o644); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(*out, "previewslice-cr.yaml"), psYAML, 0o644); err != nil {
+			return err
+		}
+		combined := make([]byte, 0, len(cmYAML)+len(psYAML)+4)
+		combined = append(combined, cmYAML...)
+		combined = append(combined, []byte("---\n")...)
+		combined = append(combined, psYAML...)
+		if err := os.WriteFile(filepath.Join(*out, "previewslice.yaml"), combined, 0o644); err != nil {
+			return err
+		}
+	}
+	subs := 0
+	if prep.DiffReport != nil {
+		subs = prep.DiffReport.TotalSubstitutions
+	}
+	fmt.Printf("rendered apislice %s (mode=%s applySet=%s group=%s systemNS=%s tenantNS=%v crds=%d substitutions=%d manifests=%d reason=%q)\n",
+		*id, prep.Mode, prep.Record.ApplySetID, prep.TargetGroup, prep.Record.SystemNamespace, prep.Record.TenantNamespaces, len(prep.Record.CRDs), subs, len(prep.RenderedFiles), prep.ModeReason)
 	return nil
 }
 
@@ -239,6 +397,11 @@ func cmdApply(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("apply", flag.ContinueOnError)
 	id := fs.String("id", "", "Slice ID (DNS-1123 label, 1..20 chars)")
 	source := fs.String("source", "examples/app-operator", "Source operator directory")
+	baseSource := fs.String("base-source", "", "Optional baseline operator directory for --mode=auto diff detection")
+	baseRef := fs.String("base-ref", "", "Optional git ref (e.g. origin/main) for --mode=auto diff detection")
+	modeFlag := fs.String("mode", string(config.ModeAuto), "Slice mode: auto, group, or shard")
+	ttl := fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)")
+	certTTL := fs.Duration("cert-ttl", 0, "Optional TLS certificate lifetime (0 auto-sizes from --ttl with 6h buffer, min 24h)")
 	image := fs.String("image", "", "Container image tag for the slice operator")
 	tenants := fs.String("tenant-namespaces", strings.Join(config.DefaultTenantNamespaces, ","), "Comma-separated logical tenant namespace names")
 	kindCluster := fs.String("kind-cluster", "", "If set, loads the built image into this kind cluster")
@@ -253,6 +416,10 @@ func cmdApply(ctx context.Context, args []string) error {
 	if *id == "" {
 		return fmt.Errorf("--id is required")
 	}
+	mode, err := config.ParseSliceMode(*modeFlag)
+	if err != nil {
+		return err
+	}
 	if *image == "" {
 		*image = "example.local/app-operator:" + *id
 	}
@@ -263,19 +430,31 @@ func cmdApply(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		defer os.RemoveAll(tmp)
+		defer func() { _ = os.RemoveAll(tmp) }()
 		ws = tmp
 	}
 
-	prep, err := prepareSlice(ctx, *id, *source, ws, *image, *controllerGen, parseTenants(*tenants))
+	prep, err := prepareSlice(ctx, prepareOptions{
+		ID:            *id,
+		SourceDir:     *source,
+		BaseSourceDir: *baseSource,
+		BaseRef:       *baseRef,
+		Mode:          mode,
+		WorkRoot:      ws,
+		Image:         *image,
+		ControllerGen: *controllerGen,
+		Tenants:       parseTenants(*tenants),
+		TTL:           *ttl,
+		CertTTL:       *certTTL,
+	})
 	if err != nil {
 		return err
 	}
 
 	if !*skipBuild {
-		fmt.Printf("building image %s from rewritten workspace...\n", *image)
+		fmt.Printf("building image %s from %s (mode=%s)...\n", *image, prep.BuildDir, prep.Mode)
 		if err := build.BuildAndLoad(ctx, build.ImageOptions{
-			WorkDir:     prep.RewriteResult.OutputDir,
+			WorkDir:     prep.BuildDir,
 			Image:       *image,
 			KindCluster: *kindCluster,
 		}); err != nil {
@@ -290,8 +469,8 @@ func cmdApply(ctx context.Context, args []string) error {
 	if err := kube.Apply(ctx, clients, prep.Bundle, prep.Record); err != nil {
 		return err
 	}
-	fmt.Printf("applied apislice %s (applySet=%s group=%s systemNS=%s tenantNS=%v image=%s)\n",
-		*id, prep.Record.ApplySetID, prep.Record.TargetGroup, prep.Record.SystemNamespace, prep.Record.TenantNamespaces, *image)
+	fmt.Printf("applied apislice %s (mode=%s applySet=%s group=%s systemNS=%s tenantNS=%v crds=%d image=%s reason=%q)\n",
+		*id, prep.Mode, prep.Record.ApplySetID, prep.Record.TargetGroup, prep.Record.SystemNamespace, prep.Record.TenantNamespaces, len(prep.Record.CRDs), *image, prep.ModeReason)
 	return nil
 }
 
@@ -323,8 +502,8 @@ func cmdWait(ctx context.Context, args []string) error {
 	if *jsonOut {
 		return printJSON(rec)
 	}
-	fmt.Printf("apislice %s is %s (applySet=%s group=%s systemNS=%s tenantNS=%v)\n",
-		rec.PreviewID, rec.Phase, rec.ApplySetID, rec.TargetGroup, rec.SystemNamespace, rec.TenantNamespaces)
+	fmt.Printf("apislice %s is %s (mode=%s applySet=%s group=%s systemNS=%s tenantNS=%v)\n",
+		rec.PreviewID, rec.Phase, rec.EffectiveMode(), rec.ApplySetID, rec.TargetGroup, rec.SystemNamespace, rec.TenantNamespaces)
 	printScope(rec.VerificationScope)
 	return nil
 }
@@ -363,19 +542,13 @@ func cmdDelete(ctx context.Context, args []string) error {
 	if *jsonOut {
 		return printJSON(map[string]any{
 			"previewID": *id,
+			"mode":      rec.EffectiveMode(),
 			"deleted":   true,
 		})
 	}
-	fmt.Printf("deleted apislice %s cleanly (group=%s systemNS=%s tenantNS=%v)\n",
-		rec.PreviewID, rec.TargetGroup, rec.SystemNamespace, rec.TenantNamespaces)
+	fmt.Printf("deleted apislice %s cleanly (mode=%s group=%s systemNS=%s tenantNS=%v)\n",
+		rec.PreviewID, rec.EffectiveMode(), rec.TargetGroup, rec.SystemNamespace, rec.TenantNamespaces)
 	return nil
-}
-
-type statusOutput struct {
-	Record                   *state.PreviewRecord  `json:"record"`
-	LiveCRCount              int                   `json:"liveCRCount"`
-	ManagedRuntimeNamespaces []string              `json:"managedRuntimeNamespaces,omitempty"`
-	ControllerPods           []state.PodHealthInfo `json:"controllerPods,omitempty"`
 }
 
 func cmdStatus(ctx context.Context, args []string) error {
@@ -384,8 +557,12 @@ func cmdStatus(ctx context.Context, args []string) error {
 	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path")
 	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
 	jsonOut := fs.Bool("json", false, "Emit status as JSON")
+	markdownOut := fs.Bool("markdown", false, "Emit status as PR-ready Markdown with sticky marker")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *jsonOut && *markdownOut {
+		return fmt.Errorf("--json and --markdown are mutually exclusive")
 	}
 	if err := config.ValidatePreviewID(*id); err != nil {
 		return err
@@ -400,12 +577,20 @@ func cmdStatus(ctx context.Context, args []string) error {
 		return err
 	}
 
-	gvr := schema.GroupVersionResource{Group: rec.TargetGroup, Version: rec.Version, Resource: rec.Plural}
+	listOpts := metav1.ListOptions{}
+	if rec.EffectiveMode() == config.ModeShard {
+		listOpts.LabelSelector = config.LabelPreviewID + "=" + rec.PreviewID
+	}
 	crCount := 0
-	if list, err := clients.Dynamic.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err == nil {
-		crCount = len(list.Items)
-	} else if !apierrors.IsNotFound(err) {
-		return err
+	countsByCRD := map[string]int{}
+	for _, crdRec := range rec.EffectiveCRDs() {
+		gvr := schema.GroupVersionResource{Group: rec.TargetGroup, Version: crdRec.StorageVersion, Resource: crdRec.Plural}
+		if list, err := clients.Dynamic.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, listOpts); err == nil {
+			countsByCRD[crdRec.Plural] = len(list.Items)
+			crCount += len(list.Items)
+		} else if !apierrors.IsNotFound(err) {
+			return err
+		}
 	}
 
 	runtimeNSs, err := kube.ManagedRuntimeNamespaces(ctx, clients, *id)
@@ -413,9 +598,13 @@ func cmdStatus(ctx context.Context, args []string) error {
 		return err
 	}
 
+	depLabel := rec.OwnedResources.Deployment
+	if depLabel == "" {
+		depLabel = config.OperatorDeploymentName
+	}
 	var podInfos []state.PodHealthInfo
 	if pods, err := clients.Kube.CoreV1().Pods(rec.SystemNamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "app.kubernetes.io/name=" + config.OperatorDeploymentName,
+		LabelSelector: "app.kubernetes.io/name=" + depLabel,
 	}); err == nil {
 		for _, p := range pods.Items {
 			ready := false
@@ -433,22 +622,259 @@ func cmdStatus(ctx context.Context, args []string) error {
 		}
 	}
 
-	out := statusOutput{
+	out := report.StatusReport{
 		Record:                   rec,
 		LiveCRCount:              crCount,
+		LiveCRCountsByCRD:        countsByCRD,
 		ManagedRuntimeNamespaces: runtimeNSs,
 		ControllerPods:           podInfos,
 	}
 	if *jsonOut {
 		return printJSON(out)
 	}
-	fmt.Printf("apislice: %s\napplySetID: %s\nphase: %s\ngroup: %s\nsystemNS: %s\ntenantNS: %v\nmanagedRuntimeNS: %v\nimage: %s\nliveCRs: %d\n",
-		rec.PreviewID, rec.ApplySetID, rec.Phase, rec.TargetGroup, rec.SystemNamespace, rec.TenantNamespaces, runtimeNSs, rec.Image, crCount)
+	if *markdownOut {
+		fmt.Print(report.FormatStatusMarkdown(out))
+		return nil
+	}
+	fmt.Printf("apislice: %s\nmode: %s\napplySetID: %s\nphase: %s\ngroup: %s\nsystemNS: %s\ntenantNS: %v\nmanagedRuntimeNS: %v\nimage: %s\nliveCRs: %d (%v)\n",
+		rec.PreviewID, rec.EffectiveMode(), rec.ApplySetID, rec.Phase, rec.TargetGroup, rec.SystemNamespace, rec.TenantNamespaces, runtimeNSs, rec.Image, crCount, countsByCRD)
 	printScope(rec.VerificationScope)
 	if rec.StallDiagnostics != nil {
 		fmt.Printf("stallDiagnostics: phase=%s reason=%s remainingCRs=%d remainingRuntimeNS=%v\n",
 			rec.StallDiagnostics.StalledPhase, rec.StallDiagnostics.Reason, len(rec.StallDiagnostics.RemainingCRs), rec.StallDiagnostics.RemainingManagedNamespaces)
 	}
+	return nil
+}
+
+func cmdList(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path")
+	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
+	jsonOut := fs.Bool("json", false, "Emit slice list as JSON")
+	markdownOut := fs.Bool("markdown", false, "Emit slice list as Markdown")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *jsonOut && *markdownOut {
+		return fmt.Errorf("--json and --markdown are mutually exclusive")
+	}
+
+	clients, err := kube.NewClients(*kubeconfig, *kubeContext)
+	if err != nil {
+		return err
+	}
+	recs, err := state.List(ctx, clients.Kube)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	items := make([]report.SliceSummaryItem, 0, len(recs))
+	for _, rec := range recs {
+		ref := rec.UpdatedAt
+		if ref.IsZero() {
+			ref = rec.CreatedAt
+		}
+		age := now.Sub(ref)
+		if age < 0 {
+			age = 0
+		}
+		certExp := ""
+		if !rec.CertExpiresAt.IsZero() {
+			certExp = rec.CertExpiresAt.UTC().Format(time.RFC3339)
+		}
+		items = append(items, report.SliceSummaryItem{
+			PreviewID:     rec.PreviewID,
+			Mode:          string(rec.EffectiveMode()),
+			Phase:         rec.Phase,
+			Age:           age.Truncate(time.Second).String(),
+			TTL:           rec.TTL,
+			CertExpiresAt: certExp,
+			TargetGroup:   rec.TargetGroup,
+			SystemNS:      rec.SystemNamespace,
+		})
+	}
+	if *jsonOut {
+		return printJSON(items)
+	}
+	if *markdownOut {
+		fmt.Print(report.FormatListMarkdown(items))
+		return nil
+	}
+	if len(items) == 0 {
+		fmt.Println("no managed slices found")
+		return nil
+	}
+	for _, it := range items {
+		fmt.Printf("%s\tmode=%s\tphase=%s\tage=%s\tttl=%s\tgroup=%s\tsystemNS=%s\n",
+			it.PreviewID, it.Mode, it.Phase, it.Age, it.TTL, it.TargetGroup, it.SystemNS)
+	}
+	return nil
+}
+
+func cmdGC(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	ttl := fs.Duration("ttl", 24*time.Hour, "Default TTL before reclaiming inactive slices")
+	stalledTTL := fs.Duration("stalled-ttl", 0, "Minimum age before retrying DeleteStalled slices (0 retries immediately)")
+	includeStalled := fs.Bool("include-stalled", true, "Retry teardown for DeleteStalled slices")
+	dryRun := fs.Bool("dry-run", false, "Report candidates without deleting resources")
+	timeout := fs.Duration("timeout", 90*time.Second, "Per-slice delete timeout")
+	failOnStalled := fs.Bool("fail-on-stalled", false, "Exit non-zero if any slice remains DeleteStalled")
+	metricsFile := fs.String("metrics-file", "", "Optional path to write Prometheus exposition metrics atomically")
+	webhookURL := fs.String("webhook-url", "", "Optional HTTP webhook URL alerted when GC observes stalled or failed slices")
+	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path")
+	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
+	jsonOut := fs.Bool("json", false, "Emit GC report as JSON")
+	markdownOut := fs.Bool("markdown", false, "Emit GC report as Markdown")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *jsonOut && *markdownOut {
+		return fmt.Errorf("--json and --markdown are mutually exclusive")
+	}
+
+	clients, err := kube.NewClients(*kubeconfig, *kubeContext)
+	if err != nil {
+		return err
+	}
+	rep, err := kube.RunGC(ctx, clients, kube.GCOptions{
+		TTL:                  *ttl,
+		StalledTTL:           *stalledTTL,
+		IncludeDeleteStalled: *includeStalled,
+		DryRun:               *dryRun,
+		DeleteTimeout:        *timeout,
+		MetricsFile:          *metricsFile,
+		WebhookURL:           *webhookURL,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		if err := printJSON(rep); err != nil {
+			return err
+		}
+	} else if *markdownOut {
+		fmt.Print(report.FormatGCMarkdown(rep))
+	} else {
+		fmt.Printf("apislice gc (dryRun=%v ttl=%s): total=%d candidates=%d deleted=%d stalled=%d failed=%d skipped=%d\n",
+			rep.DryRun, rep.DefaultTTL, rep.Total, rep.Candidates, rep.DeletedCount, rep.StalledCount, rep.FailedCount, rep.SkippedCount)
+		for _, it := range rep.Items {
+			fmt.Printf("  - %s (mode=%s phase=%s age=%s ttl=%s): %s (%s)\n",
+				it.PreviewID, it.Mode, it.Phase, it.Age, it.EffectiveTTL, it.Action, it.Reason)
+		}
+	}
+	if rep.FailedCount > 0 {
+		return fmt.Errorf("gc encountered %d failed slice deletion(s)", rep.FailedCount)
+	}
+	if *failOnStalled && rep.StalledCount > 0 {
+		return fmt.Errorf("gc encountered %d DeleteStalled slice(s)", rep.StalledCount)
+	}
+	return nil
+}
+
+func cmdDoctor(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	source := fs.String("source", "examples/app-operator", "Source operator directory containing apislice.yaml")
+	controllerGen := fs.String("controller-gen", "", "Path to controller-gen binary")
+	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path (omit to run offline checks only)")
+	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
+	jsonOut := fs.Bool("json", false, "Emit doctor report as JSON")
+	markdownOut := fs.Bool("markdown", false, "Emit doctor report as Markdown")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *jsonOut && *markdownOut {
+		return fmt.Errorf("--json and --markdown are mutually exclusive")
+	}
+
+	var clients *kube.Clients
+	if strings.TrimSpace(*kubeconfig) != "" {
+		var err error
+		clients, err = kube.NewClients(*kubeconfig, *kubeContext)
+		if err != nil {
+			return err
+		}
+	}
+	rep := doctor.Run(ctx, doctor.Options{
+		SourceDir:         *source,
+		ControllerGenPath: *controllerGen,
+		Clients:           clients,
+	})
+	if *jsonOut {
+		if err := printJSON(rep); err != nil {
+			return err
+		}
+	} else if *markdownOut {
+		fmt.Print(doctor.FormatMarkdown(rep))
+	} else {
+		fmt.Print(doctor.FormatText(rep))
+	}
+	if !rep.OK {
+		return fmt.Errorf("doctor reported one or more failed checks")
+	}
+	return nil
+}
+
+func cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	source := fs.String("source", ".", "Operator repository directory to inspect")
+	out := fs.String("out", "", "Output path for apislice.yaml (defaults to <source>/apislice.yaml; use - for stdout)")
+	name := fs.String("name", "", "Optional logical operator name (defaults to directory basename)")
+	force := fs.Bool("force", false, "Overwrite existing output file if present")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, data, err := initcfg.Generate(initcfg.Options{
+		SourceDir: *source,
+		Name:      *name,
+	})
+	if err != nil {
+		return err
+	}
+
+	outPath := strings.TrimSpace(*out)
+	if outPath == "-" {
+		fmt.Print(string(data))
+		return nil
+	}
+	if outPath == "" {
+		outPath = filepath.Join(*source, config.TargetConfigFileName)
+	}
+	if !*force {
+		if _, err := os.Stat(outPath); err == nil {
+			return fmt.Errorf("%s already exists (pass --force to overwrite or --out - for stdout)", outPath)
+		}
+	}
+	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("wrote %s (name=%s baseGroup=%s crds=%d goRefs=%d)\n",
+		outPath, cfg.Name, cfg.BaseGroup, len(cfg.CRDs), len(cfg.GoReferenceFiles))
+	return nil
+}
+
+func cmdCompletion(args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: apislice completion <bash|zsh|fish>")
+	}
+	script, err := generateCompletion(args[0])
+	if err != nil {
+		return err
+	}
+	fmt.Print(script)
+	return nil
+}
+
+func cmdVersion(args []string) error {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	jsonOut := fs.Bool("json", false, "Emit version info as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *jsonOut {
+		return printJSON(version.Get())
+	}
+	fmt.Printf("apislice %s\n", version.String())
 	return nil
 }
 
