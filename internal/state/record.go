@@ -143,6 +143,7 @@ type PreviewRecord struct {
 	NamespacePrefix   string               `json:"namespacePrefix"`
 	Image             string               `json:"image"`
 	Phase             Phase                `json:"phase"`
+	AppliedDigest     string               `json:"appliedDigest,omitempty"`
 	TTL               string               `json:"ttl,omitempty"`
 	CertExpiresAt     time.Time            `json:"certExpiresAt,omitempty"`
 	CertIssuerRef     *config.CertIssuerRef `json:"certIssuerRef,omitempty"`

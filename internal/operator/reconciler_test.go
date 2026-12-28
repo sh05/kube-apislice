@@ -23,6 +23,7 @@ import (
 	dynfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
@@ -132,6 +133,19 @@ func newFakeKubeClients(previewID string) (*kube.Clients, *kubefake.Clientset, *
 		{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}:            "CertificateList",
 	}
 	dynClient := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds)
+	dynClient.PrependReactor("create", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if ca, ok := a.(interface {
+			GetCreateOptions() metav1.CreateOptions
+			GetObject() runtime.Object
+		}); ok {
+			for _, dr := range ca.GetCreateOptions().DryRun {
+				if dr == metav1.DryRunAll {
+					return true, ca.GetObject(), nil
+				}
+			}
+		}
+		return false, nil, nil
+	})
 	_ = previewID
 	return &kube.Clients{
 		Kube:    kubeClient,
@@ -317,11 +331,13 @@ func TestReconcileDeleteStalledThenCompletes(t *testing.T) {
 		Build()
 	kc, kubeCS, dynClient := newFakeKubeClients("pr-del")
 
+	recorder := events.NewFakeRecorder(16)
 	r := &PreviewSliceReconciler{
 		Client:        cl,
 		Scheme:        scheme,
 		KubeClients:   kc,
 		DeleteTimeout: 200 * time.Millisecond,
+		Recorder:      recorder,
 	}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-del"}}
 
@@ -388,6 +404,7 @@ func TestReconcileDeleteStalledThenCompletes(t *testing.T) {
 	if _, err := kubeCS.CoreV1().Namespaces().Get(ctx, "as-pr-del-system", metav1.GetOptions{}); err != nil {
 		t.Fatalf("system namespace must stay intact during DeleteStalled: %v", err)
 	}
+	assertHasEvent(t, drainEvents(recorder), "Warning DeleteStalled")
 
 	// Unblock CR deletion and reconcile again; slice, BundleConfigMap, and system NS must vanish.
 	blockDelete = false
@@ -429,11 +446,13 @@ func TestReconcileTTLExpirationTriggersDelete(t *testing.T) {
 		Build()
 	kc, _, _ := newFakeKubeClients("pr-ttl")
 
+	recorder := events.NewFakeRecorder(16)
 	r := &PreviewSliceReconciler{
 		Client:      cl,
 		Scheme:      scheme,
 		KubeClients: kc,
 		Now:         func() time.Time { return now },
+		Recorder:    recorder,
 	}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-ttl"}}
 
@@ -451,6 +470,7 @@ func TestReconcileTTLExpirationTriggersDelete(t *testing.T) {
 	if got.DeletionTimestamp.IsZero() {
 		t.Fatal("expected expired PreviewSlice to have DeletionTimestamp set")
 	}
+	assertHasEvent(t, drainEvents(recorder), "Normal TTLExpired")
 }
 
 func TestReconcileCertManagerMode(t *testing.T) {
@@ -561,5 +581,260 @@ func TestReconcileCertManagerMode(t *testing.T) {
 	}
 	if _, err := dynClient.Resource(certGVR).Namespace("as-pr-cm-op-system").Get(ctx, config.WebhookTLSSecretName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected Certificate deleted on teardown, got err=%v", err)
+	}
+}
+
+func drainEvents(rec *events.FakeRecorder) []string {
+	var out []string
+	for {
+		select {
+		case ev := <-rec.Events:
+			out = append(out, ev)
+		default:
+			return out
+		}
+	}
+}
+
+func assertHasEvent(t *testing.T, evs []string, substr string) {
+	t.Helper()
+	for _, ev := range evs {
+		if strings.Contains(ev, substr) {
+			return
+		}
+	}
+	t.Fatalf("expected event containing %q, got %v", substr, evs)
+}
+
+func TestReconcileTamperedDeploymentRejected(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+	cm, ps := newTestSubmission(t, "pr-dep-evil")
+
+	var dep appsv1.Deployment
+	if err := yaml.Unmarshal([]byte(cm.Data["deployment.yaml"]), &dep); err != nil {
+		t.Fatalf("unmarshal deployment.yaml: %v", err)
+	}
+	dep.Spec.Template.Spec.HostNetwork = true
+	dep.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: "evil-init", Image: "busybox"}}
+	rawDep, err := yaml.Marshal(&dep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data["deployment.yaml"] = string(rawDep)
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).
+		WithObjects(cm, ps).
+		Build()
+	kc, kubeCS, _ := newFakeKubeClients("pr-dep-evil")
+	recorder := events.NewFakeRecorder(16)
+
+	r := &PreviewSliceReconciler{
+		Client:      cl,
+		Scheme:      scheme,
+		KubeClients: kc,
+		Recorder:    recorder,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-dep-evil"}}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	beforeRej := testutil.ToFloat64(guardrailRejectionsTotal)
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("guardrail rejection should not return error: %v", err)
+	}
+	if afterRej := testutil.ToFloat64(guardrailRejectionsTotal); afterRej != beforeRej+1 {
+		t.Fatalf("expected guardrail_rejections_total to increment (%v -> %v)", beforeRej, afterRej)
+	}
+
+	var got platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != PhaseFailed || !strings.Contains(got.Status.Message, "hostNetwork") || !strings.Contains(got.Status.Message, "initContainers") {
+		t.Fatalf("unexpected failed status: phase=%q msg=%q", got.Status.Phase, got.Status.Message)
+	}
+	if _, err := kubeCS.CoreV1().Namespaces().Get(ctx, "as-pr-dep-evil-system", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("tampered deployment must not create system namespace, got err=%v", err)
+	}
+	assertHasEvent(t, drainEvents(recorder), "Warning GuardrailRejected")
+
+	// Fixing the BundleConfigMap must recover PreviewSlice from PhaseFailed to PhaseApplying.
+	dep.Spec.Template.Spec.HostNetwork = false
+	dep.Spec.Template.Spec.InitContainers = nil
+	fixedDep, err := yaml.Marshal(&dep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curCM corev1.ConfigMap
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: config.PlatformNamespace, Name: cm.Name}, &curCM); err != nil {
+		t.Fatal(err)
+	}
+	curCM.Data["deployment.yaml"] = string(fixedDep)
+	if err := cl.Update(ctx, &curCM); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("recovery reconcile failed: %v", err)
+	}
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != PhaseApplying {
+		t.Fatalf("expected recovery Phase=%s, got %q (msg=%q)", PhaseApplying, got.Status.Phase, got.Status.Message)
+	}
+	if _, err := kubeCS.CoreV1().Namespaces().Get(ctx, "as-pr-dep-evil-system", metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected system namespace created after fixing BundleConfigMap: %v", err)
+	}
+}
+
+func TestReconcileSteadyStateIdempotencyAndEvents(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+	cm, ps := newTestSubmission(t, "pr-idem")
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).
+		WithObjects(cm, ps).
+		Build()
+	kc, kubeCS, _ := newFakeKubeClients("pr-idem")
+	recorder := events.NewFakeRecorder(32)
+
+	r := &PreviewSliceReconciler{
+		Client:        cl,
+		Scheme:        scheme,
+		KubeClients:   kc,
+		DeleteTimeout: 200 * time.Millisecond,
+		Recorder:      recorder,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-idem"}}
+
+	// 1) Add finalizer & apply.
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	assertHasEvent(t, drainEvents(recorder), "Normal Applied")
+
+	// Mark Deployment + EndpointSlice ready.
+	dep, err := kubeCS.AppsV1().Deployments("as-pr-idem-system").Get(ctx, config.OperatorDeploymentName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: dep.Generation,
+		Replicas:           1,
+		UpdatedReplicas:    1,
+		ReadyReplicas:      1,
+		Conditions:         []appsv1.DeploymentCondition{{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue}},
+	}
+	if _, err := kubeCS.AppsV1().Deployments("as-pr-idem-system").UpdateStatus(ctx, dep, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	readyTrue := true
+	if _, err := kubeCS.DiscoveryV1().EndpointSlices("as-pr-idem-system").Create(ctx, &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "app-operator-webhook-ep",
+			Namespace: "as-pr-idem-system",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: config.WebhookServiceName},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.3"}, Conditions: discoveryv1.EndpointConditions{Ready: &readyTrue}}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2) Transition to Ready.
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	assertHasEvent(t, drainEvents(recorder), "Normal Ready")
+	recReady, err := state.Load(ctx, kubeCS, "pr-idem")
+	if err != nil || recReady.AppliedDigest == "" {
+		t.Fatalf("expected AppliedDigest saved on Ready record, rec=%+v err=%v", recReady, err)
+	}
+
+	// 3) Steady-state re-reconcile must skip kube.Apply (zero Deployment updates) and preserve UpdatedAt.
+	var depUpdates int
+	kubeCS.PrependReactor("update", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+		depUpdates++
+		return false, nil, nil
+	})
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if depUpdates != 0 {
+		t.Fatalf("expected 0 Deployment updates on steady-state reconcile, got %d", depUpdates)
+	}
+	recAfter, err := state.Load(ctx, kubeCS, "pr-idem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recAfter.Phase != state.PhaseReady {
+		t.Fatalf("expected Phase=%s on steady-state poll, got %s", state.PhaseReady, recAfter.Phase)
+	}
+	if !recAfter.UpdatedAt.Equal(recReady.UpdatedAt) {
+		t.Fatalf("expected UpdatedAt preserved on steady-state poll (%v -> %v)", recReady.UpdatedAt, recAfter.UpdatedAt)
+	}
+
+	// 4) Modifying BundleConfigMap changes digest and triggers re-apply.
+	var curCM corev1.ConfigMap
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: config.PlatformNamespace, Name: cm.Name}, &curCM); err != nil {
+		t.Fatal(err)
+	}
+	curCM.Data["deployment.yaml"] += "\n# digest bump\n"
+	if err := cl.Update(ctx, &curCM); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if depUpdates != 1 {
+		t.Fatalf("expected 1 Deployment update after BundleConfigMap digest change, got %d", depUpdates)
+	}
+	assertHasEvent(t, drainEvents(recorder), "Normal Applied")
+
+	// 5) Delete emits Normal Deleted.
+	var toDel platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req.NamespacedName, &toDel); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Delete(ctx, &toDel); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	assertHasEvent(t, drainEvents(recorder), "Normal Deleted")
+}
+
+func TestMapConfigMapToPreviewSlices(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+	cmA, psA := newTestSubmission(t, "pr-map-a")
+	cmB, psB := newTestSubmission(t, "pr-map-b")
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(cmA, psA, cmB, psB).
+		Build()
+	r := &PreviewSliceReconciler{Client: cl, Scheme: scheme}
+
+	reqs := r.mapConfigMapToPreviewSlices(ctx, cmA)
+	if len(reqs) != 1 || reqs[0].Name != "pr-map-a" || reqs[0].Namespace != config.PlatformNamespace {
+		t.Fatalf("expected single request for pr-map-a, got %+v", reqs)
+	}
+	otherNS := cmA.DeepCopy()
+	otherNS.Namespace = "other-ns"
+	if got := r.mapConfigMapToPreviewSlices(ctx, otherNS); len(got) != 0 {
+		t.Fatalf("expected 0 requests for ConfigMap outside apislice-system, got %+v", got)
+	}
+	unrelated := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: config.PlatformNamespace}}
+	if got := r.mapConfigMapToPreviewSlices(ctx, unrelated); len(got) != 0 {
+		t.Fatalf("expected 0 requests for unrelated ConfigMap, got %+v", got)
 	}
 }

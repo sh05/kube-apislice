@@ -14,6 +14,8 @@ var allSubcommands = []string{
 	"list",
 	"delete",
 	"gc",
+	"extend",
+	"logs",
 	"doctor",
 	"init",
 	"completion",

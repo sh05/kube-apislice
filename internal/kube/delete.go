@@ -377,8 +377,12 @@ func buildStallDiagnostics(ctx context.Context, clients *Clients, rec *state.Pre
 			StatusMessage:     msg,
 		})
 	}
+	depLabel := rec.OwnedResources.Deployment
+	if depLabel == "" {
+		depLabel = config.OperatorDeploymentName
+	}
 	pods, err := clients.Kube.CoreV1().Pods(rec.SystemNamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "app.kubernetes.io/name=" + config.OperatorDeploymentName,
+		LabelSelector: "app.kubernetes.io/name=" + depLabel,
 	})
 	if err == nil {
 		for _, p := range pods.Items {

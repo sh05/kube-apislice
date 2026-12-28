@@ -480,6 +480,8 @@ make kind-down
 | `apislice list` | `--kubeconfig`, `--context`, `--json`, `--markdown` | `apislice-system` 配下の全管理スライスのモード・フェーズ・経過時間・TTL・証明書期限・対象 API Group を一覧表示 |
 | `apislice delete` | `--id`（必須）, `--timeout`（`90s`）, `--keep-record`, `--kubeconfig`, `--context`, `--json` | 2 段階・7 ステージの順序付き撤去（`shard` 時は `preview-id` 限定 CR 削除＆共有 CRD 保護）。停止時は非ゼロ終了＋`DeleteStalled` 診断 |
 | `apislice gc` | `--ttl`（`24h`）, `--stalled-ttl`（`0s`）, `--include-stalled`（`true`）, `--dry-run`, `--timeout`（`90s`）, `--fail-on-stalled`, `--metrics-file`, `--webhook-url`, `--json`, `--markdown`, `--kubeconfig`, `--context` | 期限切れ・`DeleteStalled` スライスを検知し順序付き撤去を実行（Prometheus メトリクス原子書き出し・Webhook アラート通知対応、1 スライスの失敗で他を止めない） |
+| `apislice extend` | `--id`（必須）, `--ttl`（必須）, `--json`, `--kubeconfig`, `--context` | 稼働中スライスの TTL を延長（`PreviewRecord.TTL` 更新＋`PreviewSlice.spec.ttl` 同期パッチ） |
+| `apislice logs` | `--id`（必須）, `--tail`（`100`）, `--since`, `--previous`, `--follow`, `--kubeconfig`, `--context` | `as-<id>-system` 配下のスライス Controller Pod ログを取得・追従（カスタム `operator.deploymentName` 対応） |
 | `apislice doctor` | `--source`（`examples/app-operator`）, `--controller-gen`, `--cert-issuer`, `--kubeconfig`（省略時はオフライン検査のみ）, `--context`, `--json`, `--markdown` | ローカルツール・`apislice.yaml` 契約・（クラスタ指定時は）`apislice-system` / 4 種 VAP / `PreviewSlice` CRD・Operator・`cert-manager`（CRD / Issuer Ready）健全性を一括診断 |
 | `apislice init` | `--source`（`.`）, `--out`（`-` で標準出力）, `--name`, `--force` | 既存の Kubebuilder / Operator SDK リポジトリから `apislice.yaml` を自動生成 |
 | `apislice completion` | `<bash\|zsh\|fish>` | シェル補完スクリプトを生成 |
@@ -553,10 +555,10 @@ helm upgrade --install kube-apislice oci://ghcr.io/sh05/kube-apislice/charts/kub
 kubectl -n apislice-system apply -f .tmp/op-render/previewslice.yaml
 ```
 
-`apislice-operator` は投入されたマニフェストに対してゼロトラストの `guardrail.ValidateBundle` を再検証してからリソースを作成し、TLS 証明書の発行・ローテーション（または `spec.certIssuerRef` / `--cert-issuer` 指定による `cert-manager` 委譲）、TTL 期限切れ削除、および `DeleteStalled` 時の自動リキュー完了までを自律的に実行します。
+`apislice-operator` は `BundleConfigMap` 更新を Watch し、投入されたマニフェスト（RBAC / Webhook / Deployment Pod Security `restricted`）に対してゼロトラストの `guardrail.ValidateBundle` を再検証してからリソースを作成します。定常時は `appliedDigest` で不要な書き込みを抑止しつつ、`events.k8s.io/v1` Events（`Applied` / `Ready` / `GuardrailRejected` / `ApplyError` / `DeleteStalled` / `TTLExpired` / `Deleted`）の発行、TLS 証明書の発行・ローテーション（または `spec.certIssuerRef` / `--cert-issuer` 指定による `cert-manager` 委譲）、TTL 期限切れ削除、および `DeleteStalled` 時の自動リキュー完了までを自律的に実行します。
 
-- `make test` は **`go test -race`** で競合検査を含め、`internal/state`（`Save`/`Load`/`List`/`Delete`・ApplySet 親メタデータ・`StallDiagnostics`）および `cmd/apislice`（`version`・`render --emit-cr`・`doctor`・フラグ検証）までカバーしています。
-- 既存 Operator プロジェクトへの導入手順は [docs/onboarding.md](docs/onboarding.md)、脅威モデルと 10 シナリオの多層防御マトリクスは [docs/threat-model.md](docs/threat-model.md) を参照してください。
+- `make test` は **`go test -race`** で競合検査を含め、`internal/state`（`Save`/`Load`/`List`/`Delete`・ApplySet 親メタデータ・`StallDiagnostics`）および `cmd/apislice`（`version`・`render --emit-cr`・`doctor`・`extend` / `logs`・フラグ検証）までカバーしています。
+- 既存 Operator プロジェクトへの導入手順は [docs/onboarding.md](docs/onboarding.md)、脅威モデルと 11 シナリオの多層防御マトリクスは [docs/threat-model.md](docs/threat-model.md) を参照してください。
 - CLI 配布テンプレート: Krew プラグイン（[`packaging/krew/apislice.yaml`](packaging/krew/apislice.yaml)） / Homebrew Formula（[`packaging/homebrew/apislice.rb`](packaging/homebrew/apislice.rb)）。リリース時に実ハッシュ入りの `apislice.krew.yaml` / `apislice.rb` を自動生成します。
 - 監視アセット: Helm `operator.prometheusRule.enabled=true`（`PrometheusRule` 4 アラート）＋ [`deploy/monitoring/grafana-dashboard.json`](deploy/monitoring/grafana-dashboard.json)。
 

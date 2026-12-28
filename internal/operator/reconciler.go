@@ -2,22 +2,28 @@ package operator
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	platformv1alpha1 "github.com/sh05/kube-apislice/api/v1alpha1"
 	"github.com/sh05/kube-apislice/internal/certs"
@@ -48,6 +54,49 @@ type PreviewSliceReconciler struct {
 	KubeClients   *kube.Clients
 	DeleteTimeout time.Duration
 	Now           func() time.Time
+	Recorder      events.EventRecorder
+}
+
+func (r *PreviewSliceReconciler) emitEvent(ps *platformv1alpha1.PreviewSlice, eventType, reason, action, msg string) {
+	if r.Recorder != nil && ps != nil {
+		r.Recorder.Eventf(ps, nil, eventType, reason, action, "%s", msg)
+	}
+}
+
+func computeBundleDigest(
+	ps *platformv1alpha1.PreviewSlice,
+	docs map[string][]byte,
+	tlsBundle *certs.Bundle,
+	certIssuer *config.CertIssuerRef,
+	certTTL time.Duration,
+) string {
+	h := sha256.New()
+	specJSON, _ := json.Marshal(ps.Spec)
+	_, _ = h.Write(specJSON)
+	_, _ = h.Write([]byte{0})
+
+	keys := make([]string, 0, len(docs))
+	for k := range docs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(docs[k])
+		_, _ = h.Write([]byte{0})
+	}
+	if tlsBundle != nil {
+		certSum := sha256.Sum256(tlsBundle.ServerCert)
+		_, _ = h.Write([]byte("self-signed:"))
+		_, _ = h.Write(certSum[:])
+	} else if certIssuer != nil {
+		_, _ = h.Write([]byte("cert-manager:"))
+		_, _ = h.Write([]byte(certIssuer.String()))
+		_, _ = h.Write([]byte("|"))
+		_, _ = h.Write([]byte(certTTL.String()))
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
 func (r *PreviewSliceReconciler) now() time.Time {
@@ -71,6 +120,8 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err := r.Get(ctx, req.NamespacedName, &ps); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	beforeStatus := ps.Status.DeepCopy()
+	prevPhase := ps.Status.Phase
 
 	// Refuse slices submitted outside apislice-system.
 	if ps.Namespace != config.PlatformNamespace {
@@ -94,6 +145,7 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			ps.Status.ExpiresAt = &metav1.Time{Time: exp}
 			if !r.now().Before(exp) {
 				logger.Info("PreviewSlice TTL expired; triggering ordered deletion", "previewID", ps.Spec.PreviewID, "expiresAt", exp)
+				r.emitEvent(&ps, corev1.EventTypeNormal, "TTLExpired", "Expire", fmt.Sprintf("TTL expired at %s; triggering ordered deletion", exp.Format(time.RFC3339)))
 				if err := r.Delete(ctx, &ps); err != nil && !apierrors.IsNotFound(err) {
 					return ctrl.Result{}, err
 				}
@@ -194,6 +246,8 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		PreviewID:             ps.Spec.PreviewID,
 		Plurals:               target.AllPlurals(),
 		Mode:                  mode,
+		ServiceAccountName:    opCfg.ServiceAccountName,
+		DeploymentName:        opCfg.DeploymentName,
 		WebhookServiceName:    opCfg.WebhookServiceName,
 		WebhookTLSSecretName:  opCfg.WebhookTLSSecretName,
 		CertManagerEnabled:    certIssuerRef != nil,
@@ -202,6 +256,7 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		recordGuardrailRejection()
 		recordReconcileResult("guardrail_rejected")
 		recordSlicePhase(ps.Spec.PreviewID, string(mode), PhaseFailed)
+		r.emitEvent(&ps, corev1.EventTypeWarning, "GuardrailRejected", "Validate", err.Error())
 		setCondition(&ps.Status.Conditions, ps.Generation, "GuardrailPassed", metav1.ConditionFalse, "GuardrailRejected", err.Error())
 		return r.markFailed(ctx, &ps, "GuardrailRejected", err.Error())
 	}
@@ -209,13 +264,14 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	var certNotAfter time.Time
 	if tlsBundle != nil {
-		certNotAfter = tlsBundle.NotAfter
+		certNotAfter = tlsBundle.NotAfter.UTC().Truncate(time.Second)
 	} else if sec, secErr := r.KubeClients.Kube.CoreV1().Secrets(systemNS).Get(ctx, opCfg.WebhookTLSSecretName, metav1.GetOptions{}); secErr == nil {
 		if na, parseErr := certs.ParseLeafNotAfter(sec.Data["tls.crt"]); parseErr == nil {
-			certNotAfter = na
+			certNotAfter = na.UTC().Truncate(time.Second)
 		}
 	}
 
+	digest := computeBundleDigest(&ps, docs, tlsBundle, certIssuerRef, certTTL)
 	crdRecords := state.NewCRDRecords(target, targetGroup)
 	var crdNames []string
 	for _, c := range bundle.CRDs {
@@ -242,6 +298,7 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		NamespacePrefix:   bundle.NamespacePrefix,
 		Image:             ps.Spec.Image,
 		Phase:             state.PhaseApplying,
+		AppliedDigest:     digest,
 		TTL:               ps.Spec.TTL,
 		CertExpiresAt:     certNotAfter,
 		CertIssuerRef:     certIssuerRef,
@@ -250,22 +307,38 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		VerificationScope: state.NewVerificationScope(mode, target.BaseGroup, targetGroup, crdRecords),
 	}
 
-	if err := kube.Apply(ctx, r.KubeClients, bundle, rec); err != nil {
-		setCondition(&ps.Status.Conditions, ps.Generation, "Applied", metav1.ConditionFalse, "ApplyError", err.Error())
-		return r.markFailed(ctx, &ps, "ApplyError", err.Error())
+	prevRec, prevErr := state.Load(ctx, r.KubeClients.Kube, ps.Spec.PreviewID)
+	if prevErr != nil && !apierrors.IsNotFound(prevErr) {
+		return ctrl.Result{}, prevErr
+	}
+	needsApply := prevErr != nil ||
+		prevRec.AppliedDigest != digest ||
+		prevRec.Phase == state.PhaseApplying ||
+		prevRec.Phase == state.PhaseFailed
+
+	activeRec := rec
+	if needsApply {
+		if err := kube.Apply(ctx, r.KubeClients, bundle, rec); err != nil {
+			r.emitEvent(&ps, corev1.EventTypeWarning, "ApplyError", "Apply", err.Error())
+			setCondition(&ps.Status.Conditions, ps.Generation, "Applied", metav1.ConditionFalse, "ApplyError", err.Error())
+			return r.markFailed(ctx, &ps, "ApplyError", err.Error())
+		}
+		r.emitEvent(&ps, corev1.EventTypeNormal, "Applied", "Apply", fmt.Sprintf("applied ApplySet %s (%d CRD(s))", rec.ApplySetID, len(rec.CRDs)))
+	} else {
+		activeRec = prevRec
 	}
 	setCondition(&ps.Status.Conditions, ps.Generation, "Applied", metav1.ConditionTrue, "Applied", "ApplySet bundle applied")
 
-	ready, reason, err := kube.CheckReady(ctx, r.KubeClients, rec)
+	ready, reason, err := kube.CheckReady(ctx, r.KubeClients, activeRec)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
 	ps.Status.ObservedGeneration = ps.Generation
-	ps.Status.ApplySetID = rec.ApplySetID
-	ps.Status.TargetGroup = rec.TargetGroup
-	ps.Status.SystemNamespace = rec.SystemNamespace
-	ps.Status.TenantNamespaces = rec.TenantNamespaces
+	ps.Status.ApplySetID = activeRec.ApplySetID
+	ps.Status.TargetGroup = activeRec.TargetGroup
+	ps.Status.SystemNamespace = activeRec.SystemNamespace
+	ps.Status.TenantNamespaces = activeRec.TenantNamespaces
 	if !certNotAfter.IsZero() {
 		ps.Status.CertExpiresAt = &metav1.Time{Time: certNotAfter}
 	} else {
@@ -275,21 +348,34 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	ps.Status.RemainingCRCount = 0
 
 	if !ready {
+		if !needsApply && prevRec != nil && prevRec.Phase == state.PhaseReady {
+			prevRec.Phase = state.PhaseApplying
+			_ = state.Save(ctx, r.KubeClients.Kube, prevRec)
+		}
 		return r.markApplying(ctx, &ps, reason, 3*time.Second)
 	}
 
-	rec.Phase = state.PhaseReady
-	_ = state.Save(ctx, r.KubeClients.Kube, rec)
+	if activeRec.Phase != state.PhaseReady || !activeRec.CertExpiresAt.UTC().Truncate(time.Second).Equal(certNotAfter) || activeRec.AppliedDigest != digest {
+		activeRec.Phase = state.PhaseReady
+		activeRec.CertExpiresAt = certNotAfter
+		activeRec.AppliedDigest = digest
+		_ = state.Save(ctx, r.KubeClients.Kube, activeRec)
+	}
 
 	runtimeNSs, _ := kube.ManagedRuntimeNamespaces(ctx, r.KubeClients, ps.Spec.PreviewID)
-	liveCRs := r.countLiveCRs(ctx, rec)
+	liveCRs := r.countLiveCRs(ctx, activeRec)
 	ps.Status.Phase = PhaseReady
 	ps.Status.Message = "slice ready"
 	ps.Status.ManagedRuntimeNamespaces = runtimeNSs
 	ps.Status.LiveCRCount = liveCRs
 	setCondition(&ps.Status.Conditions, ps.Generation, "Ready", metav1.ConditionTrue, "Ready", "all readiness probes passed")
-	if err := r.Status().Update(ctx, &ps); err != nil {
-		return ctrl.Result{}, err
+	if !apiequality.Semantic.DeepEqual(beforeStatus, &ps.Status) {
+		if err := r.Status().Update(ctx, &ps); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if prevPhase != PhaseReady {
+		r.emitEvent(&ps, corev1.EventTypeNormal, "Ready", "Reconcile", "slice ready")
 	}
 	recordReconcileResult("ready")
 	recordSlicePhase(ps.Spec.PreviewID, string(mode), PhaseReady)
@@ -322,6 +408,7 @@ func (r *PreviewSliceReconciler) reconcileDelete(ctx context.Context, ps *platfo
 				ps.Status.ManagedRuntimeNamespaces = stallErr.Diagnostics.RemainingManagedNamespaces
 				setCondition(&ps.Status.Conditions, ps.Generation, "Ready", metav1.ConditionFalse, "DeleteStalled", stallErr.Diagnostics.Reason)
 				_ = r.Status().Update(ctx, ps)
+				r.emitEvent(ps, corev1.EventTypeWarning, "DeleteStalled", "Teardown", stallErr.Diagnostics.Reason)
 				recordReconcileResult("delete_stalled")
 				recordSlicePhase(ps.Spec.PreviewID, ps.Spec.Mode, PhaseDeleteStalled)
 				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
@@ -344,6 +431,7 @@ func (r *PreviewSliceReconciler) reconcileDelete(ctx context.Context, ps *platfo
 	if err := r.Update(ctx, ps); err != nil {
 		return ctrl.Result{}, err
 	}
+	r.emitEvent(ps, corev1.EventTypeNormal, "Deleted", "Teardown", "slice deleted cleanly")
 	recordReconcileResult("deleted")
 	clearSliceMetrics(ps.Spec.PreviewID, ps.Spec.Mode)
 	return ctrl.Result{}, nil
@@ -417,6 +505,9 @@ func (r *PreviewSliceReconciler) markFailed(ctx context.Context, ps *platformv1a
 	if err := r.Status().Update(ctx, ps); err != nil {
 		return ctrl.Result{}, err
 	}
+	if reason != "GuardrailRejected" && reason != "ApplyError" {
+		r.emitEvent(ps, corev1.EventTypeWarning, reason, "Reconcile", msg)
+	}
 	if reason != "GuardrailRejected" {
 		recordReconcileResult("failed")
 		recordSlicePhase(ps.Spec.PreviewID, ps.Spec.Mode, PhaseFailed)
@@ -486,9 +577,32 @@ func buildTargetConfig(ps *platformv1alpha1.PreviewSlice) *config.TargetConfig {
 	}
 }
 
+func (r *PreviewSliceReconciler) mapConfigMapToPreviewSlices(ctx context.Context, obj client.Object) []reconcile.Request {
+	if obj == nil || obj.GetNamespace() != config.PlatformNamespace {
+		return nil
+	}
+	var list platformv1alpha1.PreviewSliceList
+	if err := r.List(ctx, &list, client.InNamespace(config.PlatformNamespace)); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for _, ps := range list.Items {
+		if ps.Spec.BundleConfigMapName == obj.GetName() {
+			reqs = append(reqs, reconcile.Request{
+				NamespacedName: types.NamespacedName{
+					Namespace: ps.Namespace,
+					Name:      ps.Name,
+				},
+			})
+		}
+	}
+	return reqs
+}
+
 // SetupWithManager registers PreviewSliceReconciler with the controller-runtime Manager.
 func (r *PreviewSliceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&platformv1alpha1.PreviewSlice{}).
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.mapConfigMapToPreviewSlices)).
 		Complete(r)
 }

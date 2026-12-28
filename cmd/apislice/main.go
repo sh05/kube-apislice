@@ -55,6 +55,10 @@ func main() {
 		err = cmdList(ctx, os.Args[2:])
 	case "gc":
 		err = cmdGC(ctx, os.Args[2:])
+	case "extend":
+		err = cmdExtend(ctx, os.Args[2:])
+	case "logs":
+		err = cmdLogs(ctx, os.Args[2:])
 	case "doctor":
 		err = cmdDoctor(ctx, os.Args[2:])
 	case "init":
@@ -88,6 +92,8 @@ commands:
   status  Show mode, ApplySet ID, system/tenant/runtime namespaces, CR count, pod health, and verification scope
   list    List all managed slices in apislice-system with mode, phase, age, TTL, and certificate expiry
   gc      Reclaim expired or DeleteStalled slices via ordered two-phase teardown
+  extend  Extend an active slice's TTL (syncs PreviewSlice.spec.ttl if present)
+  logs    Stream logs from a slice's controller pod(s) in its system namespace
   doctor     Verify local prerequisites and (with --kubeconfig) cluster readiness
   init       Scaffold apislice.yaml from an existing Kubebuilder / Operator SDK repo
   completion Generate shell completion script (bash, zsh, or fish)
@@ -239,6 +245,8 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		PreviewID:             opts.ID,
 		Plurals:               target.AllPlurals(),
 		Mode:                  mode,
+		ServiceAccountName:    opCfg.ServiceAccountName,
+		DeploymentName:        opCfg.DeploymentName,
 		WebhookServiceName:    opCfg.WebhookServiceName,
 		WebhookTLSSecretName:  opCfg.WebhookTLSSecretName,
 		CertManagerEnabled:    opts.CertIssuer != nil,
@@ -917,6 +925,77 @@ func cmdGC(ctx context.Context, args []string) error {
 		return fmt.Errorf("gc encountered %d DeleteStalled slice(s)", rep.StalledCount)
 	}
 	return nil
+}
+
+func cmdExtend(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("extend", flag.ContinueOnError)
+	id := fs.String("id", "", "Slice ID")
+	ttl := fs.Duration("ttl", 0, "New TTL duration measured from now (e.g. 12h, 48h)")
+	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path")
+	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
+	jsonOut := fs.Bool("json", false, "Emit extend result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := config.ValidatePreviewID(*id); err != nil {
+		return err
+	}
+	if *ttl <= 0 {
+		return fmt.Errorf("--ttl must be a positive duration (e.g. 12h)")
+	}
+
+	clients, err := kube.NewClients(*kubeconfig, *kubeContext)
+	if err != nil {
+		return err
+	}
+	res, err := kube.ExtendTTL(ctx, clients, kube.ExtendOptions{
+		PreviewID: *id,
+		TTL:       *ttl,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return printJSON(res)
+	}
+	fmt.Printf("extended apislice %s ttl=%s (previous=%q expiresAt=%s previewSliceSynced=%v)\n",
+		res.PreviewID, res.TTL, res.PreviousTTL, res.ExpiresAt.Format(time.RFC3339), res.UpdatedPreviewSlice)
+	return nil
+}
+
+func cmdLogs(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
+	id := fs.String("id", "", "Slice ID")
+	tail := fs.Int64("tail", 100, "Number of recent log lines to show (0 for all)")
+	since := fs.Duration("since", 0, "Only return logs newer than a relative duration (e.g. 5m)")
+	previous := fs.Bool("previous", false, "Print logs for the previous terminated container")
+	follow := fs.Bool("follow", false, "Stream logs continuously")
+	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path")
+	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := config.ValidatePreviewID(*id); err != nil {
+		return err
+	}
+	if *tail < 0 {
+		return fmt.Errorf("--tail must be >= 0 (got %d)", *tail)
+	}
+	if *since < 0 {
+		return fmt.Errorf("--since must be >= 0 (got %s)", *since)
+	}
+
+	clients, err := kube.NewClients(*kubeconfig, *kubeContext)
+	if err != nil {
+		return err
+	}
+	return kube.StreamControllerLogs(ctx, clients, kube.LogsOptions{
+		PreviewID: *id,
+		TailLines: *tail,
+		Since:     *since,
+		Previous:  *previous,
+		Follow:    *follow,
+	}, os.Stdout)
 }
 
 func cmdDoctor(ctx context.Context, args []string) error {

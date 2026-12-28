@@ -86,6 +86,7 @@ func main() {
 		Scheme:        mgr.GetScheme(),
 		KubeClients:   kubeClients,
 		DeleteTimeout: deleteTimeout,
+		Recorder:      mgr.GetEventRecorder("apislice-operator"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "PreviewSlice")
 		os.Exit(1)

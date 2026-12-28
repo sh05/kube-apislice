@@ -173,6 +173,9 @@ func TestOperatorManifests(t *testing.T) {
 	if !foundMgrSA || !foundMgrCR || !foundMgrDep {
 		t.Fatalf("manager.yaml missing expected objects: sa=%v cr=%v dep=%v", foundMgrSA, foundMgrCR, foundMgrDep)
 	}
+	if !strings.Contains(string(rawMgr), `"events.k8s.io"`) {
+		t.Fatalf("manager.yaml ClusterRole must grant events.k8s.io events access")
+	}
 
 	// Validate deploy/operator/ci-submitter-rbac.yaml is strictly namespace-scoped to previewslices & configmaps.
 	rawCI, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "operator", "ci-submitter-rbac.yaml"))
@@ -491,8 +494,8 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		if err != nil || len(bytes.TrimSpace(out)) == 0 {
 			t.Fatalf("helm template failed: err=%v\n%s", err, string(out))
 		}
-		if !strings.Contains(string(out), "--leader-elect=true") || !strings.Contains(string(out), "kind: ServiceMonitor") || !strings.Contains(string(out), "kind: PrometheusRule") {
-			t.Fatalf("helm template missing leader-elect, ServiceMonitor, or PrometheusRule output")
+		if !strings.Contains(string(out), "--leader-elect=true") || !strings.Contains(string(out), "kind: ServiceMonitor") || !strings.Contains(string(out), "kind: PrometheusRule") || !strings.Contains(string(out), `"events.k8s.io"`) {
+			t.Fatalf("helm template missing leader-elect, ServiceMonitor, PrometheusRule, or events.k8s.io RBAC output")
 		}
 	}
 

@@ -36,6 +36,9 @@ rules:
   - apiGroups: ["cert-manager.io"]
     resources: ["certificates"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
   # Dynamic slice CRs for DryRun readiness probes and ordered teardown.
   - apiGroups: ["*"]
     resources: ["*"]

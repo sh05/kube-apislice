@@ -121,6 +121,8 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
 | `apislice list` | List all managed slices under `apislice-system` | `--json`, `--markdown`, `--kubeconfig`, `--context` |
 | `apislice delete` | Ordered 2-phase / 7-stage teardown (keeps conversion backends alive on `DeleteStalled`; preserves shared CRDs in `shard` mode) | `--id`, `--timeout`, `--keep-record`, `--json`, `--kubeconfig`, `--context` |
 | `apislice gc` | Reclaim expired or `DeleteStalled` slices with atomic Prometheus metrics & webhook alerts | `--ttl`, `--stalled-ttl`, `--include-stalled`, `--dry-run`, `--fail-on-stalled`, `--metrics-file`, `--webhook-url`, `--json`, `--markdown` |
+| `apislice extend` | Extend a slice's TTL (`PreviewRecord.TTL` and, if present, `PreviewSlice.spec.ttl`) | `--id`, `--ttl`, `--json`, `--kubeconfig`, `--context` |
+| `apislice logs` | Stream logs from a slice's controller pod(s) in `as-<id>-system` | `--id`, `--tail`, `--since`, `--previous`, `--follow`, `--kubeconfig`, `--context` |
 | `apislice doctor` | Preflight diagnostic for `apislice.yaml`, local tools, and (with `--kubeconfig`) platform VAPs, operator, & `cert-manager` health | `--source`, `--controller-gen`, `--cert-issuer`, `--kubeconfig`, `--context`, `--json`, `--markdown` |
 | `apislice init` | Scaffold `apislice.yaml` by inspecting `config/crd/bases`, Kustomize dirs, and Go API-group references | `--source`, `--out` (`-` for stdout), `--name`, `--force` |
 | `apislice completion` | Generate shell completion script for `bash`, `zsh`, or `fish` | `<bash\|zsh\|fish>` |
@@ -131,7 +133,7 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
 ## Security Model (Defense in Depth)
 
 1. **Strict pre-apply guardrails ([`internal/guardrail/validate.go`](internal/guardrail/validate.go))**:
-   - Enforces namespace prefix fencing (`as-<id>-*`), ApplySet labels, webhook rules (`failurePolicy: Fail`, `timeoutSeconds` in `1..10`, `sideEffects: None`, `matchPolicy: Exact`, `namespaceSelector`), conversion webhook constraints, and shard-mode protections.
+   - Enforces namespace prefix fencing (`as-<id>-*`), ApplySet labels, webhook rules (`failurePolicy: Fail`, `timeoutSeconds` in `1..10`, `sideEffects: None`, `matchPolicy: Exact`, `namespaceSelector`), conversion webhook constraints, shard-mode protections, and Pod Security Admission `restricted` hardening on the slice `ServiceAccount`, `Service`, and `Deployment` (forbidding `hostNetwork`/`hostPID`/`hostIPC`/`shareProcessNamespace`, `initContainers`, `ephemeralContainers`, `hostPath`, arbitrary `Secret` mounts, `privileged`, and requiring `capabilities.drop: ["ALL"]`).
    - Strict RBAC allowlist (`extraAllowedResources` permits declared non-forbidden resources, but can never override forbidden API groups, `baseGroup` in group mode, `secrets`, or `*`).
 2. **4 Platform `ValidatingAdmissionPolicy` rules ([`deploy/staging/platform-namespace.yaml`](deploy/staging/platform-namespace.yaml))**:
    - `apislice-routing-label-guard` — prevents spoofing `apislice.sh05.dev/preview-id` (supports custom operator SA names via `as-*-system:*`).
@@ -140,7 +142,7 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
    - `apislice-platform-gc-guard` — restricts `apislice-platform` DELETEs to resources labeled `apislice.sh05.dev/preview-id` + `managed-by=apislice` (or `created-by=preview-controller`).
 3. **Zero-trust `apislice-operator` ([`cmd/apislice-operator`](cmd/apislice-operator))**:
    - CI submits only a `BundleConfigMap` + `PreviewSlice` CR (no TLS Secrets) using a namespace-scoped Role (`previewslices` and `configmaps` in `apislice-system` only).
-   - The operator re-validates guardrails in-cluster before creating any resource, mints/rotates TLS certificates automatically (or delegates to `cert-manager` via `spec.certIssuerRef` / `--cert-issuer`), enforces TTL expiration, automatically requeues `DeleteStalled` teardowns, and exposes Prometheus metrics on `:8080/metrics` (`apislice_operator_reconcile_total`, `apislice_operator_guardrail_rejections_total`, `apislice_operator_slice_phase`, `apislice_operator_cert_expiry_timestamp_seconds`).
+   - The operator watches `BundleConfigMap` updates for instant reconciliation, re-validates guardrails in-cluster before creating any resource, skips redundant steady-state writes via `appliedDigest`, emits `events.k8s.io/v1` Events (`Applied`, `Ready`, `GuardrailRejected`, `ApplyError`, `DeleteStalled`, `TTLExpired`, `Deleted`), mints/rotates TLS certificates automatically (or delegates to `cert-manager` via `spec.certIssuerRef` / `--cert-issuer`), enforces TTL expiration, automatically requeues `DeleteStalled` teardowns, and exposes Prometheus metrics on `:8080/metrics` (`apislice_operator_reconcile_total`, `apislice_operator_guardrail_rejections_total`, `apislice_operator_slice_phase`, `apislice_operator_cert_expiry_timestamp_seconds`).
 
 For the full trust-boundary analysis and 10-scenario attack matrix, see [**docs/threat-model.md**](docs/threat-model.md).
 

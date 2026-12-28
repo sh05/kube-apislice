@@ -969,7 +969,35 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		t.Fatalf("unexpected Ready PreviewSlice pr-op status: certExpiresAt=%q systemNamespace=%q", certExp, opSysNS)
 	}
 
-	// Zero-trust guardrail check: tamper ClusterRole to request secrets and submit pr-evil as CI submitter.
+	// Verify Day-2 CLI subcommands: apislice extend (syncs PreviewSlice.spec.ttl) and apislice logs.
+	extOut := runCmdOutput(t, repoRoot, cliBin, "extend", "--id", "pr-op", "--ttl", "12h",
+		"--kubeconfig", kubeconfig, "--context", kubeContext, "--json")
+	var extRes kube.ExtendResult
+	if err := json.Unmarshal([]byte(extOut), &extRes); err != nil {
+		t.Fatalf("unmarshal extend output %q: %v", extOut, err)
+	}
+	if !extRes.UpdatedPreviewSlice || extRes.TTL != "12h0m0s" {
+		t.Fatalf("unexpected extend result: %+v", extRes)
+	}
+	if rec, err := state.Load(ctx, clients.Kube, "pr-op"); err != nil || rec.TTL != "12h0m0s" {
+		t.Fatalf("expected pr-op PreviewRecord TTL=12h0m0s, got rec=%+v err=%v", rec, err)
+	}
+	psAfterExt, err := clients.Dynamic.Resource(psGVR).Namespace(config.PlatformNamespace).Get(ctx, "pr-op", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get pr-op PreviewSlice after extend: %v", err)
+	}
+	if gotTTL, _, _ := unstructured.NestedString(psAfterExt.Object, "spec", "ttl"); gotTTL != "12h0m0s" {
+		t.Fatalf("expected pr-op PreviewSlice.spec.ttl=12h0m0s, got %q", gotTTL)
+	}
+	waitPreviewSlicePhase(t, ctx, clients, psGVR, "pr-op", "Ready", 90*time.Second)
+
+	logsOut := runCmdOutput(t, repoRoot, cliBin, "logs", "--id", "pr-op", "--tail", "20",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	if strings.TrimSpace(logsOut) == "" {
+		t.Fatal("expected non-empty output from apislice logs --id pr-op --tail 20")
+	}
+
+	// Zero-trust guardrail check: tamper ClusterRole (secrets) AND Deployment (hostNetwork: true) and submit pr-evil as CI submitter.
 	rawCM, err := os.ReadFile(filepath.Join(opRenderDir, "previewslice-bundle-cm.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -991,9 +1019,19 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var evilDep appsv1.Deployment
+	if err := yaml.Unmarshal([]byte(evilCM.Data["deployment.yaml"]), &evilDep); err != nil {
+		t.Fatal(err)
+	}
+	evilDep.Spec.Template.Spec.HostNetwork = true
+	evilDepBytes, err := yaml.Marshal(&evilDep)
+	if err != nil {
+		t.Fatal(err)
+	}
 	evilCM.Name = manifest.BundleConfigMapName("pr-evil")
 	evilCM.Labels[config.LabelPreviewID] = "pr-evil"
 	evilCM.Data["clusterrole.yaml"] = string(evilCRBytes)
+	evilCM.Data["deployment.yaml"] = string(evilDepBytes)
 
 	rawPS, err := os.ReadFile(filepath.Join(opRenderDir, "previewslice-cr.yaml"))
 	if err != nil {
@@ -1020,13 +1058,35 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 
 	evilFailed := waitPreviewSlicePhase(t, ctx, clients, psGVR, "pr-evil", "Failed", 60*time.Second)
 	evilMsg, _, _ := unstructured.NestedString(evilFailed.Object, "status", "message")
-	if !strings.Contains(evilMsg, "secrets") {
-		t.Fatalf("expected pr-evil failure mentioning secrets, got %q", evilMsg)
+	if !strings.Contains(evilMsg, "secrets") || !strings.Contains(evilMsg, "hostNetwork") {
+		t.Fatalf("expected pr-evil failure mentioning secrets and hostNetwork, got %q", evilMsg)
 	}
 	assertNotFound("pr-evil system NS must not be created", func() error {
 		_, e := clients.Kube.CoreV1().Namespaces().Get(ctx, "as-pr-evil-system", metav1.GetOptions{})
 		return e
 	}, t)
+
+	// Verify events.k8s.io/v1 GuardrailRejected Event was emitted in apislice-system.
+	evDeadline := time.Now().Add(30 * time.Second)
+	foundGuardrailEvent := false
+	for {
+		evList, evErr := clients.Kube.EventsV1().Events(config.PlatformNamespace).List(ctx, metav1.ListOptions{})
+		if evErr == nil {
+			for _, ev := range evList.Items {
+				if ev.Regarding.Name == "pr-evil" && ev.Reason == "GuardrailRejected" {
+					foundGuardrailEvent = true
+					break
+				}
+			}
+		}
+		if foundGuardrailEvent || time.Now().After(evDeadline) {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if !foundGuardrailEvent {
+		t.Fatal("expected events.k8s.io/v1 GuardrailRejected Event for pr-evil in apislice-system")
+	}
 
 	// Scrape live Prometheus metrics via Kubernetes API server service proxy while pr-op is Ready and pr-evil was rejected.
 	metricsOut := runCmdOutput(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,

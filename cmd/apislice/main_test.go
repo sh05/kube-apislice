@@ -118,6 +118,18 @@ func TestCmdFlagValidation(t *testing.T) {
 	if err := cmdDiff(ctx, []string{"--id", "pr-a", "--json", "--markdown"}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
 		t.Fatalf("expected mutual exclusion error on diff, got %v", err)
 	}
+	if err := cmdExtend(ctx, []string{"--ttl", "1h"}); err == nil || !strings.Contains(err.Error(), "preview id") {
+		t.Fatalf("expected missing --id error on extend, got %v", err)
+	}
+	if err := cmdExtend(ctx, []string{"--id", "pr-a", "--ttl", "0s"}); err == nil || !strings.Contains(err.Error(), "--ttl") {
+		t.Fatalf("expected non-positive --ttl error on extend, got %v", err)
+	}
+	if err := cmdLogs(ctx, []string{}); err == nil || !strings.Contains(err.Error(), "preview id") {
+		t.Fatalf("expected missing --id error on logs, got %v", err)
+	}
+	if err := cmdLogs(ctx, []string{"--id", "pr-a", "--tail", "-1"}); err == nil || !strings.Contains(err.Error(), "--tail") {
+		t.Fatalf("expected negative --tail error on logs, got %v", err)
+	}
 }
 
 func TestCmdDiffJSONAndMarkdown(t *testing.T) {
@@ -180,7 +192,7 @@ func TestCmdInitAndCompletion(t *testing.T) {
 		script, err := captureStdout(t, func() error {
 			return cmdCompletion([]string{shell})
 		})
-		if err != nil || !strings.Contains(script, "doctor") || !strings.Contains(script, "completion") {
+		if err != nil || !strings.Contains(script, "doctor") || !strings.Contains(script, "extend") || !strings.Contains(script, "logs") || !strings.Contains(script, "completion") {
 			t.Fatalf("cmdCompletion %s failed: err=%v out=%s", shell, err, script)
 		}
 	}

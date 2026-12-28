@@ -293,3 +293,39 @@ func TestPruneRemovedTenantNamespace(t *testing.T) {
 		t.Fatalf("expected refusal when live CR exists, got: %v", err)
 	}
 }
+
+func TestDeleteStallDiagnosticsCustomDeploymentName(t *testing.T) {
+	clients, rec := setupFakeSlice(t, "pr-cust", config.ModeGroup, true, false)
+	rec.OwnedResources.Deployment = "my-custom-operator"
+	if err := state.Save(t.Context(), clients.Kube, rec); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	if _, err := clients.Kube.CoreV1().Pods(rec.SystemNamespace).Create(t.Context(), &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-custom-operator-pod",
+			Namespace: rec.SystemNamespace,
+			Labels:    map[string]string{"app.kubernetes.io/name": "my-custom-operator"},
+		},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create custom operator pod: %v", err)
+	}
+
+	_, err := Delete(context.Background(), clients, DeleteOptions{PreviewID: "pr-cust", Timeout: 600 * time.Millisecond})
+	var stallErr *StallError
+	if !errors.As(err, &stallErr) {
+		t.Fatalf("expected *StallError, got %v", err)
+	}
+	foundCustom := false
+	for _, p := range stallErr.Diagnostics.ControllerPods {
+		if p.Name == "my-custom-operator-pod" && p.Ready {
+			foundCustom = true
+		}
+	}
+	if !foundCustom {
+		t.Fatalf("expected custom operator pod in StallDiagnostics.ControllerPods, got %+v", stallErr.Diagnostics.ControllerPods)
+	}
+}

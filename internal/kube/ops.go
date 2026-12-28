@@ -1,0 +1,204 @@
+package kube
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sort"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+
+	platformv1alpha1 "github.com/sh05/kube-apislice/api/v1alpha1"
+	"github.com/sh05/kube-apislice/internal/config"
+	"github.com/sh05/kube-apislice/internal/state"
+)
+
+var previewSliceGVR = schema.GroupVersionResource{
+	Group:    platformv1alpha1.GroupVersion.Group,
+	Version:  platformv1alpha1.GroupVersion.Version,
+	Resource: "previewslices",
+}
+
+// ExtendOptions configures ExtendTTL.
+type ExtendOptions struct {
+	PreviewID string
+	TTL       time.Duration
+}
+
+// ExtendResult captures the updated TTL persisted by ExtendTTL.
+type ExtendResult struct {
+	PreviewID           string    `json:"previewID"`
+	PreviousTTL         string    `json:"previousTTL,omitempty"`
+	TTL                 string    `json:"ttl"`
+	UpdatedAt           time.Time `json:"updatedAt"`
+	ExpiresAt           time.Time `json:"expiresAt"`
+	UpdatedPreviewSlice bool      `json:"updatedPreviewSlice"`
+}
+
+// ExtendTTL updates a slice's TTL (and refreshes UpdatedAt) on PreviewRecord and, when a matching
+// PreviewSlice CR exists in apislice-system, patches spec.ttl to keep operator mode in sync.
+func ExtendTTL(ctx context.Context, clients *Clients, opts ExtendOptions) (*ExtendResult, error) {
+	if err := config.ValidatePreviewID(opts.PreviewID); err != nil {
+		return nil, err
+	}
+	if opts.TTL <= 0 {
+		return nil, fmt.Errorf("TTL must be > 0 (got %s)", opts.TTL)
+	}
+
+	rec, err := state.Load(ctx, clients.Kube, opts.PreviewID)
+	if err != nil {
+		return nil, fmt.Errorf("load PreviewRecord for %s: %w", opts.PreviewID, err)
+	}
+	prevTTL := rec.TTL
+	ttlStr := opts.TTL.String()
+	rec.TTL = ttlStr
+	if err := state.Save(ctx, clients.Kube, rec); err != nil {
+		return nil, fmt.Errorf("save extended PreviewRecord for %s: %w", opts.PreviewID, err)
+	}
+
+	updatedPS := false
+	patchBytes, err := json.Marshal(map[string]any{
+		"spec": map[string]any{
+			"ttl": ttlStr,
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal PreviewSlice TTL patch: %w", err)
+	}
+	_, patchErr := clients.Dynamic.Resource(previewSliceGVR).Namespace(config.PlatformNamespace).Patch(
+		ctx,
+		opts.PreviewID,
+		types.MergePatchType,
+		patchBytes,
+		metav1.PatchOptions{},
+	)
+	if patchErr == nil {
+		updatedPS = true
+	} else if !apierrors.IsNotFound(patchErr) && !meta.IsNoMatchError(patchErr) {
+		return nil, fmt.Errorf("patch PreviewSlice %s/%s spec.ttl: %w", config.PlatformNamespace, opts.PreviewID, patchErr)
+	}
+
+	return &ExtendResult{
+		PreviewID:           rec.PreviewID,
+		PreviousTTL:         prevTTL,
+		TTL:                 ttlStr,
+		UpdatedAt:           rec.UpdatedAt,
+		ExpiresAt:           rec.UpdatedAt.Add(opts.TTL).UTC(),
+		UpdatedPreviewSlice: updatedPS,
+	}, nil
+}
+
+// LogsOptions configures StreamControllerLogs.
+type LogsOptions struct {
+	PreviewID string
+	TailLines int64
+	Since     time.Duration
+	Previous  bool
+	Follow    bool
+}
+
+// StreamControllerLogs streams logs from a slice's controller pod(s) in its system namespace.
+func StreamControllerLogs(ctx context.Context, clients *Clients, opts LogsOptions, out io.Writer) error {
+	if err := config.ValidatePreviewID(opts.PreviewID); err != nil {
+		return err
+	}
+	if opts.TailLines < 0 {
+		return fmt.Errorf("tail lines must be >= 0 (got %d)", opts.TailLines)
+	}
+	if opts.Since < 0 {
+		return fmt.Errorf("since duration must be >= 0 (got %s)", opts.Since)
+	}
+
+	rec, err := state.Load(ctx, clients.Kube, opts.PreviewID)
+	if err != nil {
+		return fmt.Errorf("load PreviewRecord for %s: %w", opts.PreviewID, err)
+	}
+	depLabel := rec.OwnedResources.Deployment
+	if depLabel == "" {
+		depLabel = config.OperatorDeploymentName
+	}
+	selector := "app.kubernetes.io/name=" + depLabel
+	pods, err := clients.Kube.CoreV1().Pods(rec.SystemNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: selector,
+	})
+	if err != nil {
+		return fmt.Errorf("list controller pods in %s (selector %s): %w", rec.SystemNamespace, selector, err)
+	}
+	if len(pods.Items) == 0 {
+		return fmt.Errorf("no controller pods found in namespace %s matching selector %q", rec.SystemNamespace, selector)
+	}
+
+	items := append([]corev1.Pod(nil), pods.Items...)
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].Name < items[j].Name
+	})
+
+	targets := items
+	if opts.Follow && len(items) > 1 {
+		selected := items[0]
+		for _, p := range items {
+			if p.Status.Phase == corev1.PodRunning && isPodReady(&p) {
+				selected = p
+				break
+			}
+		}
+		targets = []corev1.Pod{selected}
+	}
+
+	logOpts := &corev1.PodLogOptions{
+		Container: "manager",
+		Previous:  opts.Previous,
+		Follow:    opts.Follow,
+	}
+	if opts.TailLines > 0 {
+		tail := opts.TailLines
+		logOpts.TailLines = &tail
+	}
+	if opts.Since > 0 {
+		secs := int64(opts.Since / time.Second)
+		if opts.Since%time.Second != 0 {
+			secs++
+		}
+		if secs < 1 {
+			secs = 1
+		}
+		logOpts.SinceSeconds = &secs
+	}
+
+	for _, pod := range targets {
+		if len(targets) > 1 {
+			if _, err := fmt.Fprintf(out, "==> %s/%s <==\n", pod.Namespace, pod.Name); err != nil {
+				return err
+			}
+		}
+		stream, err := clients.Kube.CoreV1().Pods(rec.SystemNamespace).GetLogs(pod.Name, logOpts).Stream(ctx)
+		if err != nil {
+			return fmt.Errorf("stream logs from %s/%s: %w", rec.SystemNamespace, pod.Name, err)
+		}
+		_, copyErr := io.Copy(out, stream)
+		closeErr := stream.Close()
+		if copyErr != nil {
+			return fmt.Errorf("read logs from %s/%s: %w", rec.SystemNamespace, pod.Name, copyErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close log stream for %s/%s: %w", rec.SystemNamespace, pod.Name, closeErr)
+		}
+	}
+	return nil
+}
+
+func isPodReady(pod *corev1.Pod) bool {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
+}
