@@ -70,7 +70,11 @@ flowchart LR
 ### Install Platform Manifests (Helm Chart or Kustomize)
 
 ```bash
-# Helm Chart (4 platform VAPs, apislice-operator, CI submitter RBAC, GC CronJob, optional ServiceMonitor)
+# Helm Chart from GHCR OCI (4 platform VAPs, apislice-operator, CI submitter RBAC, GC CronJob, optional ServiceMonitor)
+helm upgrade --install kube-apislice oci://ghcr.io/sh05/kube-apislice/charts/kube-apislice \
+  --version 0.1.0 --namespace apislice-system --create-namespace
+
+# Or install from local chart checkout:
 helm upgrade --install kube-apislice ./charts/kube-apislice \
   --namespace apislice-system --create-namespace
 
@@ -104,8 +108,8 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
 
 | Subcommand | Purpose | Key Flags |
 | --- | --- | --- |
-| `apislice render` | Offline mode resolution, API-group rewrite, dual audits, guardrail check, and manifest emission | `--id`, `--out`, `--source`, `--mode=auto\|group\|shard`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--emit-cr` |
-| `apislice apply` | Resolve mode, build/load image, apply ApplySet bundle, and prune removed members | `--id`, `--source`, `--mode`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--kubeconfig`, `--context` |
+| `apislice render` | Offline mode resolution, API-group rewrite, dual audits, guardrail check, and manifest emission | `--id`, `--out`, `--source`, `--mode=auto\|group\|shard`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--emit-cr` |
+| `apislice apply` | Resolve mode, build/load image, apply ApplySet bundle, and prune removed members | `--id`, `--source`, `--mode`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--kubeconfig`, `--context` |
 | `apislice wait` | Verify CRDs Established, full rollout, ready EndpointSlice, and tenant `DryRun=All` probes (all versions when conversion is enabled) | `--id`, `--timeout`, `--json`, `--kubeconfig`, `--context` |
 | `apislice status` | Inspect mode, ApplySetID, namespaces, CR counts per CRD, cert expiry, controller pods, scope, and stall diagnostics | `--id`, `--json`, `--markdown`, `--kubeconfig`, `--context` |
 | `apislice list` | List all managed slices under `apislice-system` | `--json`, `--markdown`, `--kubeconfig`, `--context` |
@@ -130,7 +134,9 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
    - `apislice-platform-gc-guard` — restricts `apislice-platform` DELETEs to resources labeled `apislice.sh05.dev/preview-id` + `managed-by=apislice` (or `created-by=preview-controller`).
 3. **Zero-trust `apislice-operator` ([`cmd/apislice-operator`](cmd/apislice-operator))**:
    - CI submits only a `BundleConfigMap` + `PreviewSlice` CR (no TLS Secrets) using a namespace-scoped Role (`previewslices` and `configmaps` in `apislice-system` only).
-   - The operator re-validates guardrails in-cluster before creating any resource, mints/rotates TLS certificates automatically, enforces TTL expiration, automatically requeues `DeleteStalled` teardowns, and exposes Prometheus metrics on `:8080/metrics` (`apislice_operator_reconcile_total`, `apislice_operator_guardrail_rejections_total`, `apislice_operator_slice_phase`, `apislice_operator_cert_expiry_timestamp_seconds`).
+   - The operator re-validates guardrails in-cluster before creating any resource, mints/rotates TLS certificates automatically (or delegates to `cert-manager` via `spec.certIssuerRef` / `--cert-issuer`), enforces TTL expiration, automatically requeues `DeleteStalled` teardowns, and exposes Prometheus metrics on `:8080/metrics` (`apislice_operator_reconcile_total`, `apislice_operator_guardrail_rejections_total`, `apislice_operator_slice_phase`, `apislice_operator_cert_expiry_timestamp_seconds`).
+
+For the full trust-boundary analysis and 10-scenario attack matrix, see [**docs/threat-model.md**](docs/threat-model.md).
 
 > **Non-goal**: API-group slicing on a shared cluster is **not** a security sandbox for untrusted PR code. Use separate ephemeral clusters for untrusted workloads.
 
@@ -155,7 +161,7 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
 5. **`--mode=auto` label sharding mode (shared CRD, `main` isolation, clean shard deletion)**
 6. **Multi-version CRD (`v1alpha1` ↔ `v1beta1`) conversion webhook & backend survival during `DeleteStalled`**
 7. **`status --markdown`, `list`, `apislice gc`, Prometheus `--metrics-file`, and in-cluster GC CronJob**
-8. **`PreviewSlice` CRD & `apislice-operator` (`apislice doctor`, low-privilege CI submitter, zero-trust `secrets` rejection, and `DeleteStalled` automatic requeue)**
+8. **`PreviewSlice` CRD & `apislice-operator` (Helm Chart `upgrade --install`, `apislice doctor`, low-privilege CI submitter, zero-trust `secrets` rejection, live `/metrics` proxy verification, and `DeleteStalled` automatic requeue)**
 
 ---
 
@@ -163,6 +169,9 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
 
 - [`schemas/apislice.schema.json`](schemas/apislice.schema.json) — JSON Schema (Draft 2020-12) for `apislice.yaml`
 - [`docs/onboarding.md`](docs/onboarding.md) — 5-minute onboarding guide
+- [`docs/threat-model.md`](docs/threat-model.md) — Enterprise threat model & defense-in-depth matrix
+- [`packaging/krew/apislice.yaml`](packaging/krew/apislice.yaml) — Krew (`kubectl apislice`) plugin manifest template
+- [`packaging/homebrew/apislice.rb`](packaging/homebrew/apislice.rb) — Homebrew Formula template with shell completions
 - [`README.ja.md`](README.ja.md) — Full Japanese documentation
 - [`SECURITY.md`](SECURITY.md) — Private Vulnerability Reporting & release verification
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) & [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)

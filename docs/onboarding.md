@@ -160,11 +160,13 @@ jobs:
 Install the operator once as platform admin (via Helm Chart or Kustomize):
 
 ```bash
-# Helm Chart (supports operator.leaderElect=true and operator.serviceMonitor.enabled=true)
+# Helm Chart via GHCR OCI (supports operator.leaderElect=true and operator.serviceMonitor.enabled=true)
+helm upgrade --install kube-apislice oci://ghcr.io/sh05/kube-apislice/charts/kube-apislice \
+  --version 0.1.0 --namespace apislice-system --create-namespace
+
+# Or local chart checkout / Kustomize bundles
 helm upgrade --install kube-apislice ./charts/kube-apislice \
   --namespace apislice-system --create-namespace
-
-# Or Kustomize bundles
 kubectl apply -k github.com/sh05/kube-apislice/deploy/operator?ref=v0.1.0
 kubectl apply -k github.com/sh05/kube-apislice/deploy/platform?ref=v0.1.0
 ```
@@ -176,7 +178,9 @@ apislice render --id pr-123 --mode auto --source . --emit-cr --out .tmp/op-rende
 kubectl -n apislice-system apply -f .tmp/op-render/previewslice.yaml
 ```
 
-The operator re-validates guardrails in-cluster before creating any resources, mints and rotates TLS secrets internally, enforces TTL expiration, and automatically retries `DeleteStalled` teardown until all CRs and runtime namespaces are gone.
+The operator re-validates guardrails in-cluster before creating any resources, mints and rotates TLS secrets internally (or delegates issuance/CA injection to `cert-manager` when `--cert-issuer` / `spec.certIssuerRef` is set), enforces TTL expiration, and automatically retries `DeleteStalled` teardown until all CRs and runtime namespaces are gone.
+
+For threat boundaries and production hardening guidance, see [`docs/threat-model.md`](threat-model.md). CLI distribution templates are provided under [`packaging/krew/apislice.yaml`](../packaging/krew/apislice.yaml) and [`packaging/homebrew/apislice.rb`](../packaging/homebrew/apislice.rb).
 
 ---
 

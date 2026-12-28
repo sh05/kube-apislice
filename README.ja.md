@@ -467,8 +467,8 @@ make kind-down
 
 | サブコマンド | 主なフラグ（括弧内はデフォルト） | 用途 |
 |---|---|---|
-| `apislice render` | `--id`（必須）, `--out`（必須）, `--source`（`examples/app-operator`）, `--mode`（`auto`）, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝`--ttl`+6h 自動, 最低 24h）, `--emit-cr`, `--image`（`example.local/app-operator:<id>`）, `--tenant-namespaces`（`team-alpha,team-beta`）, `--controller-gen` | クラスタ不要のモード判定・オフライン書き換え・二重監査・guardrail 検証・マニフェスト出力（`--emit-cr` 指定時は `previewslice-bundle-cm.yaml` / `previewslice-cr.yaml` / `previewslice.yaml` も生成） |
-| `apislice apply` | `--id`（必須）, `--source`, `--mode`（`auto`）, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝自動）, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--controller-gen`, `--kubeconfig`, `--context`, `--work-dir` | モード判定・（`group` 時）書き換え/監査・guardrail・イメージビルド/ロード・順序付き Apply・ApplySet 差分 prune |
+| `apislice render` | `--id`（必須）, `--out`（必須）, `--source`（`examples/app-operator`）, `--mode`（`auto`）, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝`--ttl`+6h 自動, 最低 24h）, `--cert-issuer`, `--emit-cr`, `--image`（`example.local/app-operator:<id>`）, `--tenant-namespaces`（`team-alpha,team-beta`）, `--controller-gen` | クラスタ不要のモード判定・オフライン書き換え・二重監査・guardrail 検証・マニフェスト出力（`--cert-issuer` で `cert-manager` 連携、`--emit-cr` 指定時は `previewslice-bundle-cm.yaml` / `previewslice-cr.yaml` / `previewslice.yaml` も生成） |
+| `apislice apply` | `--id`（必須）, `--source`, `--mode`（`auto`）, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝自動）, `--cert-issuer`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--controller-gen`, `--kubeconfig`, `--context`, `--work-dir` | モード判定・（`group` 時）書き換え/監査・guardrail・イメージビルド/ロード・順序付き Apply・ApplySet 差分 prune |
 | `apislice wait` | `--id`（必須）, `--timeout`（`120s`）, `--kubeconfig`, `--context`, `--json` | 全 CRD・完全ロールアウト・EndpointSlice・Tenant NS での全 CRD `DryRun=All` プローブ完了を待機し `verificationScope` を表示 |
 | `apislice status` | `--id`（必須）, `--kubeconfig`, `--context`, `--json`, `--markdown` | `Mode`, `ApplySetID`, System/Tenant/動的作成ランタイム NS 一覧, CRD 別ライブ CR 数, 証明書期限, Controller Pod 健全性, `verificationScope`, 停止診断を表示（`--markdown` は sticky marker 付き PR コメント向け） |
 | `apislice list` | `--kubeconfig`, `--context`, `--json`, `--markdown` | `apislice-system` 配下の全管理スライスのモード・フェーズ・経過時間・TTL・証明書期限・対象 API Group を一覧表示 |
@@ -534,8 +534,10 @@ kubectl apply -f deploy/platform/gc-cronjob.yaml
 CI にクラスタ管理権限や `ClusterRole` / CRD 作成権限を渡したくない場合は、`apislice-operator` をクラスタに常駐させ、CI 側には `apislice-system` 内の `previewslices` と `configmaps` だけを操作できる低権限 `apislice-ci-submitter` SA を割り当てます。
 
 ```bash
-# プラットフォーム管理者: Kustomize リモート/ローカルバンドルで CRD / Operator / 低権限 CI Submitter RBAC を一発導入
-kubectl apply -k deploy/operator
+# プラットフォーム管理者: Helm Chart（GHCR OCI）または Kustomize バンドルで CRD / Operator / 低権限 CI Submitter RBAC を導入
+helm upgrade --install kube-apislice oci://ghcr.io/sh05/kube-apislice/charts/kube-apislice \
+  --version 0.1.0 --namespace apislice-system --create-namespace
+# またはローカル Kustomize: kubectl apply -k deploy/operator
 # またはリリース固定: kubectl apply -k github.com/sh05/kube-apislice/deploy/operator?ref=v0.1.0
 
 # 動作確認・メトリクス: :8080/metrics で apislice_operator_{reconcile_total,guardrail_rejections_total,slice_phase,cert_expiry_timestamp_seconds} を公開
@@ -545,10 +547,11 @@ kubectl apply -k deploy/operator
 kubectl -n apislice-system apply -f .tmp/op-render/previewslice.yaml
 ```
 
-`apislice-operator` は投入されたマニフェストに対してゼロトラストの `guardrail.ValidateBundle` を再検証してからリソースを作成し、TLS 証明書の発行・ローテーション、TTL 期限切れ削除、および `DeleteStalled` 時の自動リキュー完了までを自律的に実行します。
+`apislice-operator` は投入されたマニフェストに対してゼロトラストの `guardrail.ValidateBundle` を再検証してからリソースを作成し、TLS 証明書の発行・ローテーション（または `spec.certIssuerRef` / `--cert-issuer` 指定による `cert-manager` 委譲）、TTL 期限切れ削除、および `DeleteStalled` 時の自動リキュー完了までを自律的に実行します。
 
 - `make test` は **`go test -race`** で競合検査を含め、`internal/state`（`Save`/`Load`/`List`/`Delete`・ApplySet 親メタデータ・`StallDiagnostics`）および `cmd/apislice`（`version`・`render --emit-cr`・`doctor`・フラグ検証）までカバーしています。
-- 既存 Operator プロジェクトへの導入手順は [docs/onboarding.md](docs/onboarding.md) を参照してください。
+- 既存 Operator プロジェクトへの導入手順は [docs/onboarding.md](docs/onboarding.md)、脅威モデルと 10 シナリオの多層防御マトリクスは [docs/threat-model.md](docs/threat-model.md) を参照してください。
+- CLI 配布テンプレート: Krew プラグイン（[`packaging/krew/apislice.yaml`](packaging/krew/apislice.yaml)） / Homebrew Formula（[`packaging/homebrew/apislice.rb`](packaging/homebrew/apislice.rb)）。
 
 ### 脆弱性対応・依存管理（OSS セキュリティ運用）
 

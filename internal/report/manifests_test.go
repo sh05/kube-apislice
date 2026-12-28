@@ -494,4 +494,56 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			t.Fatalf("helm template missing leader-elect or ServiceMonitor output")
 		}
 	}
+
+	// Validate release.yaml packages & pushes Helm chart to GHCR OCI and builds .tar.gz archives.
+	for _, needle := range []string{"helm package", "helm push", "oci://ghcr.io/", ".tar.gz"} {
+		if !strings.Contains(releaseStr, needle) {
+			t.Fatalf("release.yaml missing %q", needle)
+		}
+	}
+
+	// Validate docs/threat-model.md covers key security boundaries and non-goals.
+	tmRaw, err := os.ReadFile(filepath.Join(repoRoot, "docs", "threat-model.md"))
+	if err != nil {
+		t.Fatalf("read docs/threat-model.md: %v", err)
+	}
+	tmStr := string(tmRaw)
+	for _, needle := range []string{"Trust Boundaries", "apislice-namespace-fencing", "apislice-platform-gc-guard", "Non-Goals"} {
+		if !strings.Contains(tmStr, needle) {
+			t.Fatalf("docs/threat-model.md missing %q", needle)
+		}
+	}
+
+	// Validate Krew plugin manifest template.
+	krewRaw, err := os.ReadFile(filepath.Join(repoRoot, "packaging", "krew", "apislice.yaml"))
+	if err != nil {
+		t.Fatalf("read packaging/krew/apislice.yaml: %v", err)
+	}
+	var krewDoc struct {
+		Kind     string `json:"kind"`
+		Metadata struct {
+			Name string `json:"name"`
+		} `json:"metadata"`
+		Spec struct {
+			Platforms []any `json:"platforms"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal(krewRaw, &krewDoc); err != nil {
+		t.Fatalf("parse packaging/krew/apislice.yaml: %v", err)
+	}
+	if krewDoc.Kind != "Plugin" || krewDoc.Metadata.Name != "apislice" || len(krewDoc.Spec.Platforms) != 4 {
+		t.Fatalf("unexpected Krew manifest: kind=%q name=%q platforms=%d", krewDoc.Kind, krewDoc.Metadata.Name, len(krewDoc.Spec.Platforms))
+	}
+
+	// Validate Homebrew Formula template.
+	brewRaw, err := os.ReadFile(filepath.Join(repoRoot, "packaging", "homebrew", "apislice.rb"))
+	if err != nil {
+		t.Fatalf("read packaging/homebrew/apislice.rb: %v", err)
+	}
+	brewStr := string(brewRaw)
+	for _, needle := range []string{"class Apislice < Formula", "generate_completions_from_executable"} {
+		if !strings.Contains(brewStr, needle) {
+			t.Fatalf("packaging/homebrew/apislice.rb missing %q", needle)
+		}
+	}
 }

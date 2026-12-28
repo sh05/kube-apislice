@@ -1,0 +1,65 @@
+apiVersion: krew.googlecontainerlabs.github.com/v1alpha2
+kind: Plugin
+metadata:
+  name: apislice
+spec:
+  # Template manifest for `kubectl apislice`.
+  # Update `version`, `uri`, and `sha256` from the release checksums.txt on each tag.
+  version: "v0.1.0"
+  homepage: https://github.com/sh05/kube-apislice
+  shortDescription: Carve out isolated API-group slices for PR previews
+  description: |
+    Carve out isolated API-group slices on a shared multi-tenant Kubernetes
+    cluster so concurrent Operator/CRD pull requests can be validated end-to-end
+    without duplicating the staging cluster. Supports multi-CRD Kustomize repos,
+    label sharding (--mode=auto|group|shard), conversion webhooks, ApplySet
+    pruning, two-phase teardown, GC, doctor, init, and cert-manager integration.
+  platforms:
+    - selector:
+        matchLabels:
+          os: linux
+          arch: amd64
+      uri: https://github.com/sh05/kube-apislice/releases/download/v0.1.0/apislice-v0.1.0-linux-amd64.tar.gz
+      sha256: <REPLACE_WITH_SHA256_FROM_RELEASE_CHECKSUMS_TXT>
+      files:
+        - from: apislice
+          to: .
+        - from: LICENSE
+          to: .
+      bin: apislice
+    - selector:
+        matchLabels:
+          os: linux
+          arch: arm64
+      uri: https://github.com/sh05/kube-apislice/releases/download/v0.1.0/apislice-v0.1.0-linux-arm64.tar.gz
+      sha256: <REPLACE_WITH_SHA256_FROM_RELEASE_CHECKSUMS_TXT>
+      files:
+        - from: apislice
+          to: .
+        - from: LICENSE
+          to: .
+      bin: apislice
+    - selector:
+        matchLabels:
+          os: darwin
+          arch: amd64
+      uri: https://github.com/sh05/kube-apislice/releases/download/v0.1.0/apislice-v0.1.0-darwin-amd64.tar.gz
+      sha256: <REPLACE_WITH_SHA256_FROM_RELEASE_CHECKSUMS_TXT>
+      files:
+        - from: apislice
+          to: .
+        - from: LICENSE
+          to: .
+      bin: apislice
+    - selector:
+        matchLabels:
+          os: darwin
+          arch: arm64
+      uri: https://github.com/sh05/kube-apislice/releases/download/v0.1.0/apislice-v0.1.0-darwin-arm64.tar.gz
+      sha256: <REPLACE_WITH_SHA256_FROM_RELEASE_CHECKSUMS_TXT>
+      files:
+        - from: apislice
+          to: .
+        - from: LICENSE
+          to: .
+      bin: apislice
