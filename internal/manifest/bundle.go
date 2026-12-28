@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -41,6 +42,7 @@ type Bundle struct {
 	TenantNSNames      []string
 	Image              string
 	Secret             *corev1.Secret
+	Certificate        *unstructured.Unstructured
 	CRDs               []*apiextensionsv1.CustomResourceDefinition
 	ServiceAccount     *corev1.ServiceAccount
 	ClusterRole        *rbacv1.ClusterRole
@@ -60,6 +62,8 @@ type BuildOptions struct {
 	Target           *config.TargetConfig
 	Image            string
 	TLS              *certs.Bundle
+	CertIssuer       *config.CertIssuerRef
+	CertTTL          time.Duration
 	TenantNamespaces []string
 }
 
@@ -88,8 +92,12 @@ func BuildBundleContext(ctx context.Context, opts BuildOptions) (*Bundle, error)
 	if err := config.ValidatePreviewID(opts.PreviewID); err != nil {
 		return nil, err
 	}
-	if opts.TLS == nil || len(opts.TLS.CABundle) == 0 {
-		return nil, fmt.Errorf("TLS bundle is required")
+	if opts.CertIssuer != nil {
+		if err := config.ValidateCertIssuerRef(opts.CertIssuer); err != nil {
+			return nil, err
+		}
+	} else if opts.TLS == nil || len(opts.TLS.CABundle) == 0 {
+		return nil, fmt.Errorf("TLS bundle or CertIssuer is required")
 	}
 	if strings.TrimSpace(opts.Image) == "" {
 		return nil, fmt.Errorf("image is required")
@@ -111,8 +119,12 @@ func BuildBundleFromManifestDocs(opts BuildOptions, docs map[string][]byte) (*Bu
 	if err := config.ValidatePreviewID(opts.PreviewID); err != nil {
 		return nil, err
 	}
-	if opts.TLS == nil || len(opts.TLS.CABundle) == 0 {
-		return nil, fmt.Errorf("TLS bundle is required")
+	if opts.CertIssuer != nil {
+		if err := config.ValidateCertIssuerRef(opts.CertIssuer); err != nil {
+			return nil, err
+		}
+	} else if opts.TLS == nil || len(opts.TLS.CABundle) == 0 {
+		return nil, fmt.Errorf("TLS bundle or CertIssuer is required")
 	}
 	if strings.TrimSpace(opts.Image) == "" {
 		return nil, fmt.Errorf("image is required")
@@ -208,6 +220,38 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		})
 	}
 
+	certManagerMode := opts.CertIssuer != nil
+	var (
+		caBundle       []byte
+		caInject       string
+		tlsCertPEM     []byte
+		certIssuerAnno string
+		secret         *corev1.Secret
+		certObj        *unstructured.Unstructured
+	)
+	if certManagerMode {
+		caInject = systemNSName + "/" + op.WebhookTLSSecretName
+		certIssuerAnno = opts.CertIssuer.Normalized().String()
+		certObj = buildCertManagerCertificate(systemNSName, op, opts.CertIssuer, opts.CertTTL, memberLabels)
+	} else {
+		caBundle = opts.TLS.CABundle
+		tlsCertPEM = opts.TLS.ServerCert
+		secret = &corev1.Secret{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      op.WebhookTLSSecretName,
+				Namespace: systemNSName,
+				Labels:    memberLabels,
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{
+				"ca.crt":  opts.TLS.CABundle,
+				"tls.crt": opts.TLS.ServerCert,
+				"tls.key": opts.TLS.ServerKey,
+			},
+		}
+	}
+
 	var crds []*apiextensionsv1.CustomResourceDefinition
 	if mode == config.ModeGroup {
 		if len(art.CRDs) == 0 {
@@ -220,7 +264,7 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 			if cfg, ok := opts.Target.FindCRD(crdCopy.Spec.Names.Plural); ok {
 				crdCfg = &cfg
 			}
-			wireCRDConversion(crdCopy, crdCfg, systemNSName, op.WebhookServiceName, opts.TLS.CABundle)
+			wireCRDConversion(crdCopy, crdCfg, systemNSName, op.WebhookServiceName, caBundle, caInject)
 			crds = append(crds, crdCopy)
 		}
 	}
@@ -263,21 +307,6 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		},
 	}
 
-	secret := &corev1.Secret{
-		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      op.WebhookTLSSecretName,
-			Namespace: systemNSName,
-			Labels:    memberLabels,
-		},
-		Type: corev1.SecretTypeTLS,
-		Data: map[string][]byte{
-			"ca.crt":  opts.TLS.CABundle,
-			"tls.crt": opts.TLS.ServerCert,
-			"tls.key": opts.TLS.ServerKey,
-		},
-	}
-
 	dep := normalizeOperatorDeployment(
 		art.Deployment,
 		op,
@@ -288,7 +317,8 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		mode == config.ModeShard,
 		opts.Image,
 		memberLabels,
-		opts.TLS.ServerCert,
+		tlsCertPEM,
+		certIssuerAnno,
 	)
 	svc := buildWebhookService(op, systemNSName, opts.PreviewID, memberLabels)
 
@@ -313,7 +343,8 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 			config.PreviewWebhookConfigName(opts.PreviewID),
 			systemNSName,
 			op.WebhookServiceName,
-			opts.TLS.CABundle,
+			caBundle,
+			caInject,
 			memberLabels,
 			nsSelector,
 			objSelector,
@@ -326,7 +357,8 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 			config.PreviewMutatingWebhookConfigName(opts.PreviewID),
 			systemNSName,
 			op.WebhookServiceName,
-			opts.TLS.CABundle,
+			caBundle,
+			caInject,
 			memberLabels,
 			nsSelector,
 			objSelector,
@@ -365,6 +397,7 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		TenantNSNames:      tenantNSNames,
 		Image:              opts.Image,
 		Secret:             secret,
+		Certificate:        certObj,
 		CRDs:               crds,
 		ServiceAccount:     sa,
 		ClusterRole:        clusterRole,
@@ -398,6 +431,11 @@ func (b *Bundle) MemberRefs() []applyset.MemberRef {
 	if b.Secret != nil {
 		refs = append(refs, applyset.MemberRef{
 			Group: "", Version: "v1", Kind: "Secret", Resource: "secrets", Namespace: b.Secret.Namespace, Name: b.Secret.Name,
+		})
+	}
+	if b.Certificate != nil {
+		refs = append(refs, applyset.MemberRef{
+			Group: "cert-manager.io", Version: "v1", Kind: "Certificate", Resource: "certificates", Namespace: b.Certificate.GetNamespace(), Name: b.Certificate.GetName(),
 		})
 	}
 	if b.ServiceAccount != nil {
@@ -469,7 +507,7 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 		if cfg, ok := target.FindCRD(c.Spec.Names.Plural); ok {
 			crdCfg = &cfg
 		}
-		wireCRDConversion(c, crdCfg, operatorNS, op.WebhookServiceName, tls.CABundle)
+		wireCRDConversion(c, crdCfg, operatorNS, op.WebhookServiceName, tls.CABundle, "")
 		crds = append(crds, c)
 	}
 
@@ -498,7 +536,7 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 			"tls.key": tls.ServerKey,
 		},
 	}
-	dep := normalizeOperatorDeployment(art.Deployment, op, operatorNS, "main", "", "", false, image, labels, tls.ServerCert)
+	dep := normalizeOperatorDeployment(art.Deployment, op, operatorNS, "main", "", "", false, image, labels, tls.ServerCert, "")
 	svc := buildWebhookService(op, operatorNS, "main", labels)
 
 	nsSelector := &metav1.LabelSelector{
@@ -517,11 +555,11 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 
 	var vwc *admissionregistrationv1.ValidatingWebhookConfiguration
 	if art.ValidatingWebhook != nil {
-		vwc = hardenValidatingWebhook(art.ValidatingWebhook, "app-operator-main-validating", operatorNS, op.WebhookServiceName, tls.CABundle, labels, nsSelector, objSelector)
+		vwc = hardenValidatingWebhook(art.ValidatingWebhook, "app-operator-main-validating", operatorNS, op.WebhookServiceName, tls.CABundle, "", labels, nsSelector, objSelector)
 	}
 	var mwc *admissionregistrationv1.MutatingWebhookConfiguration
 	if art.MutatingWebhook != nil {
-		mwc = hardenMutatingWebhook(art.MutatingWebhook, "app-operator-main-mutating", operatorNS, op.WebhookServiceName, tls.CABundle, labels, nsSelector, objSelector)
+		mwc = hardenMutatingWebhook(art.MutatingWebhook, "app-operator-main-mutating", operatorNS, op.WebhookServiceName, tls.CABundle, "", labels, nsSelector, objSelector)
 	}
 
 	return &Bundle{
@@ -573,8 +611,15 @@ func (b *Bundle) RenderYAMLFiles() (map[string][]byte, error) {
 			return nil, err
 		}
 	}
-	if err := add("20-secret-tls.yaml", b.Secret); err != nil {
-		return nil, err
+	if b.Secret != nil {
+		if err := add("20-secret-tls.yaml", b.Secret); err != nil {
+			return nil, err
+		}
+	}
+	if b.Certificate != nil {
+		if err := add("20-certificate-tls.yaml", b.Certificate.Object); err != nil {
+			return nil, err
+		}
 	}
 	if err := add("30-serviceaccount.yaml", b.ServiceAccount); err != nil {
 		return nil, err
@@ -792,7 +837,55 @@ func loadArtifactsFromFiles(rootDir string, target *config.TargetConfig) (*loade
 	return art, nil
 }
 
-func wireCRDConversion(crd *apiextensionsv1.CustomResourceDefinition, crdCfg *config.CRDConfig, systemNS, webhookServiceName string, caBundle []byte) {
+func buildCertManagerCertificate(
+	systemNS string,
+	op config.OperatorConfig,
+	issuer *config.CertIssuerRef,
+	certTTL time.Duration,
+	labels map[string]string,
+) *unstructured.Unstructured {
+	norm := issuer.Normalized()
+	dur := certTTL
+	if dur <= 0 {
+		dur = 24 * time.Hour
+	}
+	renewBefore := dur / 3
+	if renewBefore <= 0 || renewBefore >= dur {
+		renewBefore = dur / 2
+	}
+	dnsNames := []any{
+		fmt.Sprintf("%s.%s.svc", op.WebhookServiceName, systemNS),
+		fmt.Sprintf("%s.%s.svc.cluster.local", op.WebhookServiceName, systemNS),
+	}
+	lbls := make(map[string]any, len(labels))
+	for k, v := range labels {
+		lbls[k] = v
+	}
+	return &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "cert-manager.io/v1",
+			"kind":       "Certificate",
+			"metadata": map[string]any{
+				"name":      op.WebhookTLSSecretName,
+				"namespace": systemNS,
+				"labels":    lbls,
+			},
+			"spec": map[string]any{
+				"secretName":  op.WebhookTLSSecretName,
+				"duration":    dur.String(),
+				"renewBefore": renewBefore.String(),
+				"dnsNames":    dnsNames,
+				"issuerRef": map[string]any{
+					"name":  norm.Name,
+					"kind":  norm.Kind,
+					"group": norm.Group,
+				},
+			},
+		},
+	}
+}
+
+func wireCRDConversion(crd *apiextensionsv1.CustomResourceDefinition, crdCfg *config.CRDConfig, systemNS, webhookServiceName string, caBundle []byte, caInjectAnnotation string) {
 	shouldWire := (crd.Spec.Conversion != nil && crd.Spec.Conversion.Strategy == apiextensionsv1.WebhookConverter) ||
 		(crdCfg != nil && crdCfg.Conversion && len(crd.Spec.Versions) > 1)
 	if !shouldWire {
@@ -807,13 +900,21 @@ func wireCRDConversion(crd *apiextensionsv1.CustomResourceDefinition, crdCfg *co
 		strings.TrimSpace(*crd.Spec.Conversion.Webhook.ClientConfig.Service.Path) != "" {
 		path = *crd.Spec.Conversion.Webhook.ClientConfig.Service.Path
 	}
+	var bundleBytes []byte
+	if caInjectAnnotation != "" {
+		crd.Annotations = mergeMaps(crd.Annotations, map[string]string{
+			config.AnnotationCertManagerInjectCA: caInjectAnnotation,
+		})
+	} else {
+		bundleBytes = append([]byte(nil), caBundle...)
+	}
 	port := int32(443)
 	crd.Spec.Conversion = &apiextensionsv1.CustomResourceConversion{
 		Strategy: apiextensionsv1.WebhookConverter,
 		Webhook: &apiextensionsv1.WebhookConversion{
 			ConversionReviewVersions: []string{"v1"},
 			ClientConfig: &apiextensionsv1.WebhookClientConfig{
-				CABundle: append([]byte(nil), caBundle...),
+				CABundle: bundleBytes,
 				Service: &apiextensionsv1.ServiceReference{
 					Namespace: systemNS,
 					Name:      webhookServiceName,
@@ -833,6 +934,7 @@ func normalizeOperatorDeployment(
 	image string,
 	extraLabels map[string]string,
 	tlsCertPEM []byte,
+	certIssuerAnno string,
 ) *appsv1.Deployment {
 	replicas := int32(1)
 	runAsNonRoot := true
@@ -863,9 +965,15 @@ func normalizeOperatorDeployment(
 	dep.Spec.Replicas = &replicas
 	dep.Spec.Selector = &metav1.LabelSelector{MatchLabels: selectorLabels}
 	dep.Spec.Template.Labels = mergeMaps(dep.Spec.Template.Labels, labels)
-	dep.Spec.Template.Annotations = mergeMaps(dep.Spec.Template.Annotations, map[string]string{
-		"apislice.sh05.dev/tls-sha256": fmt.Sprintf("%x", sha256.Sum256(tlsCertPEM)),
-	})
+	if len(tlsCertPEM) > 0 {
+		dep.Spec.Template.Annotations = mergeMaps(dep.Spec.Template.Annotations, map[string]string{
+			"apislice.sh05.dev/tls-sha256": fmt.Sprintf("%x", sha256.Sum256(tlsCertPEM)),
+		})
+	} else if certIssuerAnno != "" {
+		dep.Spec.Template.Annotations = mergeMaps(dep.Spec.Template.Annotations, map[string]string{
+			"apislice.sh05.dev/cert-issuer": certIssuerAnno,
+		})
+	}
 	dep.Spec.Template.Spec.ServiceAccountName = op.ServiceAccountName
 	dep.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
 		RunAsNonRoot: &runAsNonRoot,
@@ -1012,6 +1120,7 @@ func hardenValidatingWebhook(
 	src *admissionregistrationv1.ValidatingWebhookConfiguration,
 	name, svcNS, svcName string,
 	caBundle []byte,
+	caInjectAnnotation string,
 	labels map[string]string,
 	nsSelector, objSelector *metav1.LabelSelector,
 ) *admissionregistrationv1.ValidatingWebhookConfiguration {
@@ -1019,6 +1128,14 @@ func hardenValidatingWebhook(
 	vwc.TypeMeta = metav1.TypeMeta{APIVersion: "admissionregistration.k8s.io/v1", Kind: "ValidatingWebhookConfiguration"}
 	vwc.Name = name
 	vwc.Labels = mergeMaps(vwc.Labels, labels)
+	var bundleBytes []byte
+	if caInjectAnnotation != "" {
+		vwc.Annotations = mergeMaps(vwc.Annotations, map[string]string{
+			config.AnnotationCertManagerInjectCA: caInjectAnnotation,
+		})
+	} else {
+		bundleBytes = append([]byte(nil), caBundle...)
+	}
 
 	failPolicy := admissionregistrationv1.Fail
 	sideEffects := admissionregistrationv1.SideEffectClassNone
@@ -1033,7 +1150,7 @@ func hardenValidatingWebhook(
 			svcPath = wh.ClientConfig.Service.Path
 		}
 		wh.ClientConfig = admissionregistrationv1.WebhookClientConfig{
-			CABundle: append([]byte(nil), caBundle...),
+			CABundle: bundleBytes,
 			Service: &admissionregistrationv1.ServiceReference{
 				Namespace: svcNS,
 				Name:      svcName,
@@ -1060,6 +1177,7 @@ func hardenMutatingWebhook(
 	src *admissionregistrationv1.MutatingWebhookConfiguration,
 	name, svcNS, svcName string,
 	caBundle []byte,
+	caInjectAnnotation string,
 	labels map[string]string,
 	nsSelector, objSelector *metav1.LabelSelector,
 ) *admissionregistrationv1.MutatingWebhookConfiguration {
@@ -1067,6 +1185,14 @@ func hardenMutatingWebhook(
 	mwc.TypeMeta = metav1.TypeMeta{APIVersion: "admissionregistration.k8s.io/v1", Kind: "MutatingWebhookConfiguration"}
 	mwc.Name = name
 	mwc.Labels = mergeMaps(mwc.Labels, labels)
+	var bundleBytes []byte
+	if caInjectAnnotation != "" {
+		mwc.Annotations = mergeMaps(mwc.Annotations, map[string]string{
+			config.AnnotationCertManagerInjectCA: caInjectAnnotation,
+		})
+	} else {
+		bundleBytes = append([]byte(nil), caBundle...)
+	}
 
 	failPolicy := admissionregistrationv1.Fail
 	sideEffects := admissionregistrationv1.SideEffectClassNone
@@ -1081,7 +1207,7 @@ func hardenMutatingWebhook(
 			svcPath = wh.ClientConfig.Service.Path
 		}
 		wh.ClientConfig = admissionregistrationv1.WebhookClientConfig{
-			CABundle: append([]byte(nil), caBundle...),
+			CABundle: bundleBytes,
 			Service: &admissionregistrationv1.ServiceReference{
 				Namespace: svcNS,
 				Name:      svcName,

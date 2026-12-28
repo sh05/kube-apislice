@@ -135,7 +135,7 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		docs[k] = []byte(v)
 	}
 
-	// Determine effective cert TTL and reuse existing TLS secret if still healthy.
+	// Determine effective cert TTL and either delegate TLS to cert-manager or reuse/rotate self-signed secret.
 	var parsedSliceTTL, parsedCertTTL time.Duration
 	if ps.Spec.TTL != "" {
 		parsedSliceTTL, _ = time.ParseDuration(ps.Spec.TTL)
@@ -145,9 +145,27 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	certTTL := certs.EffectiveCertTTL(parsedCertTTL, parsedSliceTTL)
 	systemNS := config.SystemNamespace(ps.Spec.PreviewID)
-	tlsBundle, err := r.loadOrGenerateTLS(ctx, systemNS, opCfg, certTTL)
-	if err != nil {
-		return ctrl.Result{}, err
+
+	var (
+		certIssuerRef *config.CertIssuerRef
+		tlsBundle     *certs.Bundle
+	)
+	if ps.Spec.CertIssuerRef != nil {
+		ref := (&config.CertIssuerRef{
+			Name:  ps.Spec.CertIssuerRef.Name,
+			Kind:  ps.Spec.CertIssuerRef.Kind,
+			Group: ps.Spec.CertIssuerRef.Group,
+		}).Normalized()
+		if err := config.ValidateCertIssuerRef(&ref); err != nil {
+			return r.markFailed(ctx, &ps, "InvalidCertIssuer", err.Error())
+		}
+		certIssuerRef = &ref
+	} else {
+		var err error
+		tlsBundle, err = r.loadOrGenerateTLS(ctx, systemNS, opCfg, certTTL)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	bundle, err := manifest.BuildBundleFromManifestDocs(manifest.BuildOptions{
@@ -156,6 +174,8 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		Target:           target,
 		Image:            ps.Spec.Image,
 		TLS:              tlsBundle,
+		CertIssuer:       certIssuerRef,
+		CertTTL:          certTTL,
 		TenantNamespaces: ps.Spec.TenantNamespaces,
 	}, docs)
 	if err != nil {
@@ -175,6 +195,8 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		Plurals:               target.AllPlurals(),
 		Mode:                  mode,
 		WebhookServiceName:    opCfg.WebhookServiceName,
+		WebhookTLSSecretName:  opCfg.WebhookTLSSecretName,
+		CertManagerEnabled:    certIssuerRef != nil,
 		ExtraAllowedResources: target.ExtraAllowedResources,
 	}); err != nil {
 		recordGuardrailRejection()
@@ -185,12 +207,25 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	setCondition(&ps.Status.Conditions, ps.Generation, "GuardrailPassed", metav1.ConditionTrue, "Passed", "all guardrails satisfied")
 
+	var certNotAfter time.Time
+	if tlsBundle != nil {
+		certNotAfter = tlsBundle.NotAfter
+	} else if sec, secErr := r.KubeClients.Kube.CoreV1().Secrets(systemNS).Get(ctx, opCfg.WebhookTLSSecretName, metav1.GetOptions{}); secErr == nil {
+		if na, parseErr := certs.ParseLeafNotAfter(sec.Data["tls.crt"]); parseErr == nil {
+			certNotAfter = na
+		}
+	}
+
 	crdRecords := state.NewCRDRecords(target, targetGroup)
 	var crdNames []string
 	for _, c := range bundle.CRDs {
 		crdNames = append(crdNames, c.Name)
 	}
 	primary := target.PrimaryCRD()
+	owned := state.NewOwnedResourcesWithOperator(ps.Spec.PreviewID, mode, opCfg, crdNames, bundle.ValidatingWebhook != nil, bundle.MutatingWebhook != nil, bundle.TenantNSNames)
+	if certIssuerRef != nil {
+		owned.TLSCertificate = opCfg.WebhookTLSSecretName
+	}
 	rec := &state.PreviewRecord{
 		PreviewID:         ps.Spec.PreviewID,
 		Mode:              mode,
@@ -208,9 +243,10 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		Image:             ps.Spec.Image,
 		Phase:             state.PhaseApplying,
 		TTL:               ps.Spec.TTL,
-		CertExpiresAt:     tlsBundle.NotAfter,
+		CertExpiresAt:     certNotAfter,
+		CertIssuerRef:     certIssuerRef,
 		Members:           bundle.MemberRefs(),
-		OwnedResources:    state.NewOwnedResourcesWithOperator(ps.Spec.PreviewID, mode, opCfg, crdNames, bundle.ValidatingWebhook != nil, bundle.MutatingWebhook != nil, bundle.TenantNSNames),
+		OwnedResources:    owned,
 		VerificationScope: state.NewVerificationScope(mode, target.BaseGroup, targetGroup, crdRecords),
 	}
 
@@ -230,7 +266,11 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	ps.Status.TargetGroup = rec.TargetGroup
 	ps.Status.SystemNamespace = rec.SystemNamespace
 	ps.Status.TenantNamespaces = rec.TenantNamespaces
-	ps.Status.CertExpiresAt = &metav1.Time{Time: tlsBundle.NotAfter}
+	if !certNotAfter.IsZero() {
+		ps.Status.CertExpiresAt = &metav1.Time{Time: certNotAfter}
+	} else {
+		ps.Status.CertExpiresAt = nil
+	}
 	ps.Status.StallReason = ""
 	ps.Status.RemainingCRCount = 0
 
@@ -253,7 +293,7 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	recordReconcileResult("ready")
 	recordSlicePhase(ps.Spec.PreviewID, string(mode), PhaseReady)
-	recordCertExpiry(ps.Spec.PreviewID, tlsBundle.NotAfter)
+	recordCertExpiry(ps.Spec.PreviewID, certNotAfter)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 }
 

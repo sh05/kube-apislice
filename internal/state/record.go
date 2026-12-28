@@ -75,6 +75,7 @@ type OwnedResources struct {
 	Deployment         string   `json:"deployment"`
 	Service            string   `json:"service"`
 	TLSSecret          string   `json:"tlsSecret"`
+	TLSCertificate     string   `json:"tlsCertificate,omitempty"`
 }
 
 // EffectiveCRDs returns all owned CRD names, falling back to legacy single CRD field.
@@ -144,6 +145,7 @@ type PreviewRecord struct {
 	Phase             Phase                `json:"phase"`
 	TTL               string               `json:"ttl,omitempty"`
 	CertExpiresAt     time.Time            `json:"certExpiresAt,omitempty"`
+	CertIssuerRef     *config.CertIssuerRef `json:"certIssuerRef,omitempty"`
 	CreatedAt         time.Time            `json:"createdAt,omitempty"`
 	UpdatedAt         time.Time            `json:"updatedAt"`
 	Members           []applyset.MemberRef `json:"members,omitempty"`

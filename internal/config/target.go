@@ -68,7 +68,108 @@ const (
 
 	// OperatorDeploymentName is the Deployment name used by the operator.
 	OperatorDeploymentName = "app-operator"
+
+	// AnnotationCertManagerInjectCA triggers cert-manager cainjector to populate webhook/conversion caBundle.
+	AnnotationCertManagerInjectCA = "cert-manager.io/inject-ca-from"
 )
+
+// CertIssuerRef identifies a cert-manager Issuer or ClusterIssuer for webhook TLS provisioning.
+type CertIssuerRef struct {
+	Name  string `json:"name"`
+	Kind  string `json:"kind,omitempty"`
+	Group string `json:"group,omitempty"`
+}
+
+// Normalized returns a copy with trimmed fields and default Kind (ClusterIssuer) and Group (cert-manager.io).
+func (r CertIssuerRef) Normalized() CertIssuerRef {
+	out := CertIssuerRef{
+		Name:  strings.TrimSpace(r.Name),
+		Kind:  strings.TrimSpace(r.Kind),
+		Group: strings.TrimSpace(r.Group),
+	}
+	if out.Kind == "" {
+		out.Kind = "ClusterIssuer"
+	} else if strings.EqualFold(out.Kind, "clusterissuer") {
+		out.Kind = "ClusterIssuer"
+	} else if strings.EqualFold(out.Kind, "issuer") {
+		out.Kind = "Issuer"
+	}
+	if out.Group == "" {
+		out.Group = "cert-manager.io"
+	}
+	return out
+}
+
+// String formats the normalized issuer reference as Kind/Name.
+func (r CertIssuerRef) String() string {
+	norm := r.Normalized()
+	return norm.Kind + "/" + norm.Name
+}
+
+var dns1123SubdomainRegex = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
+
+// ParseCertIssuerFlag parses --cert-issuer values ("name", "ClusterIssuer/name", or "Issuer/name").
+func ParseCertIssuerFlag(raw string) (*CertIssuerRef, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var ref CertIssuerRef
+	parts := strings.Split(trimmed, "/")
+	switch len(parts) {
+	case 1:
+		ref = CertIssuerRef{
+			Name:  parts[0],
+			Kind:  "ClusterIssuer",
+			Group: "cert-manager.io",
+		}
+	case 2:
+		kind := strings.TrimSpace(parts[0])
+		switch strings.ToLower(kind) {
+		case "clusterissuer":
+			kind = "ClusterIssuer"
+		case "issuer":
+			kind = "Issuer"
+		default:
+			return nil, fmt.Errorf("invalid cert-issuer kind %q (must be ClusterIssuer or Issuer)", kind)
+		}
+		ref = CertIssuerRef{
+			Name:  strings.TrimSpace(parts[1]),
+			Kind:  kind,
+			Group: "cert-manager.io",
+		}
+	default:
+		return nil, fmt.Errorf("invalid --cert-issuer %q (expected <name> or <Issuer|ClusterIssuer>/<name>)", raw)
+	}
+	if err := ValidateCertIssuerRef(&ref); err != nil {
+		return nil, err
+	}
+	norm := ref.Normalized()
+	return &norm, nil
+}
+
+// ValidateCertIssuerRef validates a cert-manager Issuer/ClusterIssuer reference.
+func ValidateCertIssuerRef(ref *CertIssuerRef) error {
+	if ref == nil {
+		return fmt.Errorf("cert-issuer reference is nil")
+	}
+	name := strings.TrimSpace(ref.Name)
+	if name == "" {
+		return fmt.Errorf("cert-issuer name is required")
+	}
+	if len(name) > 253 || !dns1123SubdomainRegex.MatchString(name) {
+		return fmt.Errorf("cert-issuer name %q must be a valid DNS-1123 subdomain", name)
+	}
+	kind := strings.TrimSpace(ref.Kind)
+	if kind != "" && kind != "ClusterIssuer" && kind != "Issuer" {
+		return fmt.Errorf("cert-issuer kind %q must be ClusterIssuer or Issuer", kind)
+	}
+	group := strings.TrimSpace(ref.Group)
+	if strings.ContainsAny(group, " \t\r\n") {
+		return fmt.Errorf("cert-issuer group %q must not contain whitespace", group)
+	}
+	return nil
+}
 
 // SliceMode selects between API-group isolation and shared-CRD label sharding.
 type SliceMode string

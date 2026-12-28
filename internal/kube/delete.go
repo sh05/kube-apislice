@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -258,6 +259,16 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 	}
 	if err := ignoreNotFound(clients.Kube.CoreV1().Secrets(rec.SystemNamespace).Delete(ctx, rec.OwnedResources.TLSSecret, metav1.DeleteOptions{})); err != nil {
 		return rec, fmt.Errorf("delete Secret: %w", err)
+	}
+	if rec.OwnedResources.TLSCertificate != "" || rec.CertIssuerRef != nil {
+		certName := rec.OwnedResources.TLSCertificate
+		if certName == "" {
+			certName = rec.OwnedResources.TLSSecret
+		}
+		if err := clients.Dynamic.Resource(certificateGVR).Namespace(rec.SystemNamespace).Delete(ctx, certName, metav1.DeleteOptions{}); err != nil &&
+			!apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
+			return rec, fmt.Errorf("delete cert-manager Certificate: %w", err)
+		}
 	}
 	if err := deleteOwnedClusterRoleBinding(ctx, clients, rec.OwnedResources.ClusterRoleBinding, opts.PreviewID, rec.ApplySetID); err != nil {
 		return rec, err

@@ -249,3 +249,34 @@ func TestResolveMode(t *testing.T) {
 		}
 	})
 }
+
+func TestParseAndValidateCertIssuerFlag(t *testing.T) {
+	if ref, err := ParseCertIssuerFlag(""); err != nil || ref != nil {
+		t.Fatalf("expected nil for empty flag, got ref=%+v err=%v", ref, err)
+	}
+	ref, err := ParseCertIssuerFlag("selfsigned-ca")
+	if err != nil {
+		t.Fatalf("ParseCertIssuerFlag bare name: %v", err)
+	}
+	if ref.Kind != "ClusterIssuer" || ref.Name != "selfsigned-ca" || ref.Group != "cert-manager.io" || ref.String() != "ClusterIssuer/selfsigned-ca" {
+		t.Fatalf("unexpected bare ClusterIssuer ref: %+v", ref)
+	}
+	ref, err = ParseCertIssuerFlag("issuer/ns-ca")
+	if err != nil {
+		t.Fatalf("ParseCertIssuerFlag issuer/name: %v", err)
+	}
+	if ref.Kind != "Issuer" || ref.Name != "ns-ca" || ref.Group != "cert-manager.io" {
+		t.Fatalf("unexpected Issuer ref: %+v", ref)
+	}
+	for _, bad := range []string{"Secret/foo", "a/b/c", "ClusterIssuer/", "ClusterIssuer/INVALID_NAME", "ClusterIssuer/-bad"} {
+		if _, err := ParseCertIssuerFlag(bad); err == nil {
+			t.Fatalf("expected error for invalid cert-issuer %q", bad)
+		}
+	}
+	if err := ValidateCertIssuerRef(nil); err == nil {
+		t.Fatal("expected error for nil CertIssuerRef")
+	}
+	if err := ValidateCertIssuerRef(&CertIssuerRef{Name: "ok", Kind: "ClusterIssuer", Group: "bad group"}); err == nil {
+		t.Fatal("expected error for whitespace in group")
+	}
+}

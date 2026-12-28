@@ -29,6 +29,22 @@ type PreviewSliceAllowedResource struct {
 	Resources []string `json:"resources"`
 }
 
+// PreviewSliceCertIssuerRef optionally delegates webhook TLS issuance to cert-manager.
+type PreviewSliceCertIssuerRef struct {
+	// Name is the cert-manager Issuer or ClusterIssuer name.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// Kind is either ClusterIssuer (default) or Issuer.
+	// +kubebuilder:default="ClusterIssuer"
+	// +kubebuilder:validation:Enum=ClusterIssuer;Issuer
+	Kind string `json:"kind,omitempty"`
+
+	// Group defaults to cert-manager.io.
+	// +kubebuilder:default="cert-manager.io"
+	Group string `json:"group,omitempty"`
+}
+
 // PreviewSliceSpec defines the desired state of a PreviewSlice managed by apislice-operator.
 type PreviewSliceSpec struct {
 	// PreviewID is the unique slice identifier (DNS-1123 label, 1..20 chars).
@@ -59,8 +75,11 @@ type PreviewSliceSpec struct {
 	// TTL optionally limits the lifetime of the slice (Go duration string, e.g. "24h").
 	TTL string `json:"ttl,omitempty"`
 
-	// CertTTL optionally overrides the self-signed webhook TLS certificate lifetime.
+	// CertTTL optionally overrides the self-signed webhook TLS certificate lifetime (or cert-manager Certificate duration).
 	CertTTL string `json:"certTTL,omitempty"`
+
+	// CertIssuerRef optionally delegates webhook TLS issuance and CA injection to cert-manager.
+	CertIssuerRef *PreviewSliceCertIssuerRef `json:"certIssuerRef,omitempty"`
 
 	// BundleConfigMapName names the ConfigMap in apislice-system containing rendered operator YAML docs
 	// (crds.yaml, clusterrole.yaml, deployment.yaml, validatingwebhook.yaml, mutatingwebhook.yaml).

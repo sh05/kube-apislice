@@ -22,6 +22,12 @@ import (
 	"github.com/sh05/kube-apislice/internal/state"
 )
 
+var certificateGVR = schema.GroupVersionResource{
+	Group:    "cert-manager.io",
+	Version:  "v1",
+	Resource: "certificates",
+}
+
 // Apply creates or updates a slice bundle in strict dependency order, prunes removed
 // KEP-3659 ApplySet members (such as removed tenant namespaces), and persists PreviewRecord.
 func Apply(ctx context.Context, clients *Clients, bundle *manifest.Bundle, rec *state.PreviewRecord) error {
@@ -67,8 +73,15 @@ func Apply(ctx context.Context, clients *Clients, bundle *manifest.Bundle, rec *
 			return fail("apply tenant namespace "+ns.Name, err)
 		}
 	}
-	if err := ensureSecret(ctx, clients, bundle.Secret); err != nil {
-		return fail("apply TLS secret", err)
+	if bundle.Secret != nil {
+		if err := ensureSecret(ctx, clients, bundle.Secret); err != nil {
+			return fail("apply TLS secret", err)
+		}
+	}
+	if bundle.Certificate != nil {
+		if err := ensureCertificate(ctx, clients, bundle.Certificate); err != nil {
+			return fail("apply cert-manager Certificate", err)
+		}
 	}
 	for _, crd := range bundle.CRDs {
 		if err := ensureCRD(ctx, clients, crd); err != nil {
@@ -450,6 +463,25 @@ func ensureSecret(ctx context.Context, c *Clients, desired *corev1.Secret) error
 	return err
 }
 
+func ensureCertificate(ctx context.Context, c *Clients, desired *unstructured.Unstructured) error {
+	res := c.Dynamic.Resource(certificateGVR).Namespace(desired.GetNamespace())
+	existing, err := res.Get(ctx, desired.GetName(), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = res.Create(ctx, desired.DeepCopy(), metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := desired.DeepCopy()
+	updated.SetResourceVersion(existing.GetResourceVersion())
+	if status, found := existing.Object["status"]; found {
+		updated.Object["status"] = status
+	}
+	_, err = res.Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
 func ensureCRD(ctx context.Context, c *Clients, desired *apiextensionsv1.CustomResourceDefinition) error {
 	existing, err := c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, desired.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -462,6 +494,13 @@ func ensureCRD(ctx context.Context, c *Clients, desired *apiextensionsv1.CustomR
 	updated := desired.DeepCopy()
 	updated.ResourceVersion = existing.ResourceVersion
 	updated.Status = existing.Status
+	if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" &&
+		updated.Spec.Conversion != nil && updated.Spec.Conversion.Webhook != nil && updated.Spec.Conversion.Webhook.ClientConfig != nil &&
+		len(updated.Spec.Conversion.Webhook.ClientConfig.CABundle) == 0 &&
+		existing.Spec.Conversion != nil && existing.Spec.Conversion.Webhook != nil && existing.Spec.Conversion.Webhook.ClientConfig != nil &&
+		len(existing.Spec.Conversion.Webhook.ClientConfig.CABundle) > 0 {
+		updated.Spec.Conversion.Webhook.ClientConfig.CABundle = append([]byte(nil), existing.Spec.Conversion.Webhook.ClientConfig.CABundle...)
+	}
 	_, err = c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Update(ctx, updated, metav1.UpdateOptions{})
 	return err
 }
@@ -556,6 +595,21 @@ func ensureValidatingWebhook(ctx context.Context, c *Clients, desired *admission
 	}
 	updated := desired.DeepCopy()
 	updated.ResourceVersion = existing.ResourceVersion
+	if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" {
+		existingCA := map[string][]byte{}
+		for _, wh := range existing.Webhooks {
+			if len(wh.ClientConfig.CABundle) > 0 {
+				existingCA[wh.Name] = wh.ClientConfig.CABundle
+			}
+		}
+		for i := range updated.Webhooks {
+			if len(updated.Webhooks[i].ClientConfig.CABundle) == 0 {
+				if ca, ok := existingCA[updated.Webhooks[i].Name]; ok {
+					updated.Webhooks[i].ClientConfig.CABundle = append([]byte(nil), ca...)
+				}
+			}
+		}
+	}
 	_, err = c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Update(ctx, updated, metav1.UpdateOptions{})
 	return err
 }
@@ -571,6 +625,21 @@ func ensureMutatingWebhook(ctx context.Context, c *Clients, desired *admissionre
 	}
 	updated := desired.DeepCopy()
 	updated.ResourceVersion = existing.ResourceVersion
+	if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" {
+		existingCA := map[string][]byte{}
+		for _, wh := range existing.Webhooks {
+			if len(wh.ClientConfig.CABundle) > 0 {
+				existingCA[wh.Name] = wh.ClientConfig.CABundle
+			}
+		}
+		for i := range updated.Webhooks {
+			if len(updated.Webhooks[i].ClientConfig.CABundle) == 0 {
+				if ca, ok := existingCA[updated.Webhooks[i].Name]; ok {
+					updated.Webhooks[i].ClientConfig.CABundle = append([]byte(nil), ca...)
+				}
+			}
+		}
+	}
 	_, err = c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Update(ctx, updated, metav1.UpdateOptions{})
 	return err
 }

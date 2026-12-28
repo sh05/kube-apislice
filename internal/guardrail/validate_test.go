@@ -1,13 +1,16 @@
 package guardrail
 
 import (
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/sh05/kube-apislice/internal/certs"
 	"github.com/sh05/kube-apislice/internal/config"
@@ -374,4 +377,116 @@ func assertViolation(t *testing.T, err error, substr string) {
 	if !strings.Contains(err.Error(), substr) {
 		t.Fatalf("expected violation containing %q, got: %v", substr, err)
 	}
+}
+
+func TestValidateBundleCertManagerMode(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	srcCopy := filepath.Join(tmp, "pr-cm-src")
+	if out, err := exec.Command("cp", "-R", filepath.Join(repoRoot, "examples", "app-operator"), srcCopy).CombinedOutput(); err != nil {
+		t.Fatalf("cp -R: %v\n%s", err, string(out))
+	}
+	applyCmd := exec.Command("git", "apply", filepath.Join(repoRoot, "e2e", "fixtures", "pr-conv.patch"))
+	applyCmd.Dir = srcCopy
+	if out, err := applyCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git apply pr-conv.patch: %v\n%s", err, string(out))
+	}
+	target, err := config.LoadTargetConfig(srcCopy)
+	if err != nil {
+		t.Fatalf("LoadTargetConfig: %v", err)
+	}
+	res, err := rewrite.Rewrite(t.Context(), rewrite.Options{
+		SourceDir:         srcCopy,
+		BaselineDir:       filepath.Join(tmp, "baseline"),
+		OutputDir:         filepath.Join(tmp, "rewritten"),
+		PreviewID:         "pr-cm",
+		Target:            target,
+		ControllerGenPath: filepath.Join(repoRoot, "bin", "controller-gen"),
+	})
+	if err != nil {
+		t.Fatalf("Rewrite: %v", err)
+	}
+	issuer := &config.CertIssuerRef{Name: "staging-ca", Kind: "ClusterIssuer", Group: "cert-manager.io"}
+	base, err := manifest.BuildBundle(manifest.BuildOptions{
+		PreviewID:        "pr-cm",
+		Mode:             config.ModeGroup,
+		OutputDir:        res.OutputDir,
+		Target:           target,
+		Image:            "example.local/app-operator:pr-cm",
+		CertIssuer:       issuer,
+		TenantNamespaces: []string{"team-alpha"},
+	})
+	if err != nil {
+		t.Fatalf("BuildBundle: %v", err)
+	}
+	opts := ValidateOptions{
+		BaseGroup:          "workloads.example.io",
+		TargetGroup:        "pr-cm.workloads.example.io",
+		PreviewID:          "pr-cm",
+		Plurals:            []string{"appworkloads", "approutes"},
+		Mode:               config.ModeGroup,
+		CertManagerEnabled: true,
+	}
+	if err := ValidateBundle(base, opts); err != nil {
+		t.Fatalf("expected valid cert-manager bundle to pass, got: %v", err)
+	}
+
+	t.Run("missing Certificate rejected", func(t *testing.T) {
+		b := *base
+		b.Certificate = nil
+		assertViolation(t, ValidateBundle(&b, opts), "Certificate is missing")
+	})
+
+	t.Run("static Secret present rejected", func(t *testing.T) {
+		b := *base
+		b.Secret = &corev1.Secret{}
+		assertViolation(t, ValidateBundle(&b, opts), "must not include static TLS Secret")
+	})
+
+	t.Run("wildcard DNS name rejected", func(t *testing.T) {
+		b := *base
+		cert := base.Certificate.DeepCopy()
+		_ = unstructured.SetNestedStringSlice(cert.Object, []string{"*.svc", "app-operator-webhook.as-pr-cm-system.svc.cluster.local"}, "spec", "dnsNames")
+		b.Certificate = cert
+		assertViolation(t, ValidateBundle(&b, opts), "dnsNames")
+	})
+
+	t.Run("foreign namespace DNS name rejected", func(t *testing.T) {
+		b := *base
+		cert := base.Certificate.DeepCopy()
+		_ = unstructured.SetNestedStringSlice(cert.Object, []string{"app-operator-webhook.app-system.svc", "app-operator-webhook.app-system.svc.cluster.local"}, "spec", "dnsNames")
+		b.Certificate = cert
+		assertViolation(t, ValidateBundle(&b, opts), "dnsNames")
+	})
+
+	t.Run("invalid issuerRef kind rejected", func(t *testing.T) {
+		b := *base
+		cert := base.Certificate.DeepCopy()
+		_ = unstructured.SetNestedField(cert.Object, "Vault", "spec", "issuerRef", "kind")
+		b.Certificate = cert
+		assertViolation(t, ValidateBundle(&b, opts), "issuerRef.kind")
+	})
+
+	t.Run("mismatched webhook inject-ca-from rejected", func(t *testing.T) {
+		b := *base
+		vwc := base.ValidatingWebhook.DeepCopy()
+		vwc.Annotations[config.AnnotationCertManagerInjectCA] = "other-ns/other-cert"
+		b.ValidatingWebhook = vwc
+		assertViolation(t, ValidateBundle(&b, opts), config.AnnotationCertManagerInjectCA)
+	})
+
+	t.Run("missing conversion CRD inject-ca-from rejected", func(t *testing.T) {
+		b := *base
+		crds := make([]*apiextensionsv1.CustomResourceDefinition, len(base.CRDs))
+		for i, c := range base.CRDs {
+			cp := c.DeepCopy()
+			delete(cp.Annotations, config.AnnotationCertManagerInjectCA)
+			crds[i] = cp
+		}
+		b.CRDs = crds
+		assertViolation(t, ValidateBundle(&b, opts), config.AnnotationCertManagerInjectCA)
+	})
 }

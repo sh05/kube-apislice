@@ -9,6 +9,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/sh05/kube-apislice/internal/applyset"
 	"github.com/sh05/kube-apislice/internal/config"
@@ -41,6 +42,8 @@ type ValidateOptions struct {
 	Plurals               []string
 	Mode                  config.SliceMode
 	WebhookServiceName    string
+	WebhookTLSSecretName  string
+	CertManagerEnabled    bool
 	ExtraAllowedResources []config.AllowedResourceRule
 }
 
@@ -89,19 +92,77 @@ func ValidateBundle(bundle *manifest.Bundle, opts ValidateOptions) error {
 	if webhookSvc == "" {
 		webhookSvc = config.WebhookServiceName
 	}
+	tlsSecretName := opts.WebhookTLSSecretName
+	if tlsSecretName == "" {
+		tlsSecretName = config.WebhookTLSSecretName
+	}
 
 	validateNamespaces(bundle, opts.PreviewID, systemNS, prefix, add)
-	validateCRDs(bundle.CRDs, opts, mode, systemNS, webhookSvc, add)
+	validateTLS(bundle, opts, systemNS, webhookSvc, tlsSecretName, add)
+	validateCRDs(bundle.CRDs, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
 	validateRBAC(bundle.ClusterRole, bundle.ClusterRoleBinding, opts, mode, systemNS, add)
-	validateValidatingWebhook(bundle.ValidatingWebhook, opts, mode, systemNS, add)
+	validateValidatingWebhook(bundle.ValidatingWebhook, opts, mode, systemNS, tlsSecretName, add)
 	if bundle.MutatingWebhook != nil {
-		validateMutatingWebhook(bundle.MutatingWebhook, opts, mode, systemNS, add)
+		validateMutatingWebhook(bundle.MutatingWebhook, opts, mode, systemNS, tlsSecretName, add)
 	}
 
 	if len(violations) > 0 {
 		return &ValidationError{Violations: violations}
 	}
 	return nil
+}
+
+func validateTLS(bundle *manifest.Bundle, opts ValidateOptions, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
+	if !opts.CertManagerEnabled {
+		if bundle.Certificate != nil {
+			add("unexpected cert-manager Certificate when cert-manager mode is disabled")
+		}
+		return
+	}
+	if bundle.Secret != nil {
+		add("cert-manager mode must not include static TLS Secret")
+	}
+	if bundle.Certificate == nil {
+		add("cert-manager Certificate is missing")
+		return
+	}
+	cert := bundle.Certificate
+	if cert.GetAPIVersion() != "cert-manager.io/v1" || cert.GetKind() != "Certificate" {
+		add("Certificate must be cert-manager.io/v1 Certificate (got %s %s)", cert.GetAPIVersion(), cert.GetKind())
+	}
+	if cert.GetNamespace() != systemNS {
+		add("Certificate namespace %q must equal %q", cert.GetNamespace(), systemNS)
+	}
+	if cert.GetName() != tlsSecretName {
+		add("Certificate name %q must equal %q", cert.GetName(), tlsSecretName)
+	}
+	labels := cert.GetLabels()
+	if labels[config.LabelPreviewID] != opts.PreviewID {
+		add("Certificate/%s missing label %s=%q", cert.GetName(), config.LabelPreviewID, opts.PreviewID)
+	}
+	if labels[applyset.LabelPartOf] != bundle.ApplySetID {
+		add("Certificate/%s missing label %s=%q", cert.GetName(), applyset.LabelPartOf, bundle.ApplySetID)
+	}
+	secretName, _, _ := unstructured.NestedString(cert.Object, "spec", "secretName")
+	if secretName != tlsSecretName {
+		add("Certificate/%s spec.secretName %q must equal %q", cert.GetName(), secretName, tlsSecretName)
+	}
+	wantDNS := []string{
+		fmt.Sprintf("%s.%s.svc", webhookSvc, systemNS),
+		fmt.Sprintf("%s.%s.svc.cluster.local", webhookSvc, systemNS),
+	}
+	gotDNS, found, err := unstructured.NestedStringSlice(cert.Object, "spec", "dnsNames")
+	if err != nil || !found || len(gotDNS) != len(wantDNS) || gotDNS[0] != wantDNS[0] || gotDNS[1] != wantDNS[1] {
+		add("Certificate/%s spec.dnsNames must strictly equal %v (got %v)", cert.GetName(), wantDNS, gotDNS)
+	}
+	issuerName, _, _ := unstructured.NestedString(cert.Object, "spec", "issuerRef", "name")
+	issuerKind, _, _ := unstructured.NestedString(cert.Object, "spec", "issuerRef", "kind")
+	if strings.TrimSpace(issuerName) == "" {
+		add("Certificate/%s spec.issuerRef.name must not be empty", cert.GetName())
+	}
+	if issuerKind != "ClusterIssuer" && issuerKind != "Issuer" {
+		add("Certificate/%s spec.issuerRef.kind %q must be ClusterIssuer or Issuer", cert.GetName(), issuerKind)
+	}
 }
 
 func validateNamespaces(bundle *manifest.Bundle, previewID, systemNS, prefix string, add func(string, ...any)) {
@@ -137,7 +198,7 @@ func validateNamespaces(bundle *manifest.Bundle, previewID, systemNS, prefix str
 	}
 }
 
-func validateCRDs(crds []*apiextensionsv1.CustomResourceDefinition, opts ValidateOptions, mode config.SliceMode, systemNS, webhookSvc string, add func(string, ...any)) {
+func validateCRDs(crds []*apiextensionsv1.CustomResourceDefinition, opts ValidateOptions, mode config.SliceMode, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
 	if mode == config.ModeShard {
 		if len(crds) > 0 {
 			add("shard mode bundle must not include CRDs (found %d)", len(crds))
@@ -180,11 +241,11 @@ func validateCRDs(crds []*apiextensionsv1.CustomResourceDefinition, opts Validat
 		if len(crd.Spec.Versions) > 0 && storageCount != 1 {
 			add("CRD/%s must have exactly 1 storage version, got %d", crd.Name, storageCount)
 		}
-		validateCRDConversion(crd, systemNS, webhookSvc, add)
+		validateCRDConversion(crd, opts, systemNS, webhookSvc, tlsSecretName, add)
 	}
 }
 
-func validateCRDConversion(crd *apiextensionsv1.CustomResourceDefinition, systemNS, webhookSvc string, add func(string, ...any)) {
+func validateCRDConversion(crd *apiextensionsv1.CustomResourceDefinition, opts ValidateOptions, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
 	if crd.Spec.Conversion == nil || crd.Spec.Conversion.Strategy != apiextensionsv1.WebhookConverter {
 		return
 	}
@@ -213,7 +274,12 @@ func validateCRDConversion(crd *apiextensionsv1.CustomResourceDefinition, system
 			add("CRD/%s conversion webhook service path must start with \"/\"", crd.Name)
 		}
 	}
-	if len(wh.ClientConfig.CABundle) == 0 {
+	if opts.CertManagerEnabled {
+		wantInject := systemNS + "/" + tlsSecretName
+		if got := crd.Annotations[config.AnnotationCertManagerInjectCA]; got != wantInject {
+			add("CRD/%s conversion webhook annotation %s=%q must equal %q", crd.Name, config.AnnotationCertManagerInjectCA, got, wantInject)
+		}
+	} else if len(wh.ClientConfig.CABundle) == 0 {
 		add("CRD/%s conversion webhook clientConfig.caBundle must not be empty", crd.Name)
 	}
 }
@@ -320,7 +386,7 @@ func validateRBAC(
 	}
 }
 
-func validateValidatingWebhook(vwc *admissionregistrationv1.ValidatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS string, add func(string, ...any)) {
+func validateValidatingWebhook(vwc *admissionregistrationv1.ValidatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS, tlsSecretName string, add func(string, ...any)) {
 	if vwc == nil {
 		add("ValidatingWebhookConfiguration is missing")
 		return
@@ -331,23 +397,24 @@ func validateValidatingWebhook(vwc *admissionregistrationv1.ValidatingWebhookCon
 	}
 	for i, wh := range vwc.Webhooks {
 		prefix := fmt.Sprintf("ValidatingWebhookConfiguration/%s webhooks[%d]", vwc.Name, i)
-		validateWebhookCommon(prefix, wh.Rules, wh.NamespaceSelector, wh.ObjectSelector, wh.FailurePolicy, wh.TimeoutSeconds, wh.SideEffects, wh.MatchPolicy, wh.AdmissionReviewVersions, wh.ClientConfig, opts, mode, systemNS, add)
+		validateWebhookCommon(prefix, vwc.Annotations, wh.Rules, wh.NamespaceSelector, wh.ObjectSelector, wh.FailurePolicy, wh.TimeoutSeconds, wh.SideEffects, wh.MatchPolicy, wh.AdmissionReviewVersions, wh.ClientConfig, opts, mode, systemNS, tlsSecretName, add)
 	}
 }
 
-func validateMutatingWebhook(mwc *admissionregistrationv1.MutatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS string, add func(string, ...any)) {
+func validateMutatingWebhook(mwc *admissionregistrationv1.MutatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS, tlsSecretName string, add func(string, ...any)) {
 	if len(mwc.Webhooks) == 0 {
 		add("MutatingWebhookConfiguration/%s must define at least one webhook", mwc.Name)
 		return
 	}
 	for i, wh := range mwc.Webhooks {
 		prefix := fmt.Sprintf("MutatingWebhookConfiguration/%s webhooks[%d]", mwc.Name, i)
-		validateWebhookCommon(prefix, wh.Rules, wh.NamespaceSelector, wh.ObjectSelector, wh.FailurePolicy, wh.TimeoutSeconds, wh.SideEffects, wh.MatchPolicy, wh.AdmissionReviewVersions, wh.ClientConfig, opts, mode, systemNS, add)
+		validateWebhookCommon(prefix, mwc.Annotations, wh.Rules, wh.NamespaceSelector, wh.ObjectSelector, wh.FailurePolicy, wh.TimeoutSeconds, wh.SideEffects, wh.MatchPolicy, wh.AdmissionReviewVersions, wh.ClientConfig, opts, mode, systemNS, tlsSecretName, add)
 	}
 }
 
 func validateWebhookCommon(
 	prefix string,
+	annotations map[string]string,
 	rules []admissionregistrationv1.RuleWithOperations,
 	nsSelector, objSelector *metav1.LabelSelector,
 	failurePolicy *admissionregistrationv1.FailurePolicyType,
@@ -359,6 +426,7 @@ func validateWebhookCommon(
 	opts ValidateOptions,
 	mode config.SliceMode,
 	systemNS string,
+	tlsSecretName string,
 	add func(string, ...any),
 ) {
 	expectedGroup := opts.TargetGroup
@@ -408,7 +476,12 @@ func validateWebhookCommon(
 	if clientConfig.Service == nil || clientConfig.Service.Namespace != systemNS {
 		add("%s: clientConfig.service.namespace must equal %q", prefix, systemNS)
 	}
-	if len(clientConfig.CABundle) == 0 {
+	if opts.CertManagerEnabled {
+		wantInject := systemNS + "/" + tlsSecretName
+		if got := annotations[config.AnnotationCertManagerInjectCA]; got != wantInject {
+			add("%s: annotation %s=%q must equal %q", prefix, config.AnnotationCertManagerInjectCA, got, wantInject)
+		}
+	} else if len(clientConfig.CABundle) == 0 {
 		add("%s: clientConfig.caBundle must not be empty", prefix)
 	}
 }

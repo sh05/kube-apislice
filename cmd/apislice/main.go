@@ -134,6 +134,7 @@ type prepareOptions struct {
 	Tenants       []string
 	TTL           string
 	CertTTL       time.Duration
+	CertIssuer    *config.CertIssuerRef
 }
 
 func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, error) {
@@ -197,9 +198,21 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	opCfg := target.EffectiveOperator()
 	systemNS := config.SystemNamespace(opts.ID)
 	certTTL := certs.EffectiveCertTTL(opts.CertTTL, parsedTTL)
-	tlsBundle, err := certs.GenerateWebhookTLSWithTTL(opCfg.WebhookServiceName, systemNS, certTTL)
-	if err != nil {
-		return nil, fmt.Errorf("generate webhook TLS: %w", err)
+	var (
+		tlsBundle    *certs.Bundle
+		certNotAfter time.Time
+	)
+	if opts.CertIssuer != nil {
+		if err := config.ValidateCertIssuerRef(opts.CertIssuer); err != nil {
+			return nil, fmt.Errorf("invalid cert-issuer: %w", err)
+		}
+	} else {
+		var err error
+		tlsBundle, err = certs.GenerateWebhookTLSWithTTL(opCfg.WebhookServiceName, systemNS, certTTL)
+		if err != nil {
+			return nil, fmt.Errorf("generate webhook TLS: %w", err)
+		}
+		certNotAfter = tlsBundle.NotAfter
 	}
 
 	bundle, err := manifest.BuildBundleContext(ctx, manifest.BuildOptions{
@@ -209,6 +222,8 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		Target:           target,
 		Image:            opts.Image,
 		TLS:              tlsBundle,
+		CertIssuer:       opts.CertIssuer,
+		CertTTL:          certTTL,
 		TenantNamespaces: opts.Tenants,
 	})
 	if err != nil {
@@ -222,6 +237,8 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		Plurals:               target.AllPlurals(),
 		Mode:                  mode,
 		WebhookServiceName:    opCfg.WebhookServiceName,
+		WebhookTLSSecretName:  opCfg.WebhookTLSSecretName,
+		CertManagerEnabled:    opts.CertIssuer != nil,
 		ExtraAllowedResources: target.ExtraAllowedResources,
 	}); err != nil {
 		return nil, err
@@ -249,6 +266,10 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		crdNames = append(crdNames, c.Name)
 	}
 	primary := target.PrimaryCRD()
+	owned := state.NewOwnedResourcesWithOperator(opts.ID, mode, opCfg, crdNames, bundle.ValidatingWebhook != nil, bundle.MutatingWebhook != nil, bundle.TenantNSNames)
+	if opts.CertIssuer != nil {
+		owned.TLSCertificate = opCfg.WebhookTLSSecretName
+	}
 
 	rec := &state.PreviewRecord{
 		PreviewID:         opts.ID,
@@ -267,9 +288,10 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		Image:             opts.Image,
 		Phase:             state.PhaseApplying,
 		TTL:               opts.TTL,
-		CertExpiresAt:     tlsBundle.NotAfter,
+		CertExpiresAt:     certNotAfter,
+		CertIssuerRef:     opts.CertIssuer,
 		Members:           bundle.MemberRefs(),
-		OwnedResources:    state.NewOwnedResourcesWithOperator(opts.ID, mode, opCfg, crdNames, bundle.ValidatingWebhook != nil, bundle.MutatingWebhook != nil, bundle.TenantNSNames),
+		OwnedResources:    owned,
 		VerificationScope: state.NewVerificationScope(mode, target.BaseGroup, targetGroup, crdRecords),
 	}
 
@@ -299,6 +321,7 @@ func cmdRender(ctx context.Context, args []string) error {
 	modeFlag := fs.String("mode", string(config.ModeAuto), "Slice mode: auto, group, or shard")
 	ttl := fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)")
 	certTTL := fs.Duration("cert-ttl", 0, "Optional TLS certificate lifetime (0 auto-sizes from --ttl with 6h buffer, min 24h)")
+	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager issuer (e.g. ClusterIssuer/my-ca or Issuer/ns-ca); omits self-signed TLS Secret")
 	out := fs.String("out", "", "Output directory for rendered manifests and audit reports")
 	image := fs.String("image", "", "Container image tag for the slice operator")
 	tenants := fs.String("tenant-namespaces", strings.Join(config.DefaultTenantNamespaces, ","), "Comma-separated logical tenant namespace names")
@@ -311,6 +334,10 @@ func cmdRender(ctx context.Context, args []string) error {
 		return fmt.Errorf("--id and --out are required")
 	}
 	mode, err := config.ParseSliceMode(*modeFlag)
+	if err != nil {
+		return err
+	}
+	certIssuer, err := config.ParseCertIssuerFlag(*certIssuerFlag)
 	if err != nil {
 		return err
 	}
@@ -330,6 +357,7 @@ func cmdRender(ctx context.Context, args []string) error {
 		Tenants:       parseTenants(*tenants),
 		TTL:           *ttl,
 		CertTTL:       *certTTL,
+		CertIssuer:    certIssuer,
 	})
 	if err != nil {
 		return err
@@ -402,6 +430,7 @@ func cmdApply(ctx context.Context, args []string) error {
 	modeFlag := fs.String("mode", string(config.ModeAuto), "Slice mode: auto, group, or shard")
 	ttl := fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)")
 	certTTL := fs.Duration("cert-ttl", 0, "Optional TLS certificate lifetime (0 auto-sizes from --ttl with 6h buffer, min 24h)")
+	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager issuer (e.g. ClusterIssuer/my-ca or Issuer/ns-ca); omits self-signed TLS Secret")
 	image := fs.String("image", "", "Container image tag for the slice operator")
 	tenants := fs.String("tenant-namespaces", strings.Join(config.DefaultTenantNamespaces, ","), "Comma-separated logical tenant namespace names")
 	kindCluster := fs.String("kind-cluster", "", "If set, loads the built image into this kind cluster")
@@ -417,6 +446,10 @@ func cmdApply(ctx context.Context, args []string) error {
 		return fmt.Errorf("--id is required")
 	}
 	mode, err := config.ParseSliceMode(*modeFlag)
+	if err != nil {
+		return err
+	}
+	certIssuer, err := config.ParseCertIssuerFlag(*certIssuerFlag)
 	if err != nil {
 		return err
 	}
@@ -446,6 +479,7 @@ func cmdApply(ctx context.Context, args []string) error {
 		Tenants:       parseTenants(*tenants),
 		TTL:           *ttl,
 		CertTTL:       *certTTL,
+		CertIssuer:    certIssuer,
 	})
 	if err != nil {
 		return err

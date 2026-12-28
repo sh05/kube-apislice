@@ -5,13 +5,16 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/sh05/kube-apislice/internal/applyset"
 	"github.com/sh05/kube-apislice/internal/certs"
 	"github.com/sh05/kube-apislice/internal/config"
 	"github.com/sh05/kube-apislice/internal/rewrite"
+	"github.com/sh05/kube-apislice/internal/state"
 )
 
 func TestBuildBundleMultiTenantAndApplySet(t *testing.T) {
@@ -224,5 +227,145 @@ func TestBuildBundleConversionWebhook(t *testing.T) {
 	}
 	if len(cc.CABundle) == 0 {
 		t.Fatalf("conversion clientConfig.caBundle must not be empty")
+	}
+}
+
+func TestBuildBundleCertManagerMode(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	srcCopy := filepath.Join(tmp, "pr-cm-src")
+	if out, err := exec.Command("cp", "-R", filepath.Join(repoRoot, "examples", "app-operator"), srcCopy).CombinedOutput(); err != nil {
+		t.Fatalf("cp -R: %v\n%s", err, string(out))
+	}
+	applyCmd := exec.Command("git", "apply", filepath.Join(repoRoot, "e2e", "fixtures", "pr-conv.patch"))
+	applyCmd.Dir = srcCopy
+	if out, err := applyCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git apply pr-conv.patch: %v\n%s", err, string(out))
+	}
+	target, err := config.LoadTargetConfig(srcCopy)
+	if err != nil {
+		t.Fatalf("LoadTargetConfig: %v", err)
+	}
+	res, err := rewrite.Rewrite(t.Context(), rewrite.Options{
+		SourceDir:         srcCopy,
+		BaselineDir:       filepath.Join(tmp, "baseline"),
+		OutputDir:         filepath.Join(tmp, "rewritten"),
+		PreviewID:         "pr-cm",
+		Target:            target,
+		ControllerGenPath: filepath.Join(repoRoot, "bin", "controller-gen"),
+	})
+	if err != nil {
+		t.Fatalf("Rewrite: %v", err)
+	}
+	issuer := &config.CertIssuerRef{Name: "staging-ca", Kind: "ClusterIssuer", Group: "cert-manager.io"}
+	bundle, err := BuildBundle(BuildOptions{
+		PreviewID:        "pr-cm",
+		Mode:             config.ModeGroup,
+		OutputDir:        res.OutputDir,
+		Target:           target,
+		Image:            "example.local/app-operator:pr-cm",
+		CertIssuer:       issuer,
+		CertTTL:          36 * time.Hour,
+		TenantNamespaces: []string{"team-alpha"},
+	})
+	if err != nil {
+		t.Fatalf("BuildBundle cert-manager group: %v", err)
+	}
+	if bundle.Secret != nil {
+		t.Fatal("cert-manager mode must omit static TLS Secret")
+	}
+	if bundle.Certificate == nil {
+		t.Fatal("cert-manager mode must synthesize Certificate")
+	}
+	if bundle.Certificate.GetAPIVersion() != "cert-manager.io/v1" || bundle.Certificate.GetKind() != "Certificate" {
+		t.Fatalf("unexpected Certificate GVK: %s %s", bundle.Certificate.GetAPIVersion(), bundle.Certificate.GetKind())
+	}
+	wantInject := "as-pr-cm-system/" + config.WebhookTLSSecretName
+	if got := bundle.ValidatingWebhook.Annotations[config.AnnotationCertManagerInjectCA]; got != wantInject {
+		t.Fatalf("expected webhook inject annotation %q, got %q", wantInject, got)
+	}
+	if len(bundle.ValidatingWebhook.Webhooks[0].ClientConfig.CABundle) != 0 {
+		t.Fatal("cert-manager webhook must not embed static caBundle")
+	}
+	dns, _, _ := unstructured.NestedStringSlice(bundle.Certificate.Object, "spec", "dnsNames")
+	if len(dns) != 2 || dns[0] != "app-operator-webhook.as-pr-cm-system.svc" || dns[1] != "app-operator-webhook.as-pr-cm-system.svc.cluster.local" {
+		t.Fatalf("unexpected Certificate dnsNames: %v", dns)
+	}
+	dur, _, _ := unstructured.NestedString(bundle.Certificate.Object, "spec", "duration")
+	if dur != "36h0m0s" {
+		t.Fatalf("unexpected Certificate duration: %q", dur)
+	}
+	if bundle.Deployment.Spec.Template.Annotations["apislice.sh05.dev/cert-issuer"] != "ClusterIssuer/staging-ca" {
+		t.Fatalf("expected cert-issuer annotation on Deployment template, got %v", bundle.Deployment.Spec.Template.Annotations)
+	}
+	var convFound bool
+	for _, crd := range bundle.CRDs {
+		if crd.Spec.Conversion != nil && crd.Spec.Conversion.Strategy == apiextensionsv1.WebhookConverter {
+			convFound = true
+			if got := crd.Annotations[config.AnnotationCertManagerInjectCA]; got != wantInject {
+				t.Fatalf("conversion CRD %s missing inject annotation %q (got %q)", crd.Name, wantInject, got)
+			}
+			if len(crd.Spec.Conversion.Webhook.ClientConfig.CABundle) != 0 {
+				t.Fatalf("conversion CRD %s must leave caBundle empty in cert-manager mode", crd.Name)
+			}
+		}
+	}
+	if !convFound {
+		t.Fatal("expected conversion-enabled CRD in pr-conv fixture")
+	}
+	hasCertRef := false
+	for _, ref := range bundle.MemberRefs() {
+		if ref.Kind == "Certificate" && ref.Group == "cert-manager.io" {
+			hasCertRef = true
+		}
+		if ref.Kind == "Secret" {
+			t.Fatal("cert-manager MemberRefs must not contain Secret")
+		}
+	}
+	if !hasCertRef {
+		t.Fatal("expected Certificate in MemberRefs")
+	}
+	files, err := bundle.RenderYAMLFiles()
+	if err != nil {
+		t.Fatalf("RenderYAMLFiles: %v", err)
+	}
+	if _, ok := files["20-certificate-tls.yaml"]; !ok {
+		t.Fatal("expected 20-certificate-tls.yaml in rendered files")
+	}
+	if _, ok := files["20-secret-tls.yaml"]; ok {
+		t.Fatal("unexpected 20-secret-tls.yaml in cert-manager rendered files")
+	}
+
+	// Verify BuildPreviewSliceSubmission propagates CertIssuerRef.
+	rec := &state.PreviewRecord{
+		PreviewID:     "pr-cm",
+		CertIssuerRef: issuer,
+		CRDs:          state.NewCRDRecords(target, bundle.TargetGroup),
+	}
+	_, ps, err := BuildPreviewSliceSubmission(bundle, rec, target, 36*time.Hour)
+	if err != nil {
+		t.Fatalf("BuildPreviewSliceSubmission: %v", err)
+	}
+	if ps.Spec.CertIssuerRef == nil || ps.Spec.CertIssuerRef.Name != "staging-ca" || ps.Spec.CertIssuerRef.Kind != "ClusterIssuer" {
+		t.Fatalf("expected CertIssuerRef propagated to PreviewSlice, got %+v", ps.Spec.CertIssuerRef)
+	}
+
+	// Verify shard mode also works with cert-manager.
+	shardBundle, err := BuildBundle(BuildOptions{
+		PreviewID:  "pr-cm-s",
+		Mode:       config.ModeShard,
+		OutputDir:  filepath.Join(repoRoot, "examples", "app-operator"),
+		Target:     target,
+		Image:      "example.local/app-operator:pr-cm-s",
+		CertIssuer: issuer,
+	})
+	if err != nil {
+		t.Fatalf("BuildBundle cert-manager shard: %v", err)
+	}
+	if shardBundle.Secret != nil || shardBundle.Certificate == nil {
+		t.Fatalf("shard cert-manager bundle must have Certificate and no Secret")
 	}
 }

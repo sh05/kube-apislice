@@ -67,9 +67,32 @@ spec:
                   TLS Secrets are never submitted by CI; the operator mints and rotates them internally.
                 minLength: 1
                 type: string
+              certIssuerRef:
+                description: CertIssuerRef optionally delegates webhook TLS issuance
+                  and CA injection to cert-manager.
+                properties:
+                  group:
+                    default: cert-manager.io
+                    description: Group defaults to cert-manager.io.
+                    type: string
+                  kind:
+                    default: ClusterIssuer
+                    description: Kind is either ClusterIssuer (default) or Issuer.
+                    enum:
+                    - ClusterIssuer
+                    - Issuer
+                    type: string
+                  name:
+                    description: Name is the cert-manager Issuer or ClusterIssuer
+                      name.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
               certTTL:
                 description: CertTTL optionally overrides the self-signed webhook
-                  TLS certificate lifetime.
+                  TLS certificate lifetime (or cert-manager Certificate duration).
                 type: string
               crds:
                 description: CRDs declares every CRD belonging to this slice.

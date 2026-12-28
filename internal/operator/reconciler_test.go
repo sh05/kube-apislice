@@ -129,6 +129,7 @@ func newFakeKubeClients(previewID string) (*kube.Clients, *kubefake.Clientset, *
 	listKinds := map[schema.GroupVersionResource]string{
 		{Group: "workloads.example.io", Version: "v1alpha1", Resource: "appworkloads"}: "AppWorkloadList",
 		{Group: "workloads.example.io", Version: "v1alpha1", Resource: "approutes"}:    "AppRouteList",
+		{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}:            "CertificateList",
 	}
 	dynClient := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds)
 	_ = previewID
@@ -449,5 +450,116 @@ func TestReconcileTTLExpirationTriggersDelete(t *testing.T) {
 	}
 	if got.DeletionTimestamp.IsZero() {
 		t.Fatal("expected expired PreviewSlice to have DeletionTimestamp set")
+	}
+}
+
+func TestReconcileCertManagerMode(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+	cm, ps := newTestSubmission(t, "pr-cm-op")
+	ps.Spec.CertIssuerRef = &platformv1alpha1.PreviewSliceCertIssuerRef{
+		Name:  "staging-ca",
+		Kind:  "ClusterIssuer",
+		Group: "cert-manager.io",
+	}
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).
+		WithObjects(cm, ps).
+		Build()
+	kc, kubeCS, dynClient := newFakeKubeClients("pr-cm-op")
+
+	r := &PreviewSliceReconciler{
+		Client:        cl,
+		Scheme:        scheme,
+		KubeClients:   kc,
+		DeleteTimeout: 200 * time.Millisecond,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-cm-op"}}
+
+	// 1) Add finalizer.
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	// 2) Apply creates Certificate (and NO static TLS Secret) with inject-ca-from on webhook.
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("cert-manager apply reconcile failed: %v", err)
+	}
+	certGVR := schema.GroupVersionResource{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
+	if _, err := dynClient.Resource(certGVR).Namespace("as-pr-cm-op-system").Get(ctx, config.WebhookTLSSecretName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected cert-manager Certificate to be created: %v", err)
+	}
+	if _, err := kubeCS.CoreV1().Secrets("as-pr-cm-op-system").Get(ctx, config.WebhookTLSSecretName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected no static TLS Secret created in cert-manager mode, got err=%v", err)
+	}
+	vwc, err := kubeCS.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, config.PreviewWebhookConfigName("pr-cm-op"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get webhook: %v", err)
+	}
+	wantInject := "as-pr-cm-op-system/" + config.WebhookTLSSecretName
+	if vwc.Annotations[config.AnnotationCertManagerInjectCA] != wantInject {
+		t.Fatalf("expected webhook annotation %s=%q, got %v", config.AnnotationCertManagerInjectCA, wantInject, vwc.Annotations)
+	}
+
+	// Simulate cert-manager minting the TLS Secret + ready Deployment + EndpointSlice.
+	tlsBundle, err := certs.GenerateWebhookTLSWithTTL(config.WebhookServiceName, "as-pr-cm-op-system", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kubeCS.CoreV1().Secrets("as-pr-cm-op-system").Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: config.WebhookTLSSecretName, Namespace: "as-pr-cm-op-system"},
+		Type:       corev1.SecretTypeTLS,
+		Data:       map[string][]byte{"ca.crt": tlsBundle.CABundle, "tls.crt": tlsBundle.ServerCert, "tls.key": tlsBundle.ServerKey},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	dep, err := kubeCS.AppsV1().Deployments("as-pr-cm-op-system").Get(ctx, config.OperatorDeploymentName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: dep.Generation,
+		Replicas:           1,
+		UpdatedReplicas:    1,
+		ReadyReplicas:      1,
+		Conditions:         []appsv1.DeploymentCondition{{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue}},
+	}
+	if _, err := kubeCS.AppsV1().Deployments("as-pr-cm-op-system").UpdateStatus(ctx, dep, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	readyTrue := true
+	if _, err := kubeCS.DiscoveryV1().EndpointSlices("as-pr-cm-op-system").Create(ctx, &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "app-operator-webhook-ep",
+			Namespace: "as-pr-cm-op-system",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: config.WebhookServiceName},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.2"}, Conditions: discoveryv1.EndpointConditions{Ready: &readyTrue}}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3) Reconcile transitions to Ready and reports CertExpiresAt from cert-manager Secret.
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("cert-manager ready reconcile failed: %v", err)
+	}
+	var got platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != PhaseReady || got.Status.CertExpiresAt == nil {
+		t.Fatalf("expected Ready with CertExpiresAt populated, got phase=%q certExp=%v msg=%q", got.Status.Phase, got.Status.CertExpiresAt, got.Status.Message)
+	}
+
+	// 4) Delete removes Certificate cleanly.
+	if err := cl.Delete(ctx, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("cert-manager delete reconcile failed: %v", err)
+	}
+	if _, err := dynClient.Resource(certGVR).Namespace("as-pr-cm-op-system").Get(ctx, config.WebhookTLSSecretName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected Certificate deleted on teardown, got err=%v", err)
 	}
 }

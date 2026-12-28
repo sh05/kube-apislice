@@ -146,6 +146,16 @@ func BuildPreviewSliceSubmission(
 		certTTLStr = certTTL.String()
 	}
 
+	var certIssuerSpec *platformv1alpha1.PreviewSliceCertIssuerRef
+	if rec.CertIssuerRef != nil {
+		norm := rec.CertIssuerRef.Normalized()
+		certIssuerSpec = &platformv1alpha1.PreviewSliceCertIssuerRef{
+			Name:  norm.Name,
+			Kind:  norm.Kind,
+			Group: norm.Group,
+		}
+	}
+
 	ps := &platformv1alpha1.PreviewSlice{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: platformv1alpha1.GroupVersion.String(),
@@ -169,6 +179,7 @@ func BuildPreviewSliceSubmission(
 			TenantNamespaces:      logicalTenants,
 			TTL:                   rec.TTL,
 			CertTTL:               certTTLStr,
+			CertIssuerRef:         certIssuerSpec,
 			BundleConfigMapName:   cmName,
 			CRDs:                  crds,
 			Operator:              opSpec,
