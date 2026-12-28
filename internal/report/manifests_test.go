@@ -570,4 +570,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 	if !strings.Contains(string(secWFRaw), `trivyignores: ".trivyignore.yaml"`) {
 		t.Fatalf("security.yaml missing trivyignores: \".trivyignore.yaml\"")
 	}
+	if !strings.Contains(string(secWFRaw), "limit-severities-for-sarif: true") {
+		t.Fatalf("security.yaml missing limit-severities-for-sarif: true")
+	}
 }
