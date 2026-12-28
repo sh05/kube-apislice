@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: apislice-ci-submitter
+  namespace: apislice-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: apislice-ci-submitter
+  namespace: apislice-system
+rules:
+  - apiGroups: ["platform.apislice.sh05.dev"]
+    resources: ["previewslices"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: apislice-ci-submitter
+  namespace: apislice-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: apislice-ci-submitter
+subjects:
+  - kind: ServiceAccount
+    name: apislice-ci-submitter
+    namespace: apislice-system

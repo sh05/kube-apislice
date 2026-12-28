@@ -1,0 +1,120 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: apislice-platform
+  namespace: apislice-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: apislice-platform-gc
+  namespace: apislice-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: apislice-platform-gc
+  namespace: apislice-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: apislice-platform-gc
+subjects:
+  - kind: ServiceAccount
+    name: apislice-platform
+    namespace: apislice-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: apislice-platform-gc
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces", "services", "secrets", "serviceaccounts", "pods"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles", "clusterrolebindings"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingwebhookconfigurations", "mutatingwebhookconfigurations"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch", "delete"]
+  # Dynamic slice CRs across isolated PR API groups (and shard CRs under base group).
+  - apiGroups: ["*"]
+    resources: ["*"]
+    verbs: ["get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: apislice-platform-gc
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: apislice-platform-gc
+subjects:
+  - kind: ServiceAccount
+    name: apislice-platform
+    namespace: apislice-system
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: apislice-gc
+  namespace: apislice-system
+  labels:
+    app.kubernetes.io/name: apislice-gc
+    apislice.sh05.dev/managed-by: apislice
+spec:
+  schedule: "*/30 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: apislice-gc
+        spec:
+          serviceAccountName: apislice-platform
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: apislice-gc
+              image: ghcr.io/sh05/kube-apislice:latest
+              imagePullPolicy: IfNotPresent
+              args:
+                - gc
+                - --ttl=24h
+                - --stalled-ttl=0s
+                - --timeout=90s
+                - --json
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 65532
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi

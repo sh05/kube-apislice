@@ -1,0 +1,15 @@
+apiVersion: v2
+name: kube-apislice
+description: Carve out isolated API-group slices on a shared multi-tenant Kubernetes cluster for PR previews.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/sh05/kube-apislice
+sources:
+  - https://github.com/sh05/kube-apislice
+keywords:
+  - kubernetes
+  - crd
+  - preview
+  - multi-tenant
+  - operator

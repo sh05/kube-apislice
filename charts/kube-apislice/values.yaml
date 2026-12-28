@@ -1,0 +1,51 @@
+namespace: apislice-system
+createNamespace: true
+
+vaps:
+  enabled: true
+
+operator:
+  enabled: true
+  replicas: 1
+  leaderElect: false
+  deleteTimeout: 10s
+  image:
+    repository: ghcr.io/sh05/kube-apislice-operator
+    tag: ""
+    pullPolicy: IfNotPresent
+  metrics:
+    enabled: true
+    port: 8080
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+ciSubmitter:
+  enabled: true
+
+gcCronJob:
+  enabled: true
+  schedule: "*/30 * * * *"
+  ttl: 24h
+  stalledTTL: 0s
+  timeout: 90s
+  webhookURL: ""
+  image:
+    repository: ghcr.io/sh05/kube-apislice
+    tag: ""
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi

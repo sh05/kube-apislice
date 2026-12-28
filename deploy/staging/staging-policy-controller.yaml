@@ -68,6 +68,15 @@ spec:
             runAsUser: 65532
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 300m
+              memory: 128Mi
           ports:
             - containerPort: 8081
               name: health
