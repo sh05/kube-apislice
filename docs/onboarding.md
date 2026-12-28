@@ -194,5 +194,5 @@ For threat boundaries and production hardening guidance, see [`docs/threat-model
 ## 6. Day-2 Operations Checklist
 
 - **Garbage collection**: `deploy/platform/gc-cronjob.yaml` reclaims expired or `DeleteStalled` slices on schedule and supports `--metrics-file` (Prometheus textfile collector) and `--webhook-url` alerts.
-- **Metrics**: `apislice-operator` exposes Prometheus metrics on `:8080/metrics`, including `apislice_operator_reconcile_total`, `apislice_operator_guardrail_rejections_total`, `apislice_operator_slice_phase`, and `apislice_operator_cert_expiry_timestamp_seconds`.
+- **Metrics & Alerts**: `apislice-operator` exposes Prometheus metrics on `:8080/metrics`, including `apislice_operator_reconcile_total`, `apislice_operator_guardrail_rejections_total`, `apislice_operator_slice_phase`, and `apislice_operator_cert_expiry_timestamp_seconds`. Enable `operator.prometheusRule.enabled=true` in the Helm chart for ready-made alerts and import [`deploy/monitoring/grafana-dashboard.json`](../deploy/monitoring/grafana-dashboard.json) into Grafana.
 - **Dry-run rendering**: Run `apislice render --id pr-test --source . --out .tmp/render` locally to inspect rewritten API groups, audit reports (`diff-audit.json`, `residual-audit.json`), and generated manifests before touching any cluster.

@@ -351,7 +351,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		t.Fatalf("read release.yaml: %v", err)
 	}
 	releaseStr := string(releaseRaw)
-	for _, needle := range []string{"checksums.txt", "aquasecurity/trivy-action", "actions/attest@v4"} {
+	for _, needle := range []string{"checksums.txt", "aquasecurity/trivy-action", "actions/attest@"} {
 		if !strings.Contains(releaseStr, needle) {
 			t.Fatalf("release.yaml missing %q", needle)
 		}
@@ -362,8 +362,8 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read SECURITY.md: %v", err)
 	}
-	if !strings.Contains(string(secRaw), "Private Vulnerability Reporting") {
-		t.Fatalf("SECURITY.md missing 'Private Vulnerability Reporting'")
+	if !strings.Contains(string(secRaw), "https://github.com/sh05/kube-apislice/security/advisories/new") {
+		t.Fatalf("SECURITY.md missing linked Private Vulnerability Reporting advisory URL")
 	}
 
 	// Validate .golangci.yml uses v2 schema.
@@ -485,13 +485,14 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		}
 		tmplCmd := exec.CommandContext(context.Background(), helmBin, "template", "kube-apislice", chartDir,
 			"--set", "operator.leaderElect=true",
-			"--set", "operator.serviceMonitor.enabled=true")
+			"--set", "operator.serviceMonitor.enabled=true",
+			"--set", "operator.prometheusRule.enabled=true")
 		out, err := tmplCmd.CombinedOutput()
 		if err != nil || len(bytes.TrimSpace(out)) == 0 {
 			t.Fatalf("helm template failed: err=%v\n%s", err, string(out))
 		}
-		if !strings.Contains(string(out), "--leader-elect=true") || !strings.Contains(string(out), "kind: ServiceMonitor") {
-			t.Fatalf("helm template missing leader-elect or ServiceMonitor output")
+		if !strings.Contains(string(out), "--leader-elect=true") || !strings.Contains(string(out), "kind: ServiceMonitor") || !strings.Contains(string(out), "kind: PrometheusRule") {
+			t.Fatalf("helm template missing leader-elect, ServiceMonitor, or PrometheusRule output")
 		}
 	}
 
@@ -559,9 +560,9 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		}
 	}
 
-	// Validate ci.yaml installs Helm and security.yaml passes .trivyignore.yaml.
-	if !strings.Contains(ciStr, "azure/setup-helm@v4") {
-		t.Fatalf("ci.yaml missing azure/setup-helm@v4")
+	// Validate ci.yaml installs Helm and security.yaml passes .trivyignore.yaml and limit-severities-for-sarif.
+	if !strings.Contains(ciStr, "azure/setup-helm@") {
+		t.Fatalf("ci.yaml missing azure/setup-helm@")
 	}
 	secWFRaw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "security.yaml"))
 	if err != nil {
@@ -572,5 +573,43 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 	}
 	if !strings.Contains(string(secWFRaw), "limit-severities-for-sarif: true") {
 		t.Fatalf("security.yaml missing limit-severities-for-sarif: true")
+	}
+
+	// Validate every `uses:` entry across all workflows is pinned by a 40-char commit SHA.
+	shaPinRe := regexp.MustCompile(`@[0-9a-f]{40}(\s|$)`)
+	for _, wfName := range []string{"ci.yaml", "security.yaml", "release.yaml", "apislice-preview.yaml"} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", wfName))
+		if err != nil {
+			t.Fatalf("read %s: %v", wfName, err)
+		}
+		for i, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "uses:") && !shaPinRe.MatchString(trimmed) {
+				t.Fatalf("%s:%d action reference is not pinned by 40-char SHA: %s", wfName, i+1, trimmed)
+			}
+		}
+	}
+
+	// Validate release.yaml generates populated Krew and Homebrew manifests.
+	for _, needle := range []string{"dist/apislice.krew.yaml", "dist/apislice.rb"} {
+		if !strings.Contains(releaseStr, needle) {
+			t.Fatalf("release.yaml missing %q", needle)
+		}
+	}
+
+	// Validate Grafana dashboard JSON parses cleanly and contains panels.
+	dashRaw, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "monitoring", "grafana-dashboard.json"))
+	if err != nil {
+		t.Fatalf("read grafana-dashboard.json: %v", err)
+	}
+	var dashDoc struct {
+		Title  string `json:"title"`
+		Panels []any  `json:"panels"`
+	}
+	if err := json.Unmarshal(dashRaw, &dashDoc); err != nil {
+		t.Fatalf("parse grafana-dashboard.json: %v", err)
+	}
+	if dashDoc.Title == "" || len(dashDoc.Panels) == 0 {
+		t.Fatalf("grafana-dashboard.json must have non-empty title and panels")
 	}
 }

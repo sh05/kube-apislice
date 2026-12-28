@@ -1,5 +1,10 @@
 # kube-apislice
 
+[![CI](https://github.com/sh05/kube-apislice/actions/workflows/ci.yaml/badge.svg)](https://github.com/sh05/kube-apislice/actions/workflows/ci.yaml)
+[![Security](https://github.com/sh05/kube-apislice/actions/workflows/security.yaml/badge.svg)](https://github.com/sh05/kube-apislice/actions/workflows/security.yaml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/sh05/kube-apislice/badge)](https://scorecard.dev/viewer/?uri=github.com/sh05/kube-apislice)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 [English](README.md) | [日本語](README.ja.md)
 
 > **Carve out isolated API-group slices on a shared multi-tenant Kubernetes cluster for PR previews.**
@@ -552,7 +557,8 @@ kubectl -n apislice-system apply -f .tmp/op-render/previewslice.yaml
 
 - `make test` は **`go test -race`** で競合検査を含め、`internal/state`（`Save`/`Load`/`List`/`Delete`・ApplySet 親メタデータ・`StallDiagnostics`）および `cmd/apislice`（`version`・`render --emit-cr`・`doctor`・フラグ検証）までカバーしています。
 - 既存 Operator プロジェクトへの導入手順は [docs/onboarding.md](docs/onboarding.md)、脅威モデルと 10 シナリオの多層防御マトリクスは [docs/threat-model.md](docs/threat-model.md) を参照してください。
-- CLI 配布テンプレート: Krew プラグイン（[`packaging/krew/apislice.yaml`](packaging/krew/apislice.yaml)） / Homebrew Formula（[`packaging/homebrew/apislice.rb`](packaging/homebrew/apislice.rb)）。
+- CLI 配布テンプレート: Krew プラグイン（[`packaging/krew/apislice.yaml`](packaging/krew/apislice.yaml)） / Homebrew Formula（[`packaging/homebrew/apislice.rb`](packaging/homebrew/apislice.rb)）。リリース時に実ハッシュ入りの `apislice.krew.yaml` / `apislice.rb` を自動生成します。
+- 監視アセット: Helm `operator.prometheusRule.enabled=true`（`PrometheusRule` 4 アラート）＋ [`deploy/monitoring/grafana-dashboard.json`](deploy/monitoring/grafana-dashboard.json)。
 
 ### 脆弱性対応・依存管理（OSS セキュリティ運用）
 

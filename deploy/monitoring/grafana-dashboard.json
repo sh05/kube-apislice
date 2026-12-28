@@ -1,0 +1,62 @@
+{
+  "title": "kube-apislice Operator Overview",
+  "uid": "kube-apislice-operator",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "tags": ["kubernetes", "kube-apislice", "operator"],
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Active Slices by Phase & Mode",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (phase, mode) (apislice_operator_slice_phase)",
+          "legendFormat": "{{mode}} / {{phase}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Reconcile Rate by Outcome",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "rate(apislice_operator_reconcile_total[5m])",
+          "legendFormat": "{{result}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Guardrail Rejections (Total)",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "apislice_operator_guardrail_rejections_total",
+          "legendFormat": "rejections"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Webhook Certificate Remaining Lifetime (seconds)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 16, "x": 8, "y": 8 },
+      "targets": [
+        {
+          "expr": "apislice_operator_cert_expiry_timestamp_seconds - time()",
+          "legendFormat": "{{preview_id}}"
+        }
+      ]
+    }
+  ]
+}

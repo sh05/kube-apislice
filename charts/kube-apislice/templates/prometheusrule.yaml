@@ -1,0 +1,49 @@
+{{- if and .Values.operator.enabled .Values.operator.metrics.enabled .Values.operator.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: apislice-operator
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: apislice-operator
+    {{- include "kube-apislice.labels" . | nindent 4 }}
+    {{- with .Values.operator.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: kube-apislice.rules
+      rules:
+        - alert: APISliceGuardrailRejectionSpike
+          expr: increase(apislice_operator_guardrail_rejections_total[15m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "PreviewSlice guardrail rejection detected"
+            description: "apislice-operator rejected one or more PreviewSlice submissions in the last 15 minutes."
+        - alert: APISliceDeleteStalled
+          expr: apislice_operator_slice_phase{phase="DeleteStalled"} == 1
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "PreviewSlice {{`{{ $labels.preview_id }}`}} teardown stalled"
+            description: "Slice {{`{{ $labels.preview_id }}`}} (mode={{`{{ $labels.mode }}`}}) has remained in DeleteStalled for over 15 minutes."
+        - alert: APISliceWebhookCertExpiringSoon
+          expr: (apislice_operator_cert_expiry_timestamp_seconds - time()) < 21600
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Webhook TLS certificate expiring soon for {{`{{ $labels.preview_id }}`}}"
+            description: "Slice {{`{{ $labels.preview_id }}`}} webhook certificate expires in less than 6 hours."
+        - alert: APISliceOperatorReconcileErrors
+          expr: increase(apislice_operator_reconcile_total{result="failed"}[15m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "apislice-operator reconcile failures detected"
+            description: "One or more PreviewSlice reconciliations failed in the last 15 minutes."
+{{- end }}

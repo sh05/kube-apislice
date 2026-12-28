@@ -1,5 +1,10 @@
 # kube-apislice
 
+[![CI](https://github.com/sh05/kube-apislice/actions/workflows/ci.yaml/badge.svg)](https://github.com/sh05/kube-apislice/actions/workflows/ci.yaml)
+[![Security](https://github.com/sh05/kube-apislice/actions/workflows/security.yaml/badge.svg)](https://github.com/sh05/kube-apislice/actions/workflows/security.yaml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/sh05/kube-apislice/badge)](https://scorecard.dev/viewer/?uri=github.com/sh05/kube-apislice)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 [English](README.md) | [日本語](README.ja.md)
 
 > **Carve out isolated API-group slices on a shared multi-tenant Kubernetes cluster for PR previews.**
@@ -171,8 +176,9 @@ For the full trust-boundary analysis and 10-scenario attack matrix, see [**docs/
 - [`schemas/apislice.schema.json`](schemas/apislice.schema.json) — JSON Schema (Draft 2020-12) for `apislice.yaml`
 - [`docs/onboarding.md`](docs/onboarding.md) — 5-minute onboarding guide
 - [`docs/threat-model.md`](docs/threat-model.md) — Enterprise threat model & defense-in-depth matrix
-- [`packaging/krew/apislice.yaml`](packaging/krew/apislice.yaml) — Krew (`kubectl apislice`) plugin manifest template
-- [`packaging/homebrew/apislice.rb`](packaging/homebrew/apislice.rb) — Homebrew Formula template with shell completions
+- [`packaging/krew/apislice.yaml`](packaging/krew/apislice.yaml) — Krew (`kubectl apislice`) plugin manifest template (populated automatically in releases as `apislice.krew.yaml`)
+- [`packaging/homebrew/apislice.rb`](packaging/homebrew/apislice.rb) — Homebrew Formula template with shell completions (populated automatically in releases as `apislice.rb`)
+- [`deploy/monitoring/grafana-dashboard.json`](deploy/monitoring/grafana-dashboard.json) — Ready-to-import Grafana dashboard (pair with Helm `operator.prometheusRule.enabled=true`)
 - [`README.ja.md`](README.ja.md) — Full Japanese documentation
 - [`SECURITY.md`](SECURITY.md) — Private Vulnerability Reporting & release verification
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) & [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)

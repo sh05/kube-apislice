@@ -23,6 +23,9 @@ operator:
     enabled: false
     interval: 30s
     labels: {}
+  prometheusRule:
+    enabled: false
+    labels: {}
   resources:
     requests:
       cpu: 50m
