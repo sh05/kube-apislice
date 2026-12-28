@@ -1,0 +1,18 @@
+kube-apislice has been installed into namespace "{{ .Values.namespace }}".
+
+1. Verify cluster prerequisites with apislice doctor:
+     apislice doctor --source /path/to/your-operator \
+       --kubeconfig /path/to/kubeconfig --context <ctx>
+
+{{- if and .Values.operator.enabled .Values.operator.metrics.enabled }}
+2. Inspect live operator metrics:
+     kubectl --namespace {{ .Values.namespace }} port-forward svc/apislice-operator-metrics {{ .Values.operator.metrics.port }}:{{ .Values.operator.metrics.port }}
+     curl -s http://127.0.0.1:{{ .Values.operator.metrics.port }}/metrics | grep '^apislice_operator_'
+{{- end }}
+
+{{- if .Values.operator.enabled }}
+3. Submit a preview slice via low-privilege CI ServiceAccount (apislice-ci-submitter):
+     apislice render --id pr-123 --mode auto --source /path/to/your-operator \
+       --enforce-psa-restricted --network-policy --emit-cr --out .tmp/op-render
+     kubectl --namespace {{ .Values.namespace }} apply -f .tmp/op-render/previewslice.yaml
+{{- end }}

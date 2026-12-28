@@ -1,0 +1,15 @@
+{{- if and .Values.operator.enabled .Values.operator.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: apislice-operator
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: apislice-operator
+    {{- include "kube-apislice.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.operator.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: apislice-operator
+{{- end }}

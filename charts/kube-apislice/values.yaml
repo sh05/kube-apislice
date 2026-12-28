@@ -12,6 +12,7 @@ operator:
   replicas: 1
   leaderElect: false
   deleteTimeout: 10s
+  maxActiveSlices: 0
   image:
     repository: ghcr.io/sh05/kube-apislice-operator
     tag: ""
@@ -26,6 +27,11 @@ operator:
   prometheusRule:
     enabled: false
     labels: {}
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: 1
+  networkPolicy:
+    enabled: false
   resources:
     requests:
       cpu: 50m
