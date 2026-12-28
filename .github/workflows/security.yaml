@@ -61,6 +61,7 @@ jobs:
           scanners: "vuln,secret,misconfig"
           severity: "HIGH,CRITICAL"
           ignore-unfixed: true
+          trivyignores: ".trivyignore.yaml"
           format: "sarif"
           output: "trivy-results.sarif"
           exit-code: "1"
@@ -116,7 +117,7 @@ jobs:
           persist-credentials: false
 
       - name: Run OpenSSF Scorecard analysis
-        uses: ossf/scorecard-action@v2
+        uses: ossf/scorecard-action@v2.6.0
         with:
           results_file: results.sarif
           results_format: sarif

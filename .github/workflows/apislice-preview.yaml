@@ -41,6 +41,16 @@ on:
         required: false
         type: string
         default: 24h
+      cert-issuer:
+        description: "Optional cert-manager issuer (e.g. ClusterIssuer/staging-ca)"
+        required: false
+        type: string
+        default: ""
+      use-operator:
+        description: "Submit PreviewSlice CR + BundleConfigMap for apislice-operator instead of direct apply/delete"
+        required: false
+        type: boolean
+        default: false
       wait-timeout:
         description: "Timeout for apislice wait"
         required: false
@@ -139,6 +149,8 @@ jobs:
           BASE_REF: ${{ inputs.base-ref }}
           TENANTS: ${{ inputs.tenant-namespaces }}
           TTL: ${{ inputs.ttl }}
+          CERT_ISSUER: ${{ inputs.cert-issuer }}
+          USE_OPERATOR: ${{ inputs.use-operator }}
           WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
           SKIP_BUILD: ${{ inputs.skip-build }}
           KUBE_CONTEXT: ${{ inputs.kube-context }}
@@ -156,23 +168,62 @@ jobs:
           if [ -n "$IMAGE" ]; then
             IMG_ARGS+=(--image "$IMAGE")
           fi
-          ./bin/apislice apply \
-            --id "$PREVIEW_ID" \
-            --source "$SOURCE_DIR" \
-            --mode "$MODE" \
-            --base-ref "$BASE_REF" \
-            --tenant-namespaces "$TENANTS" \
-            --ttl "$TTL" \
-            --controller-gen ./bin/controller-gen \
-            --kubeconfig "$KCFG" \
-            "${CTX_ARGS[@]}" \
-            "${BUILD_ARGS[@]}" \
-            "${IMG_ARGS[@]}"
-          ./bin/apislice wait \
-            --id "$PREVIEW_ID" \
-            --timeout "$WAIT_TIMEOUT" \
-            --kubeconfig "$KCFG" \
-            "${CTX_ARGS[@]}"
+          CERT_ARGS=()
+          if [ -n "$CERT_ISSUER" ]; then
+            CERT_ARGS+=(--cert-issuer "$CERT_ISSUER")
+          fi
+          if [ "$USE_OPERATOR" = "true" ]; then
+            ./bin/apislice render \
+              --id "$PREVIEW_ID" \
+              --source "$SOURCE_DIR" \
+              --mode "$MODE" \
+              --base-ref "$BASE_REF" \
+              --tenant-namespaces "$TENANTS" \
+              --ttl "$TTL" \
+              --controller-gen ./bin/controller-gen \
+              --emit-cr \
+              --out "${RUNNER_TEMP}/apislice-render" \
+              "${IMG_ARGS[@]}" \
+              "${CERT_ARGS[@]}"
+            kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system apply -f "${RUNNER_TEMP}/apislice-render/previewslice.yaml"
+            DEADLINE_SEC=$(date -d "+$(echo "$WAIT_TIMEOUT" | sed 's/s$//')" +%s 2>/dev/null || echo $(( $(date +%s) + 180 )))
+            while true; do
+              PHASE=$(kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system get previewslice "$PREVIEW_ID" -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
+              if [ "$PHASE" = "Ready" ]; then
+                echo "PreviewSlice ${PREVIEW_ID} is Ready"
+                break
+              fi
+              if [ "$PHASE" = "Failed" ]; then
+                MSG=$(kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system get previewslice "$PREVIEW_ID" -o jsonpath='{.status.message}' 2>/dev/null || echo "")
+                echo "PreviewSlice ${PREVIEW_ID} Failed: ${MSG}" >&2
+                exit 1
+              fi
+              if [ "$(date +%s)" -ge "$DEADLINE_SEC" ]; then
+                echo "Timed out waiting for PreviewSlice ${PREVIEW_ID} Ready (last phase=${PHASE})" >&2
+                exit 1
+              fi
+              sleep 3
+            done
+          else
+            ./bin/apislice apply \
+              --id "$PREVIEW_ID" \
+              --source "$SOURCE_DIR" \
+              --mode "$MODE" \
+              --base-ref "$BASE_REF" \
+              --tenant-namespaces "$TENANTS" \
+              --ttl "$TTL" \
+              --controller-gen ./bin/controller-gen \
+              --kubeconfig "$KCFG" \
+              "${CTX_ARGS[@]}" \
+              "${BUILD_ARGS[@]}" \
+              "${IMG_ARGS[@]}" \
+              "${CERT_ARGS[@]}"
+            ./bin/apislice wait \
+              --id "$PREVIEW_ID" \
+              --timeout "$WAIT_TIMEOUT" \
+              --kubeconfig "$KCFG" \
+              "${CTX_ARGS[@]}"
+          fi
 
       - name: Export status outputs and Markdown summary
         id: meta
@@ -226,6 +277,7 @@ jobs:
         env:
           PREVIEW_ID: ${{ inputs.preview-id }}
           DELETE_TIMEOUT: ${{ inputs.delete-timeout }}
+          USE_OPERATOR: ${{ inputs.use-operator }}
           KUBE_CONTEXT: ${{ inputs.kube-context }}
         run: |
           KCFG="${RUNNER_TEMP}/apislice-kubeconfig.yaml"
@@ -233,12 +285,16 @@ jobs:
           if [ -n "$KUBE_CONTEXT" ]; then
             CTX_ARGS+=(--context "$KUBE_CONTEXT")
           fi
-          ./bin/apislice delete \
-            --id "$PREVIEW_ID" \
-            --timeout "$DELETE_TIMEOUT" \
-            --json \
-            --kubeconfig "$KCFG" \
-            "${CTX_ARGS[@]}"
+          if [ "$USE_OPERATOR" = "true" ]; then
+            kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system delete previewslice "$PREVIEW_ID" --wait=true --timeout="$DELETE_TIMEOUT"
+          else
+            ./bin/apislice delete \
+              --id "$PREVIEW_ID" \
+              --timeout "$DELETE_TIMEOUT" \
+              --json \
+              --kubeconfig "$KCFG" \
+              "${CTX_ARGS[@]}"
+          fi
 
       - name: Cleanup isolated kubeconfig
         if: always()

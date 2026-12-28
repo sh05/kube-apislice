@@ -1,4 +1,4 @@
-SHELL := /bin/zsh
+SHELL := /bin/bash
 KIND_CLUSTER ?= apislice-e2e
 KUBECONFIG_E2E ?= $(CURDIR)/.tmp/kind-kubeconfig.yaml
 CONTEXT_E2E := kind-$(KIND_CLUSTER)

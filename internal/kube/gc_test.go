@@ -253,3 +253,11 @@ func TestRunGCDryRunExecuteAndIsolation(t *testing.T) {
 		t.Fatalf("expected 1 alert call when stalled > 0, got %d", alertCalls.Load())
 	}
 }
+
+func TestNotifyGCAlertRejectsNonHTTPURL(t *testing.T) {
+	for _, bad := range []string{"file:///etc/passwd", "ftp://example.com/hook", "not-a-url", "https://"} {
+		if err := NotifyGCAlert(context.Background(), bad, &GCReport{}); err == nil {
+			t.Fatalf("expected error for invalid webhook URL %q", bad)
+		}
+	}
+}

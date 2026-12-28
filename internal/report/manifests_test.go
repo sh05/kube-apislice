@@ -546,4 +546,28 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			t.Fatalf("packaging/homebrew/apislice.rb missing %q", needle)
 		}
 	}
+
+	// Validate apislice-preview.yaml supports use-operator and cert-issuer.
+	previewRaw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "apislice-preview.yaml"))
+	if err != nil {
+		t.Fatalf("read apislice-preview.yaml: %v", err)
+	}
+	previewStr := string(previewRaw)
+	for _, needle := range []string{"use-operator", "cert-issuer"} {
+		if !strings.Contains(previewStr, needle) {
+			t.Fatalf("apislice-preview.yaml missing %q", needle)
+		}
+	}
+
+	// Validate ci.yaml installs Helm and security.yaml passes .trivyignore.yaml.
+	if !strings.Contains(ciStr, "azure/setup-helm@v4") {
+		t.Fatalf("ci.yaml missing azure/setup-helm@v4")
+	}
+	secWFRaw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "security.yaml"))
+	if err != nil {
+		t.Fatalf("read security.yaml: %v", err)
+	}
+	if !strings.Contains(string(secWFRaw), `trivyignores: ".trivyignore.yaml"`) {
+		t.Fatalf("security.yaml missing trivyignores: \".trivyignore.yaml\"")
+	}
 }

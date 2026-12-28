@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
@@ -232,6 +233,10 @@ func WriteMetricsFile(path string, rep *GCReport) error {
 
 // NotifyGCAlert sends a JSON alert payload to webhookURL when GC observes stalled or failed slices.
 func NotifyGCAlert(ctx context.Context, webhookURL string, rep *GCReport) error {
+	parsed, err := url.Parse(webhookURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return fmt.Errorf("invalid alert webhook URL %q (must be http or https with host)", webhookURL)
+	}
 	body, err := json.Marshal(rep)
 	if err != nil {
 		return err
@@ -243,7 +248,8 @@ func NotifyGCAlert(ctx context.Context, webhookURL string, rep *GCReport) error 
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
