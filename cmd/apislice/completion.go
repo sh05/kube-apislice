@@ -7,6 +7,7 @@ import (
 
 var allSubcommands = []string{
 	"render",
+	"diff",
 	"apply",
 	"wait",
 	"status",

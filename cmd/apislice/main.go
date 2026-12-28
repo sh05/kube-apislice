@@ -41,6 +41,8 @@ func main() {
 	switch os.Args[1] {
 	case "render":
 		err = cmdRender(ctx, os.Args[2:])
+	case "diff":
+		err = cmdDiff(ctx, os.Args[2:])
 	case "apply":
 		err = cmdApply(ctx, os.Args[2:])
 	case "wait":
@@ -79,6 +81,7 @@ func usage() {
 
 commands:
   render  Resolve mode, optionally rewrite API group, audit, validate, and write KEP-3659 ApplySet manifests offline
+  diff    Run offline dry-run plan showing mode, API group, TLS mode, substitutions, and ApplySet members
   apply   Resolve mode, build/load image, apply multi-tenant slice, and prune removed members
   wait    Wait until CRD(s), controller rollout, webhook endpoints, and tenant DryRun probes are ready
   delete  Two-phase teardown (owned CRs + runtime NSs -> webhooks -> workload -> CRDs [group only] -> namespaces -> parent)
@@ -421,6 +424,108 @@ func cmdRender(ctx context.Context, args []string) error {
 	return nil
 }
 
+func cmdDiff(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	id := fs.String("id", "", "Slice ID (DNS-1123 label, 1..20 chars)")
+	source := fs.String("source", "examples/app-operator", "Source operator directory")
+	baseSource := fs.String("base-source", "", "Optional baseline operator directory for --mode=auto diff detection")
+	baseRef := fs.String("base-ref", "", "Optional git ref (e.g. origin/main) for --mode=auto diff detection")
+	modeFlag := fs.String("mode", string(config.ModeAuto), "Slice mode: auto, group, or shard")
+	ttl := fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)")
+	certTTL := fs.Duration("cert-ttl", 0, "Optional TLS certificate lifetime (0 auto-sizes from --ttl with 6h buffer, min 24h)")
+	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager issuer (e.g. ClusterIssuer/my-ca or Issuer/ns-ca); omits self-signed TLS Secret")
+	image := fs.String("image", "", "Container image tag for the slice operator")
+	tenants := fs.String("tenant-namespaces", strings.Join(config.DefaultTenantNamespaces, ","), "Comma-separated logical tenant namespace names")
+	controllerGen := fs.String("controller-gen", "", "Path to controller-gen binary")
+	jsonOut := fs.Bool("json", false, "Emit diff plan as JSON")
+	markdownOut := fs.Bool("markdown", false, "Emit diff plan as Markdown")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *jsonOut && *markdownOut {
+		return fmt.Errorf("--json and --markdown are mutually exclusive")
+	}
+	if *id == "" {
+		return fmt.Errorf("--id is required")
+	}
+	mode, err := config.ParseSliceMode(*modeFlag)
+	if err != nil {
+		return err
+	}
+	certIssuer, err := config.ParseCertIssuerFlag(*certIssuerFlag)
+	if err != nil {
+		return err
+	}
+	if *image == "" {
+		*image = "example.local/app-operator:" + *id
+	}
+
+	tmp, err := os.MkdirTemp("", "apislice-diff-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+
+	prep, err := prepareSlice(ctx, prepareOptions{
+		ID:            *id,
+		SourceDir:     *source,
+		BaseSourceDir: *baseSource,
+		BaseRef:       *baseRef,
+		Mode:          mode,
+		WorkRoot:      tmp,
+		Image:         *image,
+		ControllerGen: *controllerGen,
+		Tenants:       parseTenants(*tenants),
+		TTL:           *ttl,
+		CertTTL:       *certTTL,
+		CertIssuer:    certIssuer,
+	})
+	if err != nil {
+		return err
+	}
+
+	subs := 0
+	if prep.DiffReport != nil {
+		subs = prep.DiffReport.TotalSubstitutions
+	}
+	tlsMode := "self-signed"
+	issuerStr := ""
+	if certIssuer != nil {
+		tlsMode = "cert-manager"
+		issuerStr = certIssuer.String()
+	}
+	plan := report.DiffPlan{
+		PreviewID:        *id,
+		Mode:             prep.Mode,
+		ModeReason:       prep.ModeReason,
+		ChangedAPIFiles:  prep.ChangedFiles,
+		BaseGroup:        prep.Target.BaseGroup,
+		TargetGroup:      prep.TargetGroup,
+		ApplySetID:       prep.Record.ApplySetID,
+		SystemNamespace:  prep.Record.SystemNamespace,
+		TenantNamespaces: prep.Record.TenantNamespaces,
+		Image:            *image,
+		TLSMode:          tlsMode,
+		CertIssuer:       issuerStr,
+		CertTTL:          prep.CertTTL.String(),
+		Substitutions:    subs,
+		ManifestCount:    len(prep.RenderedFiles),
+		CRDs:             prep.Record.CRDs,
+		Members:          prep.Record.Members,
+		GuardrailPassed:  true,
+	}
+	if *jsonOut {
+		return printJSON(plan)
+	}
+	if *markdownOut {
+		fmt.Print(report.FormatDiffMarkdown(plan))
+		return nil
+	}
+	fmt.Printf("apislice diff %s: mode=%s group=%s tls=%s applySet=%s systemNS=%s tenantNS=%v substitutions=%d manifests=%d members=%d guardrails=PASS\n",
+		plan.PreviewID, plan.Mode, plan.TargetGroup, plan.TLSMode, plan.ApplySetID, plan.SystemNamespace, plan.TenantNamespaces, plan.Substitutions, plan.ManifestCount, len(plan.Members))
+	return nil
+}
+
 func cmdApply(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("apply", flag.ContinueOnError)
 	id := fs.String("id", "", "Slice ID (DNS-1123 label, 1..20 chars)")
@@ -670,8 +775,12 @@ func cmdStatus(ctx context.Context, args []string) error {
 		fmt.Print(report.FormatStatusMarkdown(out))
 		return nil
 	}
-	fmt.Printf("apislice: %s\nmode: %s\napplySetID: %s\nphase: %s\ngroup: %s\nsystemNS: %s\ntenantNS: %v\nmanagedRuntimeNS: %v\nimage: %s\nliveCRs: %d (%v)\n",
-		rec.PreviewID, rec.EffectiveMode(), rec.ApplySetID, rec.Phase, rec.TargetGroup, rec.SystemNamespace, rec.TenantNamespaces, runtimeNSs, rec.Image, crCount, countsByCRD)
+	tlsMode := "self-signed"
+	if rec.CertIssuerRef != nil {
+		tlsMode = fmt.Sprintf("cert-manager (%s)", rec.CertIssuerRef.String())
+	}
+	fmt.Printf("apislice: %s\nmode: %s\napplySetID: %s\nphase: %s\ngroup: %s\nsystemNS: %s\ntenantNS: %v\nmanagedRuntimeNS: %v\nimage: %s\ntlsMode: %s\nliveCRs: %d (%v)\n",
+		rec.PreviewID, rec.EffectiveMode(), rec.ApplySetID, rec.Phase, rec.TargetGroup, rec.SystemNamespace, rec.TenantNamespaces, runtimeNSs, rec.Image, tlsMode, crCount, countsByCRD)
 	printScope(rec.VerificationScope)
 	if rec.StallDiagnostics != nil {
 		fmt.Printf("stallDiagnostics: phase=%s reason=%s remainingCRs=%d remainingRuntimeNS=%v\n",
@@ -716,6 +825,10 @@ func cmdList(ctx context.Context, args []string) error {
 		if !rec.CertExpiresAt.IsZero() {
 			certExp = rec.CertExpiresAt.UTC().Format(time.RFC3339)
 		}
+		certIssuer := ""
+		if rec.CertIssuerRef != nil {
+			certIssuer = rec.CertIssuerRef.String()
+		}
 		items = append(items, report.SliceSummaryItem{
 			PreviewID:     rec.PreviewID,
 			Mode:          string(rec.EffectiveMode()),
@@ -723,6 +836,7 @@ func cmdList(ctx context.Context, args []string) error {
 			Age:           age.Truncate(time.Second).String(),
 			TTL:           rec.TTL,
 			CertExpiresAt: certExp,
+			CertIssuer:    certIssuer,
 			TargetGroup:   rec.TargetGroup,
 			SystemNS:      rec.SystemNamespace,
 		})
@@ -809,6 +923,7 @@ func cmdDoctor(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	source := fs.String("source", "examples/app-operator", "Source operator directory containing apislice.yaml")
 	controllerGen := fs.String("controller-gen", "", "Path to controller-gen binary")
+	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager issuer to verify (e.g. ClusterIssuer/my-ca or Issuer/ns-ca)")
 	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path (omit to run offline checks only)")
 	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
 	jsonOut := fs.Bool("json", false, "Emit doctor report as JSON")
@@ -818,6 +933,10 @@ func cmdDoctor(ctx context.Context, args []string) error {
 	}
 	if *jsonOut && *markdownOut {
 		return fmt.Errorf("--json and --markdown are mutually exclusive")
+	}
+	certIssuer, err := config.ParseCertIssuerFlag(*certIssuerFlag)
+	if err != nil {
+		return err
 	}
 
 	var clients *kube.Clients
@@ -831,6 +950,7 @@ func cmdDoctor(ctx context.Context, args []string) error {
 	rep := doctor.Run(ctx, doctor.Options{
 		SourceDir:         *source,
 		ControllerGenPath: *controllerGen,
+		CertIssuer:        certIssuer,
 		Clients:           clients,
 	})
 	if *jsonOut {

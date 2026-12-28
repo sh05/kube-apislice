@@ -11,6 +11,8 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/sh05/kube-apislice/internal/config"
 	"github.com/sh05/kube-apislice/internal/kube"
@@ -35,6 +37,7 @@ var requiredPlatformVAPs = []string{
 const (
 	previewSliceCRDName    = "previewslices.platform.apislice.sh05.dev"
 	operatorDeploymentName = "apislice-operator"
+	certManagerCRDName     = "certificates.cert-manager.io"
 )
 
 // Check holds the result of one diagnostic check.
@@ -57,6 +60,7 @@ type Report struct {
 type Options struct {
 	SourceDir         string
 	ControllerGenPath string
+	CertIssuer        *config.CertIssuerRef
 	Clients           *kube.Clients
 	LookPath          func(string) (string, error)
 }
@@ -258,6 +262,103 @@ func Run(ctx context.Context, opts Options) Report {
 			Status:  StatusPass,
 			Message: fmt.Sprintf("Deployment %s/%s is available (%d replica(s))", config.PlatformNamespace, operatorDeploymentName, dep.Status.AvailableReplicas),
 		})
+	}
+
+	// 10. cert-manager CRD (optional unless --cert-issuer is specified)
+	if _, err := opts.Clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, certManagerCRDName, metav1.GetOptions{}); err != nil {
+		if apierrors.IsNotFound(err) {
+			status := StatusWarn
+			msg := fmt.Sprintf("CRD %s not installed (optional unless using --cert-issuer)", certManagerCRDName)
+			if opts.CertIssuer != nil {
+				status = StatusFail
+				msg = fmt.Sprintf("CRD %s not installed (required by --cert-issuer)", certManagerCRDName)
+			}
+			add(Check{
+				Name:        "cert-manager-crd",
+				Status:      status,
+				Message:     msg,
+				Remediation: "Install cert-manager CRDs and controller, or omit --cert-issuer to use self-signed TLS.",
+			})
+		} else {
+			status := StatusWarn
+			if opts.CertIssuer != nil {
+				status = StatusFail
+			}
+			add(Check{
+				Name:        "cert-manager-crd",
+				Status:      status,
+				Message:     fmt.Sprintf("unable to check CRD %s: %v", certManagerCRDName, err),
+				Remediation: "Verify RBAC permissions to read customresourcedefinitions.",
+			})
+		}
+	} else {
+		add(Check{
+			Name:    "cert-manager-crd",
+			Status:  StatusPass,
+			Message: fmt.Sprintf("CRD %s is installed", certManagerCRDName),
+		})
+	}
+
+	// 11. cert-manager issuer check when --cert-issuer is provided.
+	if opts.CertIssuer != nil {
+		if err := config.ValidateCertIssuerRef(opts.CertIssuer); err != nil {
+			add(Check{
+				Name:        "cert-manager-issuer",
+				Status:      StatusFail,
+				Message:     fmt.Sprintf("invalid --cert-issuer: %v", err),
+				Remediation: "Use --cert-issuer ClusterIssuer/<name> or Issuer/<name>.",
+			})
+		} else {
+			norm := opts.CertIssuer.Normalized()
+			var (
+				issuerObj *unstructured.Unstructured
+				issuerErr error
+			)
+			if norm.Kind == "ClusterIssuer" {
+				gvr := schema.GroupVersionResource{Group: norm.Group, Version: "v1", Resource: "clusterissuers"}
+				issuerObj, issuerErr = opts.Clients.Dynamic.Resource(gvr).Get(ctx, norm.Name, metav1.GetOptions{})
+			} else {
+				gvr := schema.GroupVersionResource{Group: norm.Group, Version: "v1", Resource: "issuers"}
+				issuerObj, issuerErr = opts.Clients.Dynamic.Resource(gvr).Namespace(config.PlatformNamespace).Get(ctx, norm.Name, metav1.GetOptions{})
+			}
+			if issuerErr != nil {
+				add(Check{
+					Name:        "cert-manager-issuer",
+					Status:      StatusFail,
+					Message:     fmt.Sprintf("%s not accessible: %v", norm.String(), issuerErr),
+					Remediation: fmt.Sprintf("Create %s (for Issuer, inside %s) before applying slices.", norm.String(), config.PlatformNamespace),
+				})
+			} else {
+				conds, _, _ := unstructured.NestedSlice(issuerObj.Object, "status", "conditions")
+				readyStatus := ""
+				readyMsg := ""
+				for _, raw := range conds {
+					m, ok := raw.(map[string]any)
+					if !ok {
+						continue
+					}
+					if t, _ := m["type"].(string); t == "Ready" {
+						readyStatus, _ = m["status"].(string)
+						readyMsg, _ = m["message"].(string)
+						break
+					}
+				}
+				if readyStatus == "False" {
+					add(Check{
+						Name:        "cert-manager-issuer",
+						Status:      StatusWarn,
+						Message:     fmt.Sprintf("%s is not Ready: %s", norm.String(), readyMsg),
+						Remediation: "Inspect cert-manager controller logs and issuer conditions.",
+					})
+				} else {
+					add(Check{
+						Name:    "cert-manager-issuer",
+						Status:  StatusPass,
+						Message: fmt.Sprintf("%s is present and ready", norm.String()),
+					})
+				}
+			}
+		}
 	}
 
 	return rep

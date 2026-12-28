@@ -113,10 +113,14 @@ See [`examples/app-operator/internal/controller/shard.go`](../examples/app-opera
 # Offline check (contract + local tools)
 apislice doctor --source .
 
-# Full check including cluster connectivity and the 4 platform VAPs
+# Full check including cluster connectivity, 4 platform VAPs, and optional cert-manager issuer
 apislice doctor --source . \
+  --cert-issuer ClusterIssuer/staging-ca \
   --kubeconfig /path/to/staging-kubeconfig.yaml \
   --context staging-ctx
+
+# Offline dry-run plan before applying
+apislice diff --id pr-123 --source . --mode auto --base-ref origin/main --markdown
 ```
 
 Expected result: `apislice doctor: OK` (missing `apislice-operator` is reported as `WARN` in CLI-only mode).
@@ -142,6 +146,9 @@ jobs:
       mode: auto
       base-ref: origin/main
       ttl: 24h
+      # Optional: submit PreviewSlice CR to apislice-operator and use cert-manager
+      # use-operator: true
+      # cert-issuer: ClusterIssuer/staging-ca
     secrets:
       KUBECONFIG_B64: ${{ secrets.STAGING_KUBECONFIG_B64 }}
 

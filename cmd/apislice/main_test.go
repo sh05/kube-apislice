@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/sh05/kube-apislice/internal/doctor"
+	"github.com/sh05/kube-apislice/internal/report"
 	"github.com/sh05/kube-apislice/internal/version"
 )
 
@@ -113,6 +114,50 @@ func TestCmdFlagValidation(t *testing.T) {
 	}
 	if err := cmdDoctor(ctx, []string{"--json", "--markdown"}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
 		t.Fatalf("expected mutual exclusion error on doctor, got %v", err)
+	}
+	if err := cmdDiff(ctx, []string{"--id", "pr-a", "--json", "--markdown"}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("expected mutual exclusion error on diff, got %v", err)
+	}
+}
+
+func TestCmdDiffJSONAndMarkdown(t *testing.T) {
+	srcDir, err := filepath.Abs(filepath.Join("..", "..", "examples", "app-operator"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonOut, err := captureStdout(t, func() error {
+		return cmdDiff(context.Background(), []string{
+			"--id", "pr-diff",
+			"--mode", "shard",
+			"--source", srcDir,
+			"--cert-issuer", "ClusterIssuer/staging-ca",
+			"--json",
+		})
+	})
+	if err != nil {
+		t.Fatalf("cmdDiff --json failed: %v", err)
+	}
+	var plan report.DiffPlan
+	if err := json.Unmarshal([]byte(jsonOut), &plan); err != nil {
+		t.Fatalf("unmarshal diff JSON %q: %v", jsonOut, err)
+	}
+	if plan.TLSMode != "cert-manager" || plan.CertIssuer != "ClusterIssuer/staging-ca" || !plan.GuardrailPassed || len(plan.Members) == 0 {
+		t.Fatalf("unexpected diff plan: %+v", plan)
+	}
+
+	mdOut, err := captureStdout(t, func() error {
+		return cmdDiff(context.Background(), []string{
+			"--id", "pr-diff",
+			"--mode", "shard",
+			"--source", srcDir,
+			"--markdown",
+		})
+	})
+	if err != nil {
+		t.Fatalf("cmdDiff --markdown failed: %v", err)
+	}
+	if !strings.Contains(mdOut, "Diff Plan `pr-diff`") || !strings.Contains(mdOut, "self-signed") {
+		t.Fatalf("unexpected diff markdown:\n%s", mdOut)
 	}
 }
 

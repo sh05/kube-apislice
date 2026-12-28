@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sh05/kube-apislice/internal/applyset"
 	"github.com/sh05/kube-apislice/internal/config"
 	"github.com/sh05/kube-apislice/internal/kube"
 	"github.com/sh05/kube-apislice/internal/state"
@@ -90,10 +91,47 @@ func TestFormatGCMarkdown(t *testing.T) {
 func TestFormatListMarkdown(t *testing.T) {
 	md := FormatListMarkdown([]SliceSummaryItem{
 		{PreviewID: "pr-a", Mode: "group", Phase: state.PhaseReady, Age: "10m0s", TTL: "24h", CertExpiresAt: "2026-12-29T06:00:00Z", TargetGroup: "pr-a.workloads.example.io", SystemNS: "as-pr-a-system"},
+		{PreviewID: "pr-cm", Mode: "shard", Phase: state.PhaseReady, Age: "5m0s", TTL: "24h", CertIssuer: "ClusterIssuer/staging-ca", TargetGroup: "workloads.example.io", SystemNS: "as-pr-cm-system"},
 	})
-	for _, needle := range []string{"Managed Slices", "pr-a", "group", "Ready", "2026-12-29T06:00:00Z"} {
+	for _, needle := range []string{"Managed Slices", "pr-a", "group", "Ready", "2026-12-29T06:00:00Z", "cert-manager (ClusterIssuer/staging-ca)"} {
 		if !strings.Contains(md, needle) {
 			t.Errorf("list markdown missing %q:\n%s", needle, md)
 		}
+	}
+}
+
+func TestFormatDiffMarkdownAndStatusTLSMode(t *testing.T) {
+	md := FormatDiffMarkdown(DiffPlan{
+		PreviewID:        "pr-diff",
+		Mode:             config.ModeGroup,
+		ModeReason:       "api changed",
+		ChangedAPIFiles:  []string{"api/v1alpha1/types.go"},
+		BaseGroup:        "workloads.example.io",
+		TargetGroup:      "pr-diff.workloads.example.io",
+		ApplySetID:       "applyset-xyz-v1",
+		SystemNamespace:  "as-pr-diff-system",
+		TenantNamespaces: []string{"as-pr-diff-team-alpha"},
+		Image:            "example.local/app-operator:pr-diff",
+		TLSMode:          "cert-manager",
+		CertIssuer:       "ClusterIssuer/staging-ca",
+		Substitutions:    12,
+		ManifestCount:    10,
+		Members:          []applyset.MemberRef{{Kind: "Namespace", Name: "as-pr-diff-system"}},
+		GuardrailPassed:  true,
+	})
+	for _, needle := range []string{"Diff Plan `pr-diff`", "cert-manager (ClusterIssuer/staging-ca)", "api/v1alpha1/types.go", "as-pr-diff-system", "**`PASS`**"} {
+		if !strings.Contains(md, needle) {
+			t.Errorf("diff markdown missing %q:\n%s", needle, md)
+		}
+	}
+
+	statusMD := FormatStatusMarkdown(StatusReport{
+		Record: &state.PreviewRecord{
+			PreviewID:     "pr-cm",
+			CertIssuerRef: &config.CertIssuerRef{Name: "staging-ca", Kind: "ClusterIssuer", Group: "cert-manager.io"},
+		},
+	})
+	if !strings.Contains(statusMD, "| TLS Mode | `cert-manager (ClusterIssuer/staging-ca)` |") {
+		t.Fatalf("status markdown missing cert-manager TLS mode:\n%s", statusMD)
 	}
 }

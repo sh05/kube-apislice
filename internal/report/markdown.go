@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sh05/kube-apislice/internal/applyset"
+	"github.com/sh05/kube-apislice/internal/config"
 	"github.com/sh05/kube-apislice/internal/kube"
 	"github.com/sh05/kube-apislice/internal/state"
 )
@@ -62,6 +64,10 @@ func FormatStatusMarkdown(rep StatusReport) string {
 	if !rec.CertExpiresAt.IsZero() {
 		certExpiry = rec.CertExpiresAt.UTC().Format(time.RFC3339)
 	}
+	tlsMode := "self-signed"
+	if rec.CertIssuerRef != nil {
+		tlsMode = fmt.Sprintf("cert-manager (%s)", rec.CertIssuerRef.String())
+	}
 
 	b.WriteString("| Field | Value |\n")
 	b.WriteString("|---|---|\n")
@@ -80,6 +86,7 @@ func FormatStatusMarkdown(rep StatusReport) string {
 	fmt.Fprintf(&b, "| Live CRs | `%d` |\n", rep.LiveCRCount)
 	fmt.Fprintf(&b, "| Controller Pods | %s |\n", podSummary)
 	fmt.Fprintf(&b, "| TTL | `%s` |\n", ttl)
+	fmt.Fprintf(&b, "| TLS Mode | `%s` |\n", tlsMode)
 	fmt.Fprintf(&b, "| Cert Expires At | `%s` |\n", certExpiry)
 	fmt.Fprintf(&b, "| Updated At | `%s` |\n\n", updated)
 
@@ -174,8 +181,85 @@ type SliceSummaryItem struct {
 	Age           string      `json:"age"`
 	TTL           string      `json:"ttl,omitempty"`
 	CertExpiresAt string      `json:"certExpiresAt,omitempty"`
+	CertIssuer    string      `json:"certIssuer,omitempty"`
 	TargetGroup   string      `json:"targetGroup"`
 	SystemNS      string      `json:"systemNamespace"`
+}
+
+// DiffPlan captures an offline dry-run plan rendered by `apislice diff`.
+type DiffPlan struct {
+	PreviewID        string               `json:"previewID"`
+	Mode             config.SliceMode     `json:"mode"`
+	ModeReason       string               `json:"modeReason,omitempty"`
+	ChangedAPIFiles  []string             `json:"changedAPIFiles,omitempty"`
+	BaseGroup        string               `json:"baseGroup"`
+	TargetGroup      string               `json:"targetGroup"`
+	ApplySetID       string               `json:"applySetID"`
+	SystemNamespace  string               `json:"systemNamespace"`
+	TenantNamespaces []string             `json:"tenantNamespaces"`
+	Image            string               `json:"image"`
+	TLSMode          string               `json:"tlsMode"`
+	CertIssuer       string               `json:"certIssuer,omitempty"`
+	CertTTL          string               `json:"certTTL,omitempty"`
+	Substitutions    int                  `json:"substitutions"`
+	ManifestCount    int                  `json:"manifestCount"`
+	CRDs             []state.CRDRecord    `json:"crds,omitempty"`
+	Members          []applyset.MemberRef `json:"members,omitempty"`
+	GuardrailPassed  bool                 `json:"guardrailPassed"`
+}
+
+// FormatDiffMarkdown renders a DiffPlan as GitHub-flavored Markdown.
+func FormatDiffMarkdown(plan DiffPlan) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "### apislice Diff Plan `%s`\n\n", plan.PreviewID)
+	tlsDesc := plan.TLSMode
+	if plan.CertIssuer != "" {
+		tlsDesc = fmt.Sprintf("%s (%s)", plan.TLSMode, plan.CertIssuer)
+	} else if plan.CertTTL != "" {
+		tlsDesc = fmt.Sprintf("%s (ttl=%s)", plan.TLSMode, plan.CertTTL)
+	}
+	guardrail := "PASS"
+	if !plan.GuardrailPassed {
+		guardrail = "FAIL"
+	}
+	b.WriteString("| Field | Value |\n")
+	b.WriteString("|---|---|\n")
+	fmt.Fprintf(&b, "| Slice ID | `%s` |\n", plan.PreviewID)
+	fmt.Fprintf(&b, "| Mode | `%s` |\n", plan.Mode)
+	if plan.ModeReason != "" {
+		fmt.Fprintf(&b, "| Mode Reason | %s |\n", plan.ModeReason)
+	}
+	fmt.Fprintf(&b, "| API Group | `%s` (base: `%s`) |\n", plan.TargetGroup, plan.BaseGroup)
+	fmt.Fprintf(&b, "| ApplySet ID | `%s` |\n", plan.ApplySetID)
+	fmt.Fprintf(&b, "| System Namespace | `%s` |\n", plan.SystemNamespace)
+	fmt.Fprintf(&b, "| Tenant Namespaces | `%s` |\n", strings.Join(plan.TenantNamespaces, "`, `"))
+	fmt.Fprintf(&b, "| Image | `%s` |\n", plan.Image)
+	fmt.Fprintf(&b, "| TLS Mode | `%s` |\n", tlsDesc)
+	fmt.Fprintf(&b, "| Rewrite Substitutions | `%d` |\n", plan.Substitutions)
+	fmt.Fprintf(&b, "| Manifests | `%d` |\n", plan.ManifestCount)
+	fmt.Fprintf(&b, "| Guardrails | **`%s`** |\n\n", guardrail)
+
+	if len(plan.ChangedAPIFiles) > 0 {
+		b.WriteString("#### Changed API / CRD Files\n\n")
+		for _, f := range plan.ChangedAPIFiles {
+			fmt.Fprintf(&b, "- `%s`\n", f)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(plan.Members) > 0 {
+		b.WriteString("#### ApplySet Members\n\n")
+		b.WriteString("| Kind | Namespace | Name |\n")
+		b.WriteString("|---|---|---|\n")
+		for _, m := range plan.Members {
+			ns := m.Namespace
+			if ns == "" {
+				ns = "(cluster)"
+			}
+			fmt.Fprintf(&b, "| `%s` | `%s` | `%s` |\n", m.Kind, ns, m.Name)
+		}
+	}
+	return b.String()
 }
 
 // FormatListMarkdown renders active/stalled slices as a Markdown table.
@@ -186,7 +270,7 @@ func FormatListMarkdown(items []SliceSummaryItem) string {
 		b.WriteString("_No managed slices found._\n")
 		return b.String()
 	}
-	b.WriteString("| Slice ID | Mode | Phase | Age | TTL | Cert Expires | API Group | System NS |\n")
+	b.WriteString("| Slice ID | Mode | Phase | Age | TTL | Cert Expires / TLS | API Group | System NS |\n")
 	b.WriteString("|---|---|---|---|---|---|---|---|\n")
 	for _, it := range items {
 		ttl := it.TTL
@@ -195,7 +279,13 @@ func FormatListMarkdown(items []SliceSummaryItem) string {
 		}
 		cert := it.CertExpiresAt
 		if cert == "" {
-			cert = "n/a"
+			if it.CertIssuer != "" {
+				cert = fmt.Sprintf("cert-manager (%s)", it.CertIssuer)
+			} else {
+				cert = "n/a"
+			}
+		} else if it.CertIssuer != "" {
+			cert = fmt.Sprintf("%s (%s)", cert, it.CertIssuer)
 		}
 		fmt.Fprintf(&b, "| `%s` | `%s` | **`%s`** | `%s` | `%s` | `%s` | `%s` | `%s` |\n",
 			it.PreviewID, it.Mode, it.Phase, it.Age, ttl, cert, it.TargetGroup, it.SystemNS)

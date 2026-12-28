@@ -468,13 +468,14 @@ make kind-down
 | サブコマンド | 主なフラグ（括弧内はデフォルト） | 用途 |
 |---|---|---|
 | `apislice render` | `--id`（必須）, `--out`（必須）, `--source`（`examples/app-operator`）, `--mode`（`auto`）, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝`--ttl`+6h 自動, 最低 24h）, `--cert-issuer`, `--emit-cr`, `--image`（`example.local/app-operator:<id>`）, `--tenant-namespaces`（`team-alpha,team-beta`）, `--controller-gen` | クラスタ不要のモード判定・オフライン書き換え・二重監査・guardrail 検証・マニフェスト出力（`--cert-issuer` で `cert-manager` 連携、`--emit-cr` 指定時は `previewslice-bundle-cm.yaml` / `previewslice-cr.yaml` / `previewslice.yaml` も生成） |
+| `apislice diff` | `--id`（必須）, `--source`, `--mode`（`auto`）, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--json`, `--markdown` | 一時ディレクトリ自動削除付きのオフライン dry-run プラン表示（mode / API Group / TLS モード / 置換件数 / ApplySet メンバー） |
 | `apislice apply` | `--id`（必須）, `--source`, `--mode`（`auto`）, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝自動）, `--cert-issuer`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--controller-gen`, `--kubeconfig`, `--context`, `--work-dir` | モード判定・（`group` 時）書き換え/監査・guardrail・イメージビルド/ロード・順序付き Apply・ApplySet 差分 prune |
 | `apislice wait` | `--id`（必須）, `--timeout`（`120s`）, `--kubeconfig`, `--context`, `--json` | 全 CRD・完全ロールアウト・EndpointSlice・Tenant NS での全 CRD `DryRun=All` プローブ完了を待機し `verificationScope` を表示 |
 | `apislice status` | `--id`（必須）, `--kubeconfig`, `--context`, `--json`, `--markdown` | `Mode`, `ApplySetID`, System/Tenant/動的作成ランタイム NS 一覧, CRD 別ライブ CR 数, 証明書期限, Controller Pod 健全性, `verificationScope`, 停止診断を表示（`--markdown` は sticky marker 付き PR コメント向け） |
 | `apislice list` | `--kubeconfig`, `--context`, `--json`, `--markdown` | `apislice-system` 配下の全管理スライスのモード・フェーズ・経過時間・TTL・証明書期限・対象 API Group を一覧表示 |
 | `apislice delete` | `--id`（必須）, `--timeout`（`90s`）, `--keep-record`, `--kubeconfig`, `--context`, `--json` | 2 段階・7 ステージの順序付き撤去（`shard` 時は `preview-id` 限定 CR 削除＆共有 CRD 保護）。停止時は非ゼロ終了＋`DeleteStalled` 診断 |
 | `apislice gc` | `--ttl`（`24h`）, `--stalled-ttl`（`0s`）, `--include-stalled`（`true`）, `--dry-run`, `--timeout`（`90s`）, `--fail-on-stalled`, `--metrics-file`, `--webhook-url`, `--json`, `--markdown`, `--kubeconfig`, `--context` | 期限切れ・`DeleteStalled` スライスを検知し順序付き撤去を実行（Prometheus メトリクス原子書き出し・Webhook アラート通知対応、1 スライスの失敗で他を止めない） |
-| `apislice doctor` | `--source`（`examples/app-operator`）, `--controller-gen`, `--kubeconfig`（省略時はオフライン検査のみ）, `--context`, `--json`, `--markdown` | ローカルツール・`apislice.yaml` 契約・（クラスタ指定時は）`apislice-system` / 4 種 VAP / `PreviewSlice` CRD・Operator 健全性を一括診断 |
+| `apislice doctor` | `--source`（`examples/app-operator`）, `--controller-gen`, `--cert-issuer`, `--kubeconfig`（省略時はオフライン検査のみ）, `--context`, `--json`, `--markdown` | ローカルツール・`apislice.yaml` 契約・（クラスタ指定時は）`apislice-system` / 4 種 VAP / `PreviewSlice` CRD・Operator・`cert-manager`（CRD / Issuer Ready）健全性を一括診断 |
 | `apislice init` | `--source`（`.`）, `--out`（`-` で標準出力）, `--name`, `--force` | 既存の Kubebuilder / Operator SDK リポジトリから `apislice.yaml` を自動生成 |
 | `apislice completion` | `<bash\|zsh\|fish>` | シェル補完スクリプトを生成 |
 | `apislice version` | `--json` | ビルド時の `version` / `commit` / `date` / `goVersion` を表示（`-v` / `--version` 対応、`apislice-operator` は `-version`・`-leader-elect` 対応） |
@@ -495,7 +496,7 @@ make kind-down
 
 ## CI パイプライン連携例
 
-再利用可能ワークフロー [`.github/workflows/apislice-preview.yaml`](.github/workflows/apislice-preview.yaml)（`workflow_call`）を同梱しています。`apply` / `wait` / `status --markdown` の `$GITHUB_STEP_SUMMARY` 出力＋ sticky PR コメント（`<!-- apislice-status:<id> -->`）の upsert、および PR クローズ時の `delete` までを分離 kubeconfig で実行します。
+再利用可能ワークフロー [`.github/workflows/apislice-preview.yaml`](.github/workflows/apislice-preview.yaml)（`workflow_call`）を同梱しています。`apply` / `wait` / `status --markdown` の `$GITHUB_STEP_SUMMARY` 出力＋ sticky PR コメント（`<!-- apislice-status:<id> -->`）の upsert、`use-operator`（`PreviewSlice` CR モード）・`cert-issuer` 指定、および PR クローズ時の `delete` までを分離 kubeconfig で実行します。
 
 ```yaml
 jobs:

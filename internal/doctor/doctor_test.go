@@ -13,7 +13,9 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 
@@ -165,6 +167,80 @@ func TestDoctorClusterChecks(t *testing.T) {
 		}
 		if c := checkByName(t, rep, "operator-deployment"); c.Status != StatusWarn {
 			t.Fatalf("expected operator-deployment warn, got %+v", c)
+		}
+	})
+
+	t.Run("cert-manager --cert-issuer passes when CRD and ClusterIssuer Ready", func(t *testing.T) {
+		objs := []runtime.Object{
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: config.PlatformNamespace}},
+		}
+		objs = append(objs, makeVAPs(requiredPlatformVAPs...)...)
+		listKinds := map[schema.GroupVersionResource]string{
+			{Group: "cert-manager.io", Version: "v1", Resource: "clusterissuers"}: "ClusterIssuerList",
+		}
+		issuerObj := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "cert-manager.io/v1",
+				"kind":       "ClusterIssuer",
+				"metadata":   map[string]any{"name": "staging-ca"},
+				"status": map[string]any{
+					"conditions": []any{
+						map[string]any{"type": "Ready", "status": "True"},
+					},
+				},
+			},
+		}
+		clients := &kube.Clients{
+			Kube: kubefake.NewClientset(objs...),
+			APIExt: apiextfake.NewSimpleClientset(&apiextensionsv1.CustomResourceDefinition{
+				ObjectMeta: metav1.ObjectMeta{Name: certManagerCRDName},
+			}),
+			Dynamic: dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, issuerObj),
+		}
+		rep := Run(context.Background(), Options{
+			SourceDir:  srcDir,
+			CertIssuer: &config.CertIssuerRef{Name: "staging-ca", Kind: "ClusterIssuer", Group: "cert-manager.io"},
+			Clients:    clients,
+			LookPath:   fakeLookPath,
+		})
+		if !rep.OK {
+			t.Fatalf("expected OK=true when cert-manager CRD & issuer Ready, got:\n%s", FormatText(rep))
+		}
+		if c := checkByName(t, rep, "cert-manager-crd"); c.Status != StatusPass {
+			t.Fatalf("expected cert-manager-crd pass, got %+v", c)
+		}
+		if c := checkByName(t, rep, "cert-manager-issuer"); c.Status != StatusPass {
+			t.Fatalf("expected cert-manager-issuer pass, got %+v", c)
+		}
+	})
+
+	t.Run("cert-manager --cert-issuer fails when CRD or ClusterIssuer missing", func(t *testing.T) {
+		objs := []runtime.Object{
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: config.PlatformNamespace}},
+		}
+		objs = append(objs, makeVAPs(requiredPlatformVAPs...)...)
+		listKinds := map[schema.GroupVersionResource]string{
+			{Group: "cert-manager.io", Version: "v1", Resource: "clusterissuers"}: "ClusterIssuerList",
+		}
+		clients := &kube.Clients{
+			Kube:    kubefake.NewClientset(objs...),
+			APIExt:  apiextfake.NewSimpleClientset(),
+			Dynamic: dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds),
+		}
+		rep := Run(context.Background(), Options{
+			SourceDir:  srcDir,
+			CertIssuer: &config.CertIssuerRef{Name: "missing-ca", Kind: "ClusterIssuer", Group: "cert-manager.io"},
+			Clients:    clients,
+			LookPath:   fakeLookPath,
+		})
+		if rep.OK {
+			t.Fatal("expected OK=false when cert-manager CRD and issuer are missing")
+		}
+		if c := checkByName(t, rep, "cert-manager-crd"); c.Status != StatusFail {
+			t.Fatalf("expected cert-manager-crd fail, got %+v", c)
+		}
+		if c := checkByName(t, rep, "cert-manager-issuer"); c.Status != StatusFail {
+			t.Fatalf("expected cert-manager-issuer fail, got %+v", c)
 		}
 	})
 }

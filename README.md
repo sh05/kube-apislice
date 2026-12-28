@@ -109,13 +109,14 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
 | Subcommand | Purpose | Key Flags |
 | --- | --- | --- |
 | `apislice render` | Offline mode resolution, API-group rewrite, dual audits, guardrail check, and manifest emission | `--id`, `--out`, `--source`, `--mode=auto\|group\|shard`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--emit-cr` |
+| `apislice diff` | Offline dry-run plan (auto-cleans temp dir) showing mode, group, TLS mode, substitutions, and ApplySet members | `--id`, `--source`, `--mode`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--json`, `--markdown` |
 | `apislice apply` | Resolve mode, build/load image, apply ApplySet bundle, and prune removed members | `--id`, `--source`, `--mode`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--kubeconfig`, `--context` |
 | `apislice wait` | Verify CRDs Established, full rollout, ready EndpointSlice, and tenant `DryRun=All` probes (all versions when conversion is enabled) | `--id`, `--timeout`, `--json`, `--kubeconfig`, `--context` |
 | `apislice status` | Inspect mode, ApplySetID, namespaces, CR counts per CRD, cert expiry, controller pods, scope, and stall diagnostics | `--id`, `--json`, `--markdown`, `--kubeconfig`, `--context` |
 | `apislice list` | List all managed slices under `apislice-system` | `--json`, `--markdown`, `--kubeconfig`, `--context` |
 | `apislice delete` | Ordered 2-phase / 7-stage teardown (keeps conversion backends alive on `DeleteStalled`; preserves shared CRDs in `shard` mode) | `--id`, `--timeout`, `--keep-record`, `--json`, `--kubeconfig`, `--context` |
 | `apislice gc` | Reclaim expired or `DeleteStalled` slices with atomic Prometheus metrics & webhook alerts | `--ttl`, `--stalled-ttl`, `--include-stalled`, `--dry-run`, `--fail-on-stalled`, `--metrics-file`, `--webhook-url`, `--json`, `--markdown` |
-| `apislice doctor` | Preflight diagnostic for `apislice.yaml`, local tools, and (with `--kubeconfig`) platform VAPs & operator health | `--source`, `--controller-gen`, `--kubeconfig`, `--context`, `--json`, `--markdown` |
+| `apislice doctor` | Preflight diagnostic for `apislice.yaml`, local tools, and (with `--kubeconfig`) platform VAPs, operator, & `cert-manager` health | `--source`, `--controller-gen`, `--cert-issuer`, `--kubeconfig`, `--context`, `--json`, `--markdown` |
 | `apislice init` | Scaffold `apislice.yaml` by inspecting `config/crd/bases`, Kustomize dirs, and Go API-group references | `--source`, `--out` (`-` for stdout), `--name`, `--force` |
 | `apislice completion` | Generate shell completion script for `bash`, `zsh`, or `fish` | `<bash\|zsh\|fish>` |
 | `apislice version` | Print build version, commit, date, and Go runtime (`-v` / `--version`; operator supports `-version` and `-leader-elect`) | `--json` |
@@ -145,7 +146,7 @@ For the full trust-boundary analysis and 10-scenario attack matrix, see [**docs/
 ## CI, Releases & Supply-Chain Security
 
 - **CI ([`.github/workflows/ci.yaml`](.github/workflows/ci.yaml))**: Least-privilege `permissions: {}`, checksum-verified `kustomize` install (no `curl | bash`), `go vet`, `golangci-lint` v2, `make test` (`-race`), `make build`, and isolated `kind` E2E.
-- **Reusable PR Preview Workflow ([`.github/workflows/apislice-preview.yaml`](.github/workflows/apislice-preview.yaml))**: `workflow_call` supporting `apply` / `delete`, isolated kubeconfig, `$GITHUB_STEP_SUMMARY`, and sticky PR comment upsert.
+- **Reusable PR Preview Workflow ([`.github/workflows/apislice-preview.yaml`](.github/workflows/apislice-preview.yaml))**: `workflow_call` supporting `apply` / `delete`, optional `use-operator` (`PreviewSlice` CR mode) & `cert-issuer`, isolated kubeconfig, `$GITHUB_STEP_SUMMARY`, and sticky PR comment upsert.
 - **Security Scanning ([`.github/workflows/security.yaml`](.github/workflows/security.yaml))**: `govulncheck` (both modules), Trivy (`vuln,secret,misconfig` with tightly scoped [`.trivyignore.yaml`](.trivyignore.yaml) for VAP-fenced platform RBAC), CodeQL (`go`, `actions`), and OpenSSF Scorecard.
 - **Releases ([`.github/workflows/release.yaml`](.github/workflows/release.yaml) + [`.github/release.yml`](.github/release.yml))**: Static `-trimpath` binaries (`linux/{amd64,arm64}` and `darwin/{amd64,arm64}`), `checksums.txt`, pre-push Trivy image scan, multi-arch GHCR images (`linux/amd64,linux/arm64`) with SBOM/provenance, auto-generated release notes, and SLSA attestations (`actions/attest@v4`).
 - **Renovate ([`.github/renovate.json`](.github/renovate.json))**: Groups `k8s.io/*` + `controller-runtime`, runs `gomodTidy`, sets `minimumReleaseAge: "3 days"` with immediate `osvVulnerabilityAlerts`, and tracks `controller-gen` in `Makefile` + `KUSTOMIZE_VERSION` in `ci.yaml`.
