@@ -1,0 +1,23 @@
+--- a/internal/controller/appworkload_controller.go
++++ b/internal/controller/appworkload_controller.go
+@@ -225,7 +225,7 @@
+ 
+ 	cr.Status.ObservedGeneration = cr.Generation
+ 	cr.Status.Phase = "Ready"
+-	cr.Status.Message = "reconciled"
++	cr.Status.Message = "reconciled-by-pr-shard"
+ 	cr.Status.HandledBy = r.HandlerID
+ 	cr.Status.APIGroup = workloadsv1alpha1.GroupVersion.Group
+ 	cr.Status.RuntimeNamespace = runtimeNS
+--- a/internal/webhook/appworkload_webhook.go
++++ b/internal/webhook/appworkload_webhook.go
+@@ -27,6 +27,9 @@
+ 	if obj.Spec.Port == 22 {
+ 		return nil, fmt.Errorf("[handler=%s group=%s] port 22 is forbidden", v.HandlerID, workloadsv1alpha1.GroupVersion.Group)
+ 	}
++	if obj.Spec.Port == 9999 {
++		return nil, fmt.Errorf("[handler=%s group=%s] port 9999 is forbidden in PR-SHARD", v.HandlerID, workloadsv1alpha1.GroupVersion.Group)
++	}
+ 	return nil, nil
+ }
+ 

@@ -26,6 +26,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/yaml"
+
+	platformv1alpha1 "github.com/sh05/kube-apislice/api/v1alpha1"
 
 	"github.com/sh05/kube-apislice/internal/applyset"
 	"github.com/sh05/kube-apislice/internal/build"
@@ -37,26 +40,37 @@ import (
 )
 
 const (
-	baseGroup   = "workloads.example.io"
-	apiVersion  = "v1alpha1"
-	kindName    = "AppWorkload"
-	pluralName  = "appworkloads"
-	mainAlpha   = "team-alpha"
-	mainBeta    = "team-beta"
-	prAGroup    = "pr-a.workloads.example.io"
-	prBGroup    = "pr-b.workloads.example.io"
-	prASys      = "as-pr-a-system"
-	prAAlpha    = "as-pr-a-team-alpha"
-	prABeta     = "as-pr-a-team-beta"
-	prAGamma    = "as-pr-a-team-gamma"
-	prBSys      = "as-pr-b-system"
-	prBAlpha    = "as-pr-b-team-alpha"
-	prBBeta     = "as-pr-b-team-beta"
-	demoImage   = "example.local/demo-app:v1"
-	stagingImg  = "example.local/staging-policy-controller:v1"
-	mainOpImage = "example.local/app-operator:main"
-	prAOpImage  = "example.local/app-operator:pr-a"
-	prBOpImage  = "example.local/app-operator:pr-b"
+	baseGroup    = "workloads.example.io"
+	apiVersion   = "v1alpha1"
+	kindName     = "AppWorkload"
+	pluralName   = "appworkloads"
+	routeKind    = "AppRoute"
+	routePlural  = "approutes"
+	mainAlpha    = "team-alpha"
+	mainBeta     = "team-beta"
+	prAGroup     = "pr-a.workloads.example.io"
+	prBGroup     = "pr-b.workloads.example.io"
+	prASys       = "as-pr-a-system"
+	prAAlpha     = "as-pr-a-team-alpha"
+	prABeta      = "as-pr-a-team-beta"
+	prAGamma     = "as-pr-a-team-gamma"
+	prBSys       = "as-pr-b-system"
+	prBAlpha     = "as-pr-b-team-alpha"
+	prBBeta      = "as-pr-b-team-beta"
+	prShardSys   = "as-pr-shard-system"
+	prShardAlpha = "as-pr-shard-team-alpha"
+	prShardBeta  = "as-pr-shard-team-beta"
+	prConvGroup  = "pr-conv.workloads.example.io"
+	prConvSys    = "as-pr-conv-system"
+	prConvAlpha  = "as-pr-conv-team-alpha"
+	prConvBeta   = "as-pr-conv-team-beta"
+	demoImage    = "example.local/demo-app:v1"
+	stagingImg   = "example.local/staging-policy-controller:v1"
+	mainOpImage  = "example.local/app-operator:main"
+	prAOpImage   = "example.local/app-operator:pr-a"
+	prBOpImage   = "example.local/app-operator:pr-b"
+	prShardImg   = "example.local/app-operator:pr-shard"
+	prConvImg    = "example.local/app-operator:pr-conv"
 )
 
 func TestAPISliceMultiTenantE2E(t *testing.T) {
@@ -136,61 +150,78 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	if err := kube.Apply(ctx, clients, mainBundle, nil); err != nil {
 		t.Fatalf("apply main bundle: %v", err)
 	}
+	mainCRDRecords := state.NewCRDRecords(target, baseGroup)
 	mainRec := &state.PreviewRecord{
 		PreviewID:        "main",
+		Mode:             config.ModeGroup,
 		BaseGroup:        baseGroup,
 		TargetGroup:      baseGroup,
 		Version:          apiVersion,
 		Kind:             kindName,
 		Plural:           pluralName,
+		CRDs:             mainCRDRecords,
 		SystemNamespace:  "app-system",
 		TenantNamespaces: []string{mainAlpha, mainBeta},
-		OwnedResources:   state.OwnedResources{CRD: config.PreviewCRDName(pluralName, baseGroup), Deployment: config.OperatorDeploymentName, Service: config.WebhookServiceName},
+		OwnedResources: state.OwnedResources{
+			CRD:        config.PreviewCRDName(pluralName, baseGroup),
+			CRDs:       []string{config.PreviewCRDName(pluralName, baseGroup), config.PreviewCRDName(routePlural, baseGroup)},
+			Deployment: config.OperatorDeploymentName,
+			Service:    config.WebhookServiceName,
+		},
 	}
 	if err := kube.Wait(ctx, clients, mainRec, 120*time.Second); err != nil {
 		t.Fatalf("wait main ready: %v", err)
 	}
 
-	// Snapshot main CRD resourceVersion + spec.
-	mainCRDName := config.PreviewCRDName(pluralName, baseGroup)
-	mainCRDOrig, err := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, mainCRDName, metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("get main CRD: %v", err)
-	}
-	origSpecJSON, err := json.Marshal(mainCRDOrig.Spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	origRV := mainCRDOrig.ResourceVersion
+	// Snapshot BOTH main CRDs resourceVersion + spec.
+	mainWorkloadCRD := config.PreviewCRDName(pluralName, baseGroup)
+	mainRouteCRD := config.PreviewCRDName(routePlural, baseGroup)
+	origWorkloadRV, origWorkloadSpec := snapshotCRD(t, ctx, clients, mainWorkloadCRD)
+	origRouteRV, origRouteSpec := snapshotCRD(t, ctx, clients, mainRouteCRD)
 
 	// =========================================================================
-	// PROOF #1: Rewrite, audit, guardrails, ApplySet prune, RBAC & VAP fencing
+	// PROOF #1: Multi-CRD + Kustomize overlay, auto mode, ApplySet prune, RBAC & VAP fencing
 	// =========================================================================
-	t.Log("=== PROOF #1: Multi-tenant deploy, ApplySet prune, RBAC & VAP fencing ===")
+	t.Log("=== PROOF #1: Multi-CRD + Kustomize overlay, auto mode, ApplySet prune, RBAC & VAP fencing ===")
 	tmp := t.TempDir()
 	prASrc := filepath.Join(tmp, "pr-a")
 	prBSrc := filepath.Join(tmp, "pr-b")
+	prShardSrc := filepath.Join(tmp, "pr-shard")
 	copyDir(t, srcOperator, prASrc)
 	copyDir(t, srcOperator, prBSrc)
+	copyDir(t, srcOperator, prShardSrc)
 	runCmd(t, prASrc, "git", "apply", filepath.Join(repoRoot, "e2e", "fixtures", "pr-a.patch"))
 	runCmd(t, prBSrc, "git", "apply", filepath.Join(repoRoot, "e2e", "fixtures", "pr-b.patch"))
+	runCmd(t, prShardSrc, "git", "apply", filepath.Join(repoRoot, "e2e", "fixtures", "pr-shard.patch"))
 
-	// Initial apply of PR-A with 3 tenant namespaces (alpha, beta, gamma).
+	// Initial apply of PR-A using --mode=auto --base-source -> must select group mode.
 	runCmd(t, repoRoot, cliBin, "apply",
-		"--id", "pr-a", "--source", prASrc, "--image", prAOpImage,
+		"--id", "pr-a", "--mode", "auto", "--base-source", srcOperator,
+		"--source", prASrc, "--image", prAOpImage,
 		"--tenant-namespaces", "team-alpha,team-beta,team-gamma",
 		"--kind-cluster", kindCluster, "--controller-gen", cgBin,
 		"--kubeconfig", kubeconfig, "--context", kubeContext)
 	runCmd(t, repoRoot, cliBin, "wait",
 		"--id", "pr-a", "--timeout", "180s",
 		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	if recA, err := state.Load(ctx, clients.Kube, "pr-a"); err != nil || recA.EffectiveMode() != config.ModeGroup {
+		t.Fatalf("expected pr-a to auto-select group mode, got rec=%+v err=%v", recA, err)
+	}
 	if _, err := clients.Kube.CoreV1().Namespaces().Get(ctx, prAGamma, metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected %s to exist before ApplySet prune: %v", prAGamma, err)
+	}
+	// Verify Kustomize overlay patch reached the cluster Deployment.
+	depA, err := clients.Kube.AppsV1().Deployments(prASys).Get(ctx, config.OperatorDeploymentName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get pr-a Deployment: %v", err)
+	}
+	if got := depA.Spec.Template.Annotations["apislice.example.io/kustomize-overlay"]; got != "config/apislice" {
+		t.Fatalf("expected kustomize overlay annotation config/apislice, got %q", got)
 	}
 
 	// Re-apply PR-A with gamma removed -> KEP-3659 ApplySet pruning removes as-pr-a-team-gamma!
 	runCmd(t, repoRoot, cliBin, "apply",
-		"--id", "pr-a", "--source", prASrc, "--image", prAOpImage,
+		"--id", "pr-a", "--mode", "group", "--source", prASrc, "--image", prAOpImage,
 		"--tenant-namespaces", "team-alpha,team-beta",
 		"--skip-build", "--controller-gen", cgBin,
 		"--kubeconfig", kubeconfig, "--context", kubeContext)
@@ -218,7 +249,8 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 
 	// Deploy PR-B with 2 tenant namespaces (alpha, beta).
 	runCmd(t, repoRoot, cliBin, "apply",
-		"--id", "pr-b", "--source", prBSrc, "--image", prBOpImage,
+		"--id", "pr-b", "--mode", "auto", "--base-source", srcOperator,
+		"--source", prBSrc, "--image", prBOpImage,
 		"--tenant-namespaces", "team-alpha,team-beta",
 		"--kind-cluster", kindCluster, "--controller-gen", cgBin,
 		"--kubeconfig", kubeconfig, "--context", kubeContext)
@@ -250,29 +282,40 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		}
 	}
 
-	// Verify VAP fencing via real impersonation of PR-A controller SA + non-platform editor SA.
+	// Verify VAP fencing via real impersonation of PR-A controller SA + non-platform editor SA + platform GC SA.
 	verifyControllerFencingVAPs(t, ctx, clients, prAUser)
 	verifyRoutingLabelVAP(t, ctx, clients)
+	verifyPlatformGCGuardVAP(t, ctx, clients, mainWorkloadCRD)
 
 	// =========================================================================
-	// PROOF #2: Concurrent multi-tenant CRs + controller-created runtime namespaces
+	// PROOF #2: Concurrent multi-CRD CRs, runtime namespaces & validation matrix
 	// =========================================================================
-	t.Log("=== PROOF #2: Multi-tenant CRs, controller-created runtime namespaces & validation matrix ===")
-	assertMainCRDUnchanged(t, ctx, clients, mainCRDName, origRV, origSpecJSON)
+	t.Log("=== PROOF #2: Multi-CRD CRs, controller-created runtime namespaces & validation matrix ===")
+	assertCRDUnchanged(t, ctx, clients, mainWorkloadCRD, origWorkloadRV, origWorkloadSpec)
+	assertCRDUnchanged(t, ctx, clients, mainRouteCRD, origRouteRV, origRouteSpec)
 
-	// Identical logical runtimeNamespace "payments-rt" across main, PR-A, and PR-B!
-	createCR(t, ctx, clients, baseGroup, mainAlpha, "pay", map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging", "runtimeNamespace": "payments-rt"}, nil)
-	createCR(t, ctx, clients, prAGroup, prAAlpha, "pay", map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging", "runtimeNamespace": "payments-rt"}, nil)
-	createCR(t, ctx, clients, prBGroup, prBAlpha, "pay", map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging", "runtimeNamespace": "payments-rt"}, nil)
-	// Second tenant namespace (team-beta) on PR-A with auto-derived runtime namespace!
-	createCR(t, ctx, clients, prAGroup, prABeta, "billing", map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging"}, nil)
+	createCR(t, ctx, clients, baseGroup, mainAlpha, "pay", map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging", "runtimeNamespace": "payments-rt"}, nil, nil)
+	createCR(t, ctx, clients, prAGroup, prAAlpha, "pay", map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging", "runtimeNamespace": "payments-rt"}, nil, nil)
+	createCR(t, ctx, clients, prBGroup, prBAlpha, "pay", map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging", "runtimeNamespace": "payments-rt"}, nil, nil)
+	createCR(t, ctx, clients, prAGroup, prABeta, "billing", map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging"}, nil, nil)
 
 	waitCRStatus(t, ctx, clients, baseGroup, mainAlpha, "pay", "Ready", "main", baseGroup, "payments-rt", 60*time.Second)
 	waitCRStatus(t, ctx, clients, prAGroup, prAAlpha, "pay", "Ready", "pr-a", prAGroup, "as-pr-a-payments-rt", 60*time.Second)
 	waitCRStatus(t, ctx, clients, prBGroup, prBAlpha, "pay", "Ready", "pr-b", prBGroup, "as-pr-b-payments-rt", 60*time.Second)
 	waitCRStatus(t, ctx, clients, prAGroup, prABeta, "billing", "Ready", "pr-a", prAGroup, "as-pr-a-rt-team-beta-billing", 60*time.Second)
 
-	// Assert each runtime namespace contains ResourceQuota, Deployment, and Service.
+	// Multi-CRD check: create AppRoute resources on main and PR-A and assert ConfigMap/route-* materialization.
+	createRouteCR(t, ctx, clients, baseGroup, mainAlpha, "pay-route", map[string]any{"workloadName": "pay", "host": "pay.example.io", "pathPrefix": "/", "weight": 80}, nil)
+	createRouteCR(t, ctx, clients, prAGroup, prAAlpha, "pay-route", map[string]any{"workloadName": "pay", "host": "pay.pr-a.example.io", "pathPrefix": "/api", "weight": 40}, nil)
+	waitRouteStatus(t, ctx, clients, baseGroup, mainAlpha, "pay-route", "main", baseGroup, "group", 60*time.Second)
+	waitRouteStatus(t, ctx, clients, prAGroup, prAAlpha, "pay-route", "pr-a", prAGroup, "group", 60*time.Second)
+	if _, err := clients.Kube.CoreV1().ConfigMaps(mainAlpha).Get(ctx, "route-pay-route", metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected route ConfigMap for main AppRoute: %v", err)
+	}
+	if _, err := clients.Kube.CoreV1().ConfigMaps(prAAlpha).Get(ctx, "route-pay-route", metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected route ConfigMap for PR-A AppRoute: %v", err)
+	}
+
 	for _, rt := range []struct {
 		ns   string
 		name string
@@ -285,7 +328,7 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		assertRuntimeResourcesExist(t, ctx, clients, rt.ns, rt.name)
 	}
 
-	// Validation matrix spanning BOTH team-alpha and team-beta tenant namespaces.
+	// AppWorkload validation matrix spanning BOTH team-alpha and team-beta tenant namespaces.
 	matrix := []struct {
 		desc       string
 		group      string
@@ -313,7 +356,36 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		{"port=22 pr-b beta webhook denied", prBGroup, prBBeta, map[string]any{"image": demoImage, "replicas": 1, "port": 22, "tier": "staging"}, false, "[handler=pr-b group=" + prBGroup + "]"},
 	}
 	for i, tc := range matrix {
-		err := dryRunCreateCR(ctx, clients, tc.group, tc.ns, fmt.Sprintf("matrix-%d", i), tc.spec)
+		err := dryRunCreateCR(ctx, clients, tc.group, tc.ns, fmt.Sprintf("matrix-%d", i), tc.spec, nil)
+		if tc.wantAllow && err != nil {
+			t.Errorf("%s: expected allow, got error: %v", tc.desc, err)
+		}
+		if !tc.wantAllow {
+			if err == nil {
+				t.Errorf("%s: expected deny containing %q, got allow", tc.desc, tc.wantSubstr)
+			} else if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Errorf("%s: expected error containing %q, got: %v", tc.desc, tc.wantSubstr, err)
+			}
+		}
+	}
+
+	// AppRoute webhook matrix (multi-webhook isolation).
+	routeMatrix := []struct {
+		desc       string
+		group      string
+		ns         string
+		spec       map[string]any
+		wantAllow  bool
+		wantSubstr string
+	}{
+		{"route weight=80 main allowed", baseGroup, mainAlpha, map[string]any{"workloadName": "pay", "host": "ok.example.io", "pathPrefix": "/", "weight": 80}, true, ""},
+		{"route weight=80 pr-a denied", prAGroup, prAAlpha, map[string]any{"workloadName": "pay", "host": "ok.example.io", "pathPrefix": "/", "weight": 80}, false, "PR-A"},
+		{"route weight=80 pr-b allowed", prBGroup, prBAlpha, map[string]any{"workloadName": "pay", "host": "ok.example.io", "pathPrefix": "/", "weight": 80}, true, ""},
+		{"route .internal host main denied", baseGroup, mainAlpha, map[string]any{"workloadName": "pay", "host": "secret.internal", "pathPrefix": "/", "weight": 10}, false, "[handler=main group=" + baseGroup + "]"},
+		{"route .internal host pr-a denied", prAGroup, prABeta, map[string]any{"workloadName": "pay", "host": "secret.internal", "pathPrefix": "/", "weight": 10}, false, "[handler=pr-a group=" + prAGroup + "]"},
+	}
+	for i, tc := range routeMatrix {
+		err := dryRunCreateRouteCR(ctx, clients, tc.group, tc.ns, fmt.Sprintf("rmatrix-%d", i), tc.spec, nil)
 		if tc.wantAllow && err != nil {
 			t.Errorf("%s: expected allow, got error: %v", tc.desc, err)
 		}
@@ -342,18 +414,16 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		waitForStagingNetpolAndAnnotation(t, ctx, clients, rt.ns, rt.name, 60*time.Second)
 	}
 
-	// Create CR whose Deployment inside its controller-created runtime NS uses :forbidden tag.
 	createCR(t, ctx, clients, prAGroup, prAAlpha, "forbidden-app", map[string]any{
 		"image": "example.local/demo-app:forbidden", "replicas": 1, "port": 8080, "tier": "staging",
-	}, nil)
+	}, nil, nil)
 	blockedMsg := waitCRStatus(t, ctx, clients, prAGroup, prAAlpha, "forbidden-app", "PolicyBlocked", "pr-a", prAGroup, "as-pr-a-rt-team-alpha-forbidden-app", 60*time.Second)
 	if !strings.Contains(blockedMsg, ":forbidden") {
 		t.Fatalf("expected PolicyBlocked message mentioning :forbidden, got: %s", blockedMsg)
 	}
 
-	// Verify status explicitly surfaces ApplySet, managedRuntimeNamespaces, and verificationScope.
 	statusRaw := runCmdOutput(t, repoRoot, cliBin, "status", "--id", "pr-a", "--json", "--kubeconfig", kubeconfig, "--context", kubeContext)
-	for _, needle := range []string{"applySetID", "managedRuntimeNamespaces", "as-pr-a-payments-rt", "verifiedAgainstStaging", "outOfScope", baseGroup} {
+	for _, needle := range []string{"applySetID", "managedRuntimeNamespaces", "as-pr-a-payments-rt", "verifiedAgainstStaging", "outOfScope", "liveCRCountsByCRD", baseGroup} {
 		if !strings.Contains(statusRaw, needle) {
 			t.Fatalf("status output missing %q:\n%s", needle, statusRaw)
 		}
@@ -366,13 +436,13 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	createCR(t, ctx, clients, prAGroup, prABeta, "stuck-app",
 		map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging", "externalRef": "hold-me"},
 		map[string]string{"appworkload.preview/hold-finalizer": "true"},
+		nil,
 	)
 	waitCRStatus(t, ctx, clients, prAGroup, prABeta, "stuck-app", "Ready", "pr-a", prAGroup, "as-pr-a-rt-team-beta-stuck-app", 60*time.Second)
 	if _, err := clients.Kube.CoreV1().ConfigMaps(prABeta).Get(ctx, "ext-stuck-app", metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected ext-stuck-app ConfigMap to exist: %v", err)
 	}
 
-	// Attempt delete with short timeout -> MUST stall on both CR and runtime NS and preserve ApplySet members.
 	cmd := exec.CommandContext(ctx, cliBin, "delete", "--id", "pr-a", "--timeout", "10s", "--json",
 		"--kubeconfig", kubeconfig, "--context", kubeContext)
 	var outBuf, errBuf bytes.Buffer
@@ -401,7 +471,6 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	if !slices.Contains(stalledRec.StallDiagnostics.RemainingManagedNamespaces, "as-pr-a-rt-team-beta-stuck-app") {
 		t.Fatalf("stall diagnostics missing remaining runtime namespace: %+v", stalledRec.StallDiagnostics.RemainingManagedNamespaces)
 	}
-	// All ApplySet members must stay intact.
 	for _, check := range []struct {
 		label string
 		fn    func() error
@@ -409,7 +478,8 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		{"PR-A Deployment", func() error { _, e := clients.Kube.AppsV1().Deployments(prASys).Get(ctx, config.OperatorDeploymentName, metav1.GetOptions{}); return e }},
 		{"PR-A Webhook", func() error { _, e := clients.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, config.PreviewWebhookConfigName("pr-a"), metav1.GetOptions{}); return e }},
 		{"PR-A ClusterRole", func() error { _, e := clients.Kube.RbacV1().ClusterRoles().Get(ctx, config.PreviewClusterRoleName("pr-a"), metav1.GetOptions{}); return e }},
-		{"PR-A CRD", func() error { _, e := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, config.PreviewCRDName(pluralName, prAGroup), metav1.GetOptions{}); return e }},
+		{"PR-A AppWorkload CRD", func() error { _, e := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, config.PreviewCRDName(pluralName, prAGroup), metav1.GetOptions{}); return e }},
+		{"PR-A AppRoute CRD", func() error { _, e := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, config.PreviewCRDName(routePlural, prAGroup), metav1.GetOptions{}); return e }},
 		{"PR-A TenantNS", func() error { _, e := clients.Kube.CoreV1().Namespaces().Get(ctx, prABeta, metav1.GetOptions{}); return e }},
 	} {
 		if err := check.fn(); err != nil {
@@ -417,7 +487,6 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		}
 	}
 
-	// Unblock finalizer and complete teardown.
 	patch := []byte(`{"metadata":{"annotations":{"appworkload.preview/hold-finalizer":null}}}`)
 	gvrA := schema.GroupVersionResource{Group: prAGroup, Version: apiVersion, Resource: pluralName}
 	if _, err := clients.Dynamic.Resource(gvrA).Namespace(prABeta).Patch(ctx, "stuck-app", types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
@@ -426,7 +495,6 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	runCmd(t, repoRoot, cliBin, "delete", "--id", "pr-a", "--timeout", "120s",
 		"--kubeconfig", kubeconfig, "--context", kubeContext)
 
-	// Assert ALL PR-A runtime NSs, tenant NSs, system NS, CRD, webhook, ClusterRole, and ApplySet parent are gone.
 	for _, ns := range []string{
 		"as-pr-a-payments-rt",
 		"as-pr-a-rt-team-beta-billing",
@@ -441,10 +509,12 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 			return e
 		}, t)
 	}
-	assertNotFound("PR-A CRD", func() error {
-		_, e := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, config.PreviewCRDName(pluralName, prAGroup), metav1.GetOptions{})
-		return e
-	}, t)
+	for _, crdName := range []string{config.PreviewCRDName(pluralName, prAGroup), config.PreviewCRDName(routePlural, prAGroup)} {
+		assertNotFound("PR-A CRD "+crdName, func() error {
+			_, e := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, crdName, metav1.GetOptions{})
+			return e
+		}, t)
+	}
 	assertNotFound("PR-A webhook", func() error {
 		_, e := clients.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, config.PreviewWebhookConfigName("pr-a"), metav1.GetOptions{})
 		return e
@@ -458,13 +528,99 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		return e
 	}, t)
 
-	// Verify main and PR-B are untouched and continue serving new CRs in team-beta!
-	assertMainCRDUnchanged(t, ctx, clients, mainCRDName, origRV, origSpecJSON)
+	assertCRDUnchanged(t, ctx, clients, mainWorkloadCRD, origWorkloadRV, origWorkloadSpec)
+	assertCRDUnchanged(t, ctx, clients, mainRouteCRD, origRouteRV, origRouteSpec)
+
+	// =========================================================================
+	// PROOF #5: Auto-selected label sharding mode (shared CRD, zero rewrite)
+	// =========================================================================
+	t.Log("=== PROOF #5: Auto-selected label sharding mode (shared CRD, main isolation, clean teardown) ===")
+	runCmd(t, repoRoot, cliBin, "apply",
+		"--id", "pr-shard", "--mode", "auto", "--base-source", srcOperator,
+		"--source", prShardSrc, "--image", prShardImg,
+		"--tenant-namespaces", "team-alpha,team-beta",
+		"--kind-cluster", kindCluster, "--controller-gen", cgBin,
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	runCmd(t, repoRoot, cliBin, "wait",
+		"--id", "pr-shard", "--timeout", "180s",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+
+	recShard, err := state.Load(ctx, clients.Kube, "pr-shard")
+	if err != nil {
+		t.Fatalf("load pr-shard record: %v", err)
+	}
+	if recShard.EffectiveMode() != config.ModeShard || recShard.TargetGroup != baseGroup {
+		t.Fatalf("expected pr-shard to auto-select shard mode with baseGroup, got mode=%s group=%s reason=%q",
+			recShard.EffectiveMode(), recShard.TargetGroup, recShard.ModeReason)
+	}
+	assertCRDUnchanged(t, ctx, clients, mainWorkloadCRD, origWorkloadRV, origWorkloadSpec)
+	assertCRDUnchanged(t, ctx, clients, mainRouteCRD, origRouteRV, origRouteSpec)
+	assertNotFound("pr-shard must not create an isolated CRD", func() error {
+		_, e := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, config.PreviewCRDName(pluralName, "pr-shard."+baseGroup), metav1.GetOptions{})
+		return e
+	}, t)
+
+	// Verify main ignores preview-id labeled CR placed in team-alpha.
+	shardLabel := map[string]string{config.LabelPreviewID: "pr-shard"}
+	createCR(t, ctx, clients, baseGroup, mainAlpha, "ignored-by-main",
+		map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging"}, nil, shardLabel)
+	time.Sleep(4 * time.Second)
+	gvrMain := schema.GroupVersionResource{Group: baseGroup, Version: apiVersion, Resource: pluralName}
+	ignoredObj, err := clients.Dynamic.Resource(gvrMain).Namespace(mainAlpha).Get(ctx, "ignored-by-main", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get ignored-by-main CR: %v", err)
+	}
+	if handledBy, _, _ := unstructured.NestedString(ignoredObj.Object, "status", "handledBy"); handledBy != "" {
+		t.Fatalf("main controller unexpectedly reconciled preview-labeled CR: handledBy=%q", handledBy)
+	}
+	if err := clients.Dynamic.Resource(gvrMain).Namespace(mainAlpha).Delete(ctx, "ignored-by-main", metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete ignored-by-main CR: %v", err)
+	}
+	waitNotFound(t, "ignored-by-main CR", 15*time.Second, func() error {
+		_, e := clients.Dynamic.Resource(gvrMain).Namespace(mainAlpha).Get(ctx, "ignored-by-main", metav1.GetOptions{})
+		return e
+	})
+
+	// Verify shard webhook rule (port 9999 denied on pr-shard, allowed on main).
+	if err := dryRunCreateCR(ctx, clients, baseGroup, mainAlpha, "main-port-9999",
+		map[string]any{"image": demoImage, "replicas": 1, "port": 9999, "tier": "staging"}, nil); err != nil {
+		t.Fatalf("expected main to allow port 9999, got: %v", err)
+	}
+	if err := dryRunCreateCR(ctx, clients, baseGroup, prShardAlpha, "shard-port-9999",
+		map[string]any{"image": demoImage, "replicas": 1, "port": 9999, "tier": "staging"}, shardLabel); err == nil || !strings.Contains(err.Error(), "PR-SHARD") {
+		t.Fatalf("expected PR-SHARD webhook to deny port 9999, got: %v", err)
+	}
+
+	// Verify shard reconciles AppWorkload + AppRoute with shared CRD and isolated runtime NS + NetPol.
+	createCR(t, ctx, clients, baseGroup, prShardAlpha, "pay",
+		map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging", "runtimeNamespace": "payments-rt"}, nil, shardLabel)
+	msg := waitCRStatus(t, ctx, clients, baseGroup, prShardAlpha, "pay", "Ready", "pr-shard", baseGroup, "as-pr-shard-payments-rt", 60*time.Second)
+	if msg != "reconciled-by-pr-shard" {
+		t.Fatalf("expected status.message=reconciled-by-pr-shard, got %q", msg)
+	}
+	assertRuntimeResourcesExist(t, ctx, clients, "as-pr-shard-payments-rt", "pay")
+	waitForStagingNetpolAndAnnotation(t, ctx, clients, "as-pr-shard-payments-rt", "pay", 60*time.Second)
+
+	createRouteCR(t, ctx, clients, baseGroup, prShardBeta, "shard-route",
+		map[string]any{"workloadName": "pay", "host": "shard.example.io", "pathPrefix": "/s", "weight": 100}, shardLabel)
+	waitRouteStatus(t, ctx, clients, baseGroup, prShardBeta, "shard-route", "pr-shard", baseGroup, "shard", 60*time.Second)
+
+	// Delete pr-shard -> must remove only shard CRs and namespaces while preserving shared CRDs & main CR!
+	runCmd(t, repoRoot, cliBin, "delete", "--id", "pr-shard", "--timeout", "120s",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	for _, ns := range []string{"as-pr-shard-payments-rt", prShardAlpha, prShardBeta, prShardSys} {
+		assertNotFound("pr-shard namespace "+ns, func() error {
+			_, e := clients.Kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+			return e
+		}, t)
+	}
+	assertCRDUnchanged(t, ctx, clients, mainWorkloadCRD, origWorkloadRV, origWorkloadSpec)
+	assertCRDUnchanged(t, ctx, clients, mainRouteCRD, origRouteRV, origRouteSpec)
 	waitCRStatus(t, ctx, clients, baseGroup, mainAlpha, "pay", "Ready", "main", baseGroup, "payments-rt", 30*time.Second)
 	waitCRStatus(t, ctx, clients, prBGroup, prBAlpha, "pay", "Ready", "pr-b", prBGroup, "as-pr-b-payments-rt", 30*time.Second)
 
-	createCR(t, ctx, clients, baseGroup, mainBeta, "main-after", map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging"}, nil)
-	createCR(t, ctx, clients, prBGroup, prBBeta, "prb-after", map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "canary"}, nil)
+	createCR(t, ctx, clients, baseGroup, mainBeta, "main-after", map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging"}, nil, nil)
+	createCR(t, ctx, clients, prBGroup, prBBeta, "prb-after", map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "canary"}, nil, nil)
 	waitCRStatus(t, ctx, clients, baseGroup, mainBeta, "main-after", "Ready", "main", baseGroup, "rt-team-beta-main-after", 60*time.Second)
 	waitCRStatus(t, ctx, clients, prBGroup, prBBeta, "prb-after", "Ready", "pr-b", prBGroup, "as-pr-b-rt-team-beta-prb-after", 60*time.Second)
 
@@ -477,6 +633,612 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 			return e
 		}, t)
 	}
+
+	// =========================================================================
+	// PROOF #6: Multi-version CRD + Conversion Webhook & backend survival on delete stall
+	// =========================================================================
+	t.Log("=== PROOF #6: Multi-version CRD + Conversion Webhook & backend survival during delete ===")
+	prConvSrc := filepath.Join(tmp, "pr-conv")
+	copyDir(t, srcOperator, prConvSrc)
+	runCmd(t, prConvSrc, "git", "apply", filepath.Join(repoRoot, "e2e", "fixtures", "pr-conv.patch"))
+
+	runCmd(t, repoRoot, cliBin, "apply",
+		"--id", "pr-conv", "--mode", "auto", "--base-source", srcOperator,
+		"--source", prConvSrc, "--image", prConvImg,
+		"--tenant-namespaces", "team-alpha,team-beta",
+		"--kind-cluster", kindCluster, "--controller-gen", cgBin,
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	runCmd(t, repoRoot, cliBin, "wait",
+		"--id", "pr-conv", "--timeout", "180s",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+
+	recConv, err := state.Load(ctx, clients.Kube, "pr-conv")
+	if err != nil {
+		t.Fatalf("load pr-conv record: %v", err)
+	}
+	if recConv.EffectiveMode() != config.ModeGroup {
+		t.Fatalf("expected pr-conv to auto-select group mode, got %s (%s)", recConv.EffectiveMode(), recConv.ModeReason)
+	}
+
+	// Verify CRD versions, storage version switch, and auto-wired conversion clientConfig.
+	convCRDName := config.PreviewCRDName(pluralName, prConvGroup)
+	convCRD, err := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, convCRDName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get pr-conv CRD: %v", err)
+	}
+	storageMap := map[string]bool{}
+	for _, v := range convCRD.Spec.Versions {
+		storageMap[v.Name] = v.Storage
+	}
+	if storageMap["v1alpha1"] || !storageMap["v1beta1"] {
+		t.Fatalf("expected v1alpha1 storage=false and v1beta1 storage=true on %s, got %v", convCRDName, storageMap)
+	}
+	if convCRD.Spec.Conversion == nil || convCRD.Spec.Conversion.Strategy != "Webhook" ||
+		convCRD.Spec.Conversion.Webhook == nil || convCRD.Spec.Conversion.Webhook.ClientConfig == nil ||
+		convCRD.Spec.Conversion.Webhook.ClientConfig.Service == nil ||
+		convCRD.Spec.Conversion.Webhook.ClientConfig.Service.Namespace != prConvSys ||
+		len(convCRD.Spec.Conversion.Webhook.ClientConfig.CABundle) == 0 {
+		t.Fatalf("unexpected conversion webhook config on %s: %+v", convCRDName, convCRD.Spec.Conversion)
+	}
+	assertCRDUnchanged(t, ctx, clients, mainWorkloadCRD, origWorkloadRV, origWorkloadSpec)
+
+	// 1) Create via v1alpha1 (port: 9090) -> GET via v1beta1 (servicePort: 9090, profile: standard).
+	createCRVer(t, ctx, clients, prConvGroup, "v1alpha1", prConvAlpha, "conv-from-v1alpha1",
+		map[string]any{"image": demoImage, "replicas": 1, "port": 9090, "tier": "staging", "runtimeNamespace": "conv-a-rt"}, nil, nil)
+	waitCRStatusVer(t, ctx, clients, prConvGroup, "v1beta1", prConvAlpha, "conv-from-v1alpha1", "Ready", "pr-conv", prConvGroup, "as-pr-conv-conv-a-rt", 60*time.Second)
+
+	gvrConvV1B1 := schema.GroupVersionResource{Group: prConvGroup, Version: "v1beta1", Resource: pluralName}
+	gvrConvV1A1 := schema.GroupVersionResource{Group: prConvGroup, Version: "v1alpha1", Resource: pluralName}
+	gotV1B1, err := clients.Dynamic.Resource(gvrConvV1B1).Namespace(prConvAlpha).Get(ctx, "conv-from-v1alpha1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get conv-from-v1alpha1 via v1beta1: %v", err)
+	}
+	sp, _, _ := unstructured.NestedInt64(gotV1B1.Object, "spec", "servicePort")
+	prof, _, _ := unstructured.NestedString(gotV1B1.Object, "spec", "profile")
+	if sp != 9090 || prof != "standard" {
+		t.Fatalf("expected converted v1beta1 spec servicePort=9090 profile=standard, got servicePort=%d profile=%q", sp, prof)
+	}
+	convSvc, err := clients.Kube.CoreV1().Services("as-pr-conv-conv-a-rt").Get(ctx, "conv-from-v1alpha1", metav1.GetOptions{})
+	if err != nil || len(convSvc.Spec.Ports) == 0 || convSvc.Spec.Ports[0].Port != 9090 {
+		t.Fatalf("expected runtime Service port 9090, got svc=%+v err=%v", convSvc, err)
+	}
+
+	// 2) Create via v1beta1 (servicePort: 8085, profile: high-availability, replicas: 2) -> GET via v1alpha1 (port: 8085).
+	createCRVer(t, ctx, clients, prConvGroup, "v1beta1", prConvBeta, "conv-from-v1beta1",
+		map[string]any{"image": demoImage, "replicas": 2, "servicePort": 8085, "tier": "staging", "profile": "high-availability", "runtimeNamespace": "conv-b-rt"}, nil, nil)
+	waitCRStatusVer(t, ctx, clients, prConvGroup, "v1beta1", prConvBeta, "conv-from-v1beta1", "Ready", "pr-conv", prConvGroup, "as-pr-conv-conv-b-rt", 60*time.Second)
+
+	gotV1A1, err := clients.Dynamic.Resource(gvrConvV1A1).Namespace(prConvBeta).Get(ctx, "conv-from-v1beta1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get conv-from-v1beta1 via v1alpha1: %v", err)
+	}
+	portV1A1, _, _ := unstructured.NestedInt64(gotV1A1.Object, "spec", "port")
+	if portV1A1 != 8085 {
+		t.Fatalf("expected converted v1alpha1 spec.port=8085, got %d", portV1A1)
+	}
+
+	// Validate v1beta1 webhook rule (high-availability requires replicas >= 2).
+	if err := dryRunCreateCRVer(ctx, clients, prConvGroup, "v1beta1", prConvBeta, "ha-bad",
+		map[string]any{"image": demoImage, "replicas": 1, "servicePort": 8080, "tier": "staging", "profile": "high-availability"}, nil); err == nil || !strings.Contains(err.Error(), "PR-CONV") {
+		t.Fatalf("expected PR-CONV webhook denial for HA with replicas=1, got: %v", err)
+	}
+
+	// 3) Prove conversion backend stays alive while delete is stalled on a CR created via v1alpha1!
+	createCRVer(t, ctx, clients, prConvGroup, "v1alpha1", prConvAlpha, "conv-stuck",
+		map[string]any{"image": demoImage, "replicas": 1, "port": 8888, "tier": "staging"},
+		map[string]string{"appworkload.preview/hold-finalizer": "true"}, nil)
+	waitCRStatusVer(t, ctx, clients, prConvGroup, "v1beta1", prConvAlpha, "conv-stuck", "Ready", "pr-conv", prConvGroup, "as-pr-conv-rt-team-alpha-conv-stuck", 60*time.Second)
+
+	convDelCmd := exec.CommandContext(ctx, cliBin, "delete", "--id", "pr-conv", "--timeout", "10s", "--json",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	var convOut, convErr bytes.Buffer
+	convDelCmd.Stdout = &convOut
+	convDelCmd.Stderr = &convErr
+	if err := convDelCmd.Run(); err == nil {
+		t.Fatalf("expected pr-conv delete to stall on conv-stuck, stdout=%s", convOut.String())
+	}
+	var convStall state.PreviewRecord
+	if err := json.Unmarshal(convOut.Bytes(), &convStall); err != nil {
+		t.Fatalf("parse stalled pr-conv delete JSON: %v (stdout=%s stderr=%s)", err, convOut.String(), convErr.String())
+	}
+	if convStall.Phase != state.PhaseDeleteStalled || convStall.StallDiagnostics == nil ||
+		!slices.Contains(convStall.StallDiagnostics.ConversionProtectedCRDs, convCRDName) {
+		t.Fatalf("expected DeleteStalled with conversionProtectedCRDs containing %s, got %+v", convCRDName, convStall)
+	}
+
+	// Live GET via NON-STORAGE version (v1alpha1) MUST still succeed during DeleteStalled!
+	stillConvertible, err := clients.Dynamic.Resource(gvrConvV1A1).Namespace(prConvAlpha).Get(ctx, "conv-stuck", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("conversion backend did not stay alive during stalled delete: %v", err)
+	}
+	if p, _, _ := unstructured.NestedInt64(stillConvertible.Object, "spec", "port"); p != 8888 {
+		t.Fatalf("expected conv-stuck v1alpha1 spec.port=8888 while stalled, got %d", p)
+	}
+	if _, err := clients.Kube.AppsV1().Deployments(prConvSys).Get(ctx, config.OperatorDeploymentName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("pr-conv Deployment was prematurely deleted while stalled: %v", err)
+	}
+	if _, err := clients.Kube.CoreV1().Secrets(prConvSys).Get(ctx, config.WebhookTLSSecretName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("pr-conv TLS Secret was prematurely deleted while stalled: %v", err)
+	}
+
+	// Unblock finalizer and complete teardown cleanly.
+	if _, err := clients.Dynamic.Resource(gvrConvV1B1).Namespace(prConvAlpha).Patch(ctx, "conv-stuck", types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		t.Fatalf("unblock conv-stuck finalizer: %v", err)
+	}
+	runCmd(t, repoRoot, cliBin, "delete", "--id", "pr-conv", "--timeout", "120s",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	for _, ns := range []string{"as-pr-conv-conv-a-rt", "as-pr-conv-conv-b-rt", "as-pr-conv-rt-team-alpha-conv-stuck", prConvAlpha, prConvBeta, prConvSys} {
+		assertNotFound("pr-conv namespace "+ns, func() error {
+			_, e := clients.Kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+			return e
+		}, t)
+	}
+	assertNotFound("pr-conv CRD "+convCRDName, func() error {
+		_, e := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, convCRDName, metav1.GetOptions{})
+		return e
+	}, t)
+	assertCRDUnchanged(t, ctx, clients, mainWorkloadCRD, origWorkloadRV, origWorkloadSpec)
+	assertCRDUnchanged(t, ctx, clients, mainRouteCRD, origRouteRV, origRouteSpec)
+
+	// =========================================================================
+	// PROOF #7: Markdown PR summary, apislice gc, and CronJob in-cluster Job run
+	// =========================================================================
+	t.Log("=== PROOF #7: status --markdown, apislice gc, and CronJob execution ===")
+	// Reuse already-loaded prShardImg with --skip-build for fast GC fixture slices.
+	for _, gid := range []string{"pr-gc-old", "pr-gc-fresh", "pr-gc-held"} {
+		runCmd(t, repoRoot, cliBin, "apply",
+			"--id", gid, "--mode", "shard", "--source", prShardSrc, "--image", prShardImg,
+			"--skip-build", "--tenant-namespaces", "team-alpha",
+			"--kubeconfig", kubeconfig, "--context", kubeContext)
+		runCmd(t, repoRoot, cliBin, "wait",
+			"--id", gid, "--timeout", "120s",
+			"--kubeconfig", kubeconfig, "--context", kubeContext)
+	}
+
+	// Verify status --markdown renders sticky marker, mode, CRDs table, and verification scope.
+	mdOut := runCmdOutput(t, repoRoot, cliBin, "status", "--id", "pr-gc-fresh", "--markdown",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	for _, needle := range []string{
+		"<!-- apislice-status:pr-gc-fresh -->",
+		"| Mode | `shard` |",
+		"| Cert Expires At |",
+		"#### CRDs",
+		"#### Verification Scope",
+	} {
+		if !strings.Contains(mdOut, needle) {
+			t.Fatalf("status --markdown missing %q:\n%s", needle, mdOut)
+		}
+	}
+
+	// Verify apislice list outputs all managed slices.
+	listMD := runCmdOutput(t, repoRoot, cliBin, "list", "--markdown",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	for _, needle := range []string{"pr-gc-old", "pr-gc-fresh", "pr-gc-held"} {
+		if !strings.Contains(listMD, needle) {
+			t.Fatalf("list --markdown missing %q:\n%s", needle, listMD)
+		}
+	}
+
+	// Backdate pr-gc-old UpdatedAt by 2 hours so it exceeds --ttl 10m.
+	backdateRecord(t, ctx, clients, "pr-gc-old", time.Now().UTC().Add(-2*time.Hour))
+
+	// Put pr-gc-held into DeleteStalled via a held CR.
+	heldLabel := map[string]string{config.LabelPreviewID: "pr-gc-held"}
+	createCR(t, ctx, clients, baseGroup, "as-pr-gc-held-team-alpha", "held-cr",
+		map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging"},
+		map[string]string{"appworkload.preview/hold-finalizer": "true"}, heldLabel)
+	waitCRStatus(t, ctx, clients, baseGroup, "as-pr-gc-held-team-alpha", "held-cr", "Ready", "pr-gc-held", baseGroup, "as-pr-gc-held-rt-team-alpha-held-cr", 60*time.Second)
+	heldDel := exec.CommandContext(ctx, cliBin, "delete", "--id", "pr-gc-held", "--timeout", "6s", "--kubeconfig", kubeconfig, "--context", kubeContext)
+	if err := heldDel.Run(); err == nil {
+		t.Fatalf("expected pr-gc-held delete to stall")
+	}
+
+	// Dry-run GC must mark pr-gc-old and pr-gc-held as would-delete, and pr-gc-fresh as skipped; also verify --metrics-file.
+	metricsPath := filepath.Join(tmp, "gc-metrics.prom")
+	dryJSON := runCmdOutput(t, repoRoot, cliBin, "gc", "--ttl", "10m", "--dry-run", "--json", "--metrics-file", metricsPath,
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	metricsRaw, err := os.ReadFile(metricsPath)
+	if err != nil || !strings.Contains(string(metricsRaw), "apislice_gc_candidates_total 2") {
+		t.Fatalf("expected Prometheus metrics file with candidates=2, err=%v content=%s", err, string(metricsRaw))
+	}
+	var dryRep kube.GCReport
+	if err := json.Unmarshal([]byte(dryJSON), &dryRep); err != nil {
+		t.Fatalf("unmarshal gc dry-run JSON: %v\n%s", err, dryJSON)
+	}
+	dryActions := map[string]kube.GCAction{}
+	for _, it := range dryRep.Items {
+		dryActions[it.PreviewID] = it.Action
+	}
+	if dryActions["pr-gc-old"] != kube.GCActionWouldDelete || dryActions["pr-gc-held"] != kube.GCActionWouldDelete || dryActions["pr-gc-fresh"] != kube.GCActionSkipped {
+		t.Fatalf("unexpected GC dry-run actions: %+v", dryActions)
+	}
+
+	// Build apislice container image and load into kind, then execute deploy/platform/gc-cronjob.yaml as a one-shot Job!
+	const apisliceImg = "example.local/apislice:e2e"
+	if err := buildAPISliceImage(ctx, repoRoot, apisliceImg, kindCluster); err != nil {
+		t.Fatalf("build apislice GC image: %v", err)
+	}
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext, "apply", "-f", "deploy/platform/gc-cronjob.yaml")
+	patchCJ := fmt.Sprintf(`{"spec":{"jobTemplate":{"spec":{"template":{"spec":{"containers":[{"name":"apislice-gc","image":%q,"args":["gc","--ttl=10m","--stalled-ttl=0s","--timeout=20s","--json"]}]}}}}}}`, apisliceImg)
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"-n", config.PlatformNamespace, "patch", "cronjob", "apislice-gc", "--type=strategic", "-p", patchCJ)
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"-n", config.PlatformNamespace, "create", "job", "gc-e2e-run", "--from=cronjob/apislice-gc")
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"-n", config.PlatformNamespace, "wait", "--for=condition=complete", "job/gc-e2e-run", "--timeout=180s")
+
+	// pr-gc-old must be reclaimed by the in-cluster CronJob Job; pr-gc-fresh and main must stay intact.
+	assertNotFound("GC reclaimed pr-gc-old record", func() error {
+		_, e := state.Load(ctx, clients.Kube, "pr-gc-old")
+		return e
+	}, t)
+	assertNotFound("GC reclaimed pr-gc-old system NS", func() error {
+		_, e := clients.Kube.CoreV1().Namespaces().Get(ctx, "as-pr-gc-old-system", metav1.GetOptions{})
+		return e
+	}, t)
+	if _, err := state.Load(ctx, clients.Kube, "pr-gc-fresh"); err != nil {
+		t.Fatalf("pr-gc-fresh should stay alive after GC: %v", err)
+	}
+	assertCRDUnchanged(t, ctx, clients, mainWorkloadCRD, origWorkloadRV, origWorkloadSpec)
+	assertCRDUnchanged(t, ctx, clients, mainRouteCRD, origRouteRV, origRouteSpec)
+
+	// Unblock pr-gc-held and confirm a subsequent GC pass reclaims it cleanly.
+	if _, err := clients.Dynamic.Resource(gvrMain).Namespace("as-pr-gc-held-team-alpha").Patch(ctx, "held-cr", types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		t.Fatalf("unblock held-cr: %v", err)
+	}
+	runCmd(t, repoRoot, cliBin, "gc", "--ttl", "10m", "--timeout", "120s", "--markdown",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	assertNotFound("GC reclaimed pr-gc-held record", func() error {
+		_, e := state.Load(ctx, clients.Kube, "pr-gc-held")
+		return e
+	}, t)
+
+	// Clean teardown of pr-gc-fresh.
+	runCmd(t, repoRoot, cliBin, "delete", "--id", "pr-gc-fresh", "--timeout", "120s",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	assertNotFound("pr-gc-fresh system NS", func() error {
+		_, e := clients.Kube.CoreV1().Namespaces().Get(ctx, "as-pr-gc-fresh-system", metav1.GetOptions{})
+		return e
+	}, t)
+
+	// =========================================================================
+	// PROOF #8: PreviewSlice CRD & apislice-operator (zero-trust CI submitter, guardrail reject, DeleteStalled auto-requeue)
+	// =========================================================================
+	t.Log("=== PROOF #8: PreviewSlice CRD & apislice-operator ===")
+	const operatorImg = "example.local/apislice-operator:e2e"
+	if err := buildAPISliceOperatorImage(ctx, repoRoot, operatorImg, kindCluster); err != nil {
+		t.Fatalf("build apislice-operator image: %v", err)
+	}
+	for _, f := range []string{
+		"deploy/operator/crd/platform.apislice.sh05.dev_previewslices.yaml",
+		"deploy/operator/manager.yaml",
+		"deploy/operator/ci-submitter-rbac.yaml",
+	} {
+		runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext, "apply", "-f", f)
+	}
+	patchOp := fmt.Sprintf(`{"spec":{"template":{"spec":{"containers":[{"name":"operator","image":%q}]}}}}`, operatorImg)
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"-n", config.PlatformNamespace, "patch", "deployment", "apislice-operator", "--type=strategic", "-p", patchOp)
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"-n", config.PlatformNamespace, "rollout", "status", "deployment/apislice-operator", "--timeout=120s")
+
+	// Verify apislice doctor reports healthy prerequisites against the live cluster.
+	doctorJSON := runCmdOutput(t, repoRoot, cliBin, "doctor",
+		"--source", srcOperator, "--controller-gen", cgBin,
+		"--kubeconfig", kubeconfig, "--context", kubeContext, "--json")
+	var doctorRep struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal([]byte(doctorJSON), &doctorRep); err != nil || !doctorRep.OK {
+		t.Fatalf("expected apislice doctor ok=true, err=%v out=%s", err, doctorJSON)
+	}
+
+	opRenderDir := filepath.Join(tmp, "op-render")
+	runCmd(t, repoRoot, cliBin, "render",
+		"--id", "pr-op", "--mode", "shard", "--source", prShardSrc, "--image", prShardImg,
+		"--tenant-namespaces", "team-alpha", "--emit-cr", "--out", opRenderDir)
+
+	ciSA := "system:serviceaccount:" + config.PlatformNamespace + ":apislice-ci-submitter"
+	// Verify low-privilege CI submitter is denied direct Namespace and CRD creation.
+	for _, args := range [][]string{
+		{"--kubeconfig", kubeconfig, "--context", kubeContext, "--as=" + ciSA, "create", "namespace", "ci-direct-denied", "--dry-run=server"},
+		{"--kubeconfig", kubeconfig, "--context", kubeContext, "--as=" + ciSA, "apply", "--dry-run=server", "-f", "deploy/operator/crd/platform.apislice.sh05.dev_previewslices.yaml"},
+	} {
+		denyCmd := exec.CommandContext(ctx, "kubectl", args...)
+		denyCmd.Dir = repoRoot
+		out, err := denyCmd.CombinedOutput()
+		if err == nil || !strings.Contains(strings.ToLower(string(out)), "forbidden") {
+			t.Fatalf("expected Forbidden for ci-submitter %v, err=%v out=%s", args, err, string(out))
+		}
+	}
+
+	// Submit valid pr-op via impersonated low-privilege CI submitter SA.
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"--as="+ciSA, "apply", "-f", filepath.Join(opRenderDir, "previewslice.yaml"))
+
+	psGVR := schema.GroupVersionResource{
+		Group:    platformv1alpha1.GroupVersion.Group,
+		Version:  platformv1alpha1.GroupVersion.Version,
+		Resource: "previewslices",
+	}
+	opReadyObj := waitPreviewSlicePhase(t, ctx, clients, psGVR, "pr-op", "Ready", 180*time.Second)
+	certExp, _, _ := unstructured.NestedString(opReadyObj.Object, "status", "certExpiresAt")
+	opSysNS, _, _ := unstructured.NestedString(opReadyObj.Object, "status", "systemNamespace")
+	if certExp == "" || opSysNS != "as-pr-op-system" {
+		t.Fatalf("unexpected Ready PreviewSlice pr-op status: certExpiresAt=%q systemNamespace=%q", certExp, opSysNS)
+	}
+
+	// Zero-trust guardrail check: tamper ClusterRole to request secrets and submit pr-evil as CI submitter.
+	rawCM, err := os.ReadFile(filepath.Join(opRenderDir, "previewslice-bundle-cm.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evilCM corev1.ConfigMap
+	if err := yaml.Unmarshal(rawCM, &evilCM); err != nil {
+		t.Fatal(err)
+	}
+	var evilCR rbacv1.ClusterRole
+	if err := yaml.Unmarshal([]byte(evilCM.Data["clusterrole.yaml"]), &evilCR); err != nil {
+		t.Fatal(err)
+	}
+	evilCR.Rules = append(evilCR.Rules, rbacv1.PolicyRule{
+		APIGroups: []string{""},
+		Resources: []string{"secrets"},
+		Verbs:     []string{"get", "list"},
+	})
+	evilCRBytes, err := yaml.Marshal(&evilCR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evilCM.Name = manifest.BundleConfigMapName("pr-evil")
+	evilCM.Labels[config.LabelPreviewID] = "pr-evil"
+	evilCM.Data["clusterrole.yaml"] = string(evilCRBytes)
+
+	rawPS, err := os.ReadFile(filepath.Join(opRenderDir, "previewslice-cr.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evilPS platformv1alpha1.PreviewSlice
+	if err := yaml.Unmarshal(rawPS, &evilPS); err != nil {
+		t.Fatal(err)
+	}
+	evilPS.Name = "pr-evil"
+	evilPS.Labels[config.LabelPreviewID] = "pr-evil"
+	evilPS.Spec.PreviewID = "pr-evil"
+	evilPS.Spec.BundleConfigMapName = evilCM.Name
+
+	evilCMYAML, _ := yaml.Marshal(&evilCM)
+	evilPSYAML, _ := yaml.Marshal(&evilPS)
+	evilPath := filepath.Join(tmp, "pr-evil.yaml")
+	evilCombined := append(append(evilCMYAML, []byte("---\n")...), evilPSYAML...)
+	if err := os.WriteFile(evilPath, evilCombined, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"--as="+ciSA, "apply", "-f", evilPath)
+
+	evilFailed := waitPreviewSlicePhase(t, ctx, clients, psGVR, "pr-evil", "Failed", 60*time.Second)
+	evilMsg, _, _ := unstructured.NestedString(evilFailed.Object, "status", "message")
+	if !strings.Contains(evilMsg, "secrets") {
+		t.Fatalf("expected pr-evil failure mentioning secrets, got %q", evilMsg)
+	}
+	assertNotFound("pr-evil system NS must not be created", func() error {
+		_, e := clients.Kube.CoreV1().Namespaces().Get(ctx, "as-pr-evil-system", metav1.GetOptions{})
+		return e
+	}, t)
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"--as="+ciSA, "-n", config.PlatformNamespace, "delete", "previewslice", "pr-evil", "--wait=false")
+	waitNotFound(t, "PreviewSlice pr-evil", 60*time.Second, func() error {
+		_, e := clients.Dynamic.Resource(psGVR).Namespace(config.PlatformNamespace).Get(ctx, "pr-evil", metav1.GetOptions{})
+		return e
+	})
+
+	// DeleteStalled + automatic operator requeue test on pr-op.
+	opLabel := map[string]string{config.LabelPreviewID: "pr-op"}
+	createCR(t, ctx, clients, baseGroup, "as-pr-op-team-alpha", "op-stuck",
+		map[string]any{"image": demoImage, "replicas": 1, "port": 8080, "tier": "staging"},
+		map[string]string{"appworkload.preview/hold-finalizer": "true"}, opLabel)
+	waitCRStatus(t, ctx, clients, baseGroup, "as-pr-op-team-alpha", "op-stuck", "Ready", "pr-op", baseGroup, "as-pr-op-rt-team-alpha-op-stuck", 60*time.Second)
+
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"--as="+ciSA, "-n", config.PlatformNamespace, "delete", "previewslice", "pr-op", "--wait=false")
+	waitPreviewSlicePhase(t, ctx, clients, psGVR, "pr-op", "DeleteStalled", 60*time.Second)
+	if _, err := clients.Kube.CoreV1().Namespaces().Get(ctx, "as-pr-op-system", metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected as-pr-op-system to remain intact during DeleteStalled: %v", err)
+	}
+
+	// Unblock hold-finalizer; operator MUST auto-requeue and remove everything without another delete command.
+	if _, err := clients.Dynamic.Resource(gvrMain).Namespace("as-pr-op-team-alpha").Patch(ctx, "op-stuck", types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+		t.Fatalf("unblock op-stuck: %v", err)
+	}
+	waitNotFound(t, "PreviewSlice pr-op", 120*time.Second, func() error {
+		_, e := clients.Dynamic.Resource(psGVR).Namespace(config.PlatformNamespace).Get(ctx, "pr-op", metav1.GetOptions{})
+		return e
+	})
+	assertNotFound("pr-op BundleConfigMap", func() error {
+		_, e := clients.Kube.CoreV1().ConfigMaps(config.PlatformNamespace).Get(ctx, manifest.BundleConfigMapName("pr-op"), metav1.GetOptions{})
+		return e
+	}, t)
+	for _, ns := range []string{"as-pr-op-system", "as-pr-op-team-alpha", "as-pr-op-rt-team-alpha-op-stuck"} {
+		assertNotFound("pr-op namespace "+ns, func() error {
+			_, e := clients.Kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+			return e
+		}, t)
+	}
+	assertCRDUnchanged(t, ctx, clients, mainWorkloadCRD, origWorkloadRV, origWorkloadSpec)
+	assertCRDUnchanged(t, ctx, clients, mainRouteCRD, origRouteRV, origRouteSpec)
+}
+
+func waitPreviewSlicePhase(t *testing.T, ctx context.Context, clients *kube.Clients, gvr schema.GroupVersionResource, name, wantPhase string, timeout time.Duration) *unstructured.Unstructured {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var last string
+	for {
+		obj, err := clients.Dynamic.Resource(gvr).Namespace(config.PlatformNamespace).Get(ctx, name, metav1.GetOptions{})
+		if err == nil {
+			phase, _, _ := unstructured.NestedString(obj.Object, "status", "phase")
+			msg, _, _ := unstructured.NestedString(obj.Object, "status", "message")
+			last = fmt.Sprintf("phase=%q msg=%q", phase, msg)
+			if phase == wantPhase {
+				return obj
+			}
+		} else {
+			last = err.Error()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for PreviewSlice %s phase=%s; last=%s", name, wantPhase, last)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+func buildAPISliceOperatorImage(ctx context.Context, repoRoot, image, kindCluster string) error {
+	arch, err := build.DetectDockerArch(ctx)
+	if err != nil {
+		return err
+	}
+	linuxBin := filepath.Join(repoRoot, "bin", "apislice-operator-linux")
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", linuxBin, "./cmd/apislice-operator")
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+arch)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("build apislice-operator linux binary: %w\n%s", err, string(out))
+	}
+	defer os.Remove(linuxBin)
+
+	tmpCtx, err := os.MkdirTemp("", "apislice-operator-img-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpCtx)
+	if err := os.MkdirAll(filepath.Join(tmpCtx, "bin"), 0o755); err != nil {
+		return err
+	}
+	binData, err := os.ReadFile(linuxBin)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(tmpCtx, "bin", "apislice-operator-"+arch), binData, 0o755); err != nil {
+		return err
+	}
+	dfData, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "operator", "Dockerfile.operator"))
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(tmpCtx, "Dockerfile"), dfData, 0o644); err != nil {
+		return err
+	}
+	dockerCmd := exec.CommandContext(ctx, "docker", "build", "--build-arg", "TARGETARCH="+arch, "-t", image, ".")
+	dockerCmd.Dir = tmpCtx
+	if out, err := dockerCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("docker build %s: %w\n%s", image, err, string(out))
+	}
+	loadCmd := exec.CommandContext(ctx, "kind", "load", "docker-image", image, "--name", kindCluster)
+	if out, err := loadCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("kind load %s: %w\n%s", image, err, string(out))
+	}
+	return nil
+}
+
+func backdateRecord(t *testing.T, ctx context.Context, clients *kube.Clients, previewID string, updatedAt time.Time) {
+	t.Helper()
+	rec, err := state.Load(ctx, clients.Kube, previewID)
+	if err != nil {
+		t.Fatalf("load %s for backdate: %v", previewID, err)
+	}
+	rec.UpdatedAt = updatedAt.UTC()
+	rec.CreatedAt = updatedAt.UTC()
+	raw, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm, err := clients.Kube.CoreV1().ConfigMaps(config.PlatformNamespace).Get(ctx, config.PreviewRecordName(previewID), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[state.RecordDataKey] = string(raw)
+	if _, err := clients.Kube.CoreV1().ConfigMaps(config.PlatformNamespace).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func buildAPISliceImage(ctx context.Context, repoRoot, image, kindCluster string) error {
+	arch, err := build.DetectDockerArch(ctx)
+	if err != nil {
+		return err
+	}
+	linuxBin := filepath.Join(repoRoot, "bin", "apislice-linux")
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", linuxBin, "./cmd/apislice")
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+arch)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("build apislice linux binary: %w\n%s", err, string(out))
+	}
+	defer os.Remove(linuxBin)
+
+	tmpCtx, err := os.MkdirTemp("", "apislice-img-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpCtx)
+	if err := os.MkdirAll(filepath.Join(tmpCtx, "bin"), 0o755); err != nil {
+		return err
+	}
+	binData, err := os.ReadFile(linuxBin)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(tmpCtx, "bin", "apislice-"+arch), binData, 0o755); err != nil {
+		return err
+	}
+	dfData, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "platform", "Dockerfile.apislice"))
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(tmpCtx, "Dockerfile"), dfData, 0o644); err != nil {
+		return err
+	}
+	dockerCmd := exec.CommandContext(ctx, "docker", "build", "--build-arg", "TARGETARCH="+arch, "-t", image, ".")
+	dockerCmd.Dir = tmpCtx
+	if out, err := dockerCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("docker build %s: %w\n%s", image, err, string(out))
+	}
+	loadCmd := exec.CommandContext(ctx, "kind", "load", "docker-image", image, "--name", kindCluster)
+	if out, err := loadCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("kind load %s: %w\n%s", image, err, string(out))
+	}
+	return nil
+}
+
+func snapshotCRD(t *testing.T, ctx context.Context, clients *kube.Clients, name string) (string, []byte) {
+	t.Helper()
+	crd, err := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get CRD %s: %v", name, err)
+	}
+	specJSON, err := json.Marshal(crd.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return crd.ResourceVersion, specJSON
+}
+
+func assertCRDUnchanged(t *testing.T, ctx context.Context, clients *kube.Clients, name, origRV string, origSpecJSON []byte) {
+	t.Helper()
+	cur, err := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get CRD %s: %v", name, err)
+	}
+	if cur.ResourceVersion != origRV {
+		t.Fatalf("CRD %s resourceVersion changed: %s -> %s", name, origRV, cur.ResourceVersion)
+	}
+	curSpecJSON, err := json.Marshal(cur.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(curSpecJSON, origSpecJSON) {
+		t.Fatalf("CRD %s spec changed!\norig=%s\ncur=%s", name, origSpecJSON, curSpecJSON)
+	}
 }
 
 func verifyControllerFencingVAPs(t *testing.T, ctx context.Context, clients *kube.Clients, prAUser string) {
@@ -488,7 +1250,6 @@ func verifyControllerFencingVAPs(t *testing.T, ctx context.Context, clients *kub
 		t.Fatalf("impersonation client: %v", err)
 	}
 
-	// Allowed: DryRun create of its own prefixed runtime namespace with required labels.
 	probeNS := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "as-pr-a-rt-probe",
@@ -503,7 +1264,6 @@ func verifyControllerFencingVAPs(t *testing.T, ctx context.Context, clients *kub
 		t.Fatalf("expected PR-A controller to be allowed to create prefixed runtime namespace, got: %v", err)
 	}
 
-	// Denied by apislice-namespace-fencing: creating non-prefixed or PR-B namespaces (without preview label so fencing itself fires).
 	for _, badName := range []string{"rogue-ns", "as-pr-b-rt-spoof"} {
 		badNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: badName}}
 		_, err := impClient.CoreV1().Namespaces().Create(ctx, badNS, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
@@ -511,7 +1271,6 @@ func verifyControllerFencingVAPs(t *testing.T, ctx context.Context, clients *kub
 			t.Fatalf("expected apislice-namespace-fencing to deny creating %s, got: %v", badName, err)
 		}
 	}
-	// Denied by apislice-routing-label-guard or fencing when spoofing preview-id label on another prefix.
 	spoofNS := probeNS.DeepCopy()
 	spoofNS.Name = "as-pr-b-rt-spoof"
 	if _, err := impClient.CoreV1().Namespaces().Create(ctx, spoofNS, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}); err == nil ||
@@ -519,7 +1278,6 @@ func verifyControllerFencingVAPs(t *testing.T, ctx context.Context, clients *kub
 		t.Fatalf("expected VAP denial when spoofing preview-id on as-pr-b-rt-spoof, got: %v", err)
 	}
 
-	// Denied by apislice-namespace-fencing: deleting main/PR-B/system/tenant namespaces.
 	for _, protected := range []string{"app-system", mainAlpha, prBSys, prASys, prAAlpha} {
 		err := impClient.CoreV1().Namespaces().Delete(ctx, protected, metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}})
 		if err == nil {
@@ -527,7 +1285,6 @@ func verifyControllerFencingVAPs(t *testing.T, ctx context.Context, clients *kub
 		}
 	}
 
-	// Denied by apislice-workload-fencing: creating Deployment in team-alpha or as-pr-b-team-alpha.
 	runAsNonRoot := true
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -608,6 +1365,36 @@ func verifyRoutingLabelVAP(t *testing.T, ctx context.Context, clients *kube.Clie
 	}
 }
 
+func verifyPlatformGCGuardVAP(t *testing.T, ctx context.Context, clients *kube.Clients, mainWorkloadCRD string) {
+	t.Helper()
+	// Ensure apislice-platform SA/RBAC exists before impersonation test.
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kubeconfig := os.Getenv("APISLICE_KUBECONFIG")
+	kubeContext := os.Getenv("APISLICE_CONTEXT")
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext, "apply", "-f", "deploy/platform/gc-cronjob.yaml")
+
+	impCfg := rest.CopyConfig(clients.Config)
+	impCfg.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:apislice-system:apislice-platform"}
+	impClients, err := kube.NewClientsFromConfig(impCfg)
+	if err != nil {
+		t.Fatalf("impersonation clients: %v", err)
+	}
+
+	for _, ns := range []string{mainAlpha, "app-system"} {
+		err := impClients.Kube.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}})
+		if err == nil || !strings.Contains(err.Error(), "apislice-platform-gc-guard") {
+			t.Fatalf("expected apislice-platform-gc-guard to deny deleting namespace %s, got: %v", ns, err)
+		}
+	}
+	err = impClients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Delete(ctx, mainWorkloadCRD, metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}})
+	if err == nil || !strings.Contains(err.Error(), "apislice-platform-gc-guard") {
+		t.Fatalf("expected apislice-platform-gc-guard to deny deleting main CRD %s, got: %v", mainWorkloadCRD, err)
+	}
+}
+
 func assertRuntimeResourcesExist(t *testing.T, ctx context.Context, clients *kube.Clients, ns, name string) {
 	t.Helper()
 	if _, err := clients.Kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err != nil {
@@ -649,29 +1436,16 @@ func buildStagingController(ctx context.Context, repoRoot, image, kindCluster st
 	return nil
 }
 
-func assertMainCRDUnchanged(t *testing.T, ctx context.Context, clients *kube.Clients, name, origRV string, origSpecJSON []byte) {
+func createCR(t *testing.T, ctx context.Context, clients *kube.Clients, group, ns, name string, spec map[string]any, annotations, labels map[string]string) {
 	t.Helper()
-	cur, err := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("get main CRD: %v", err)
-	}
-	if cur.ResourceVersion != origRV {
-		t.Fatalf("main CRD resourceVersion changed: %s -> %s", origRV, cur.ResourceVersion)
-	}
-	curSpecJSON, err := json.Marshal(cur.Spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(curSpecJSON, origSpecJSON) {
-		t.Fatalf("main CRD spec changed!\norig=%s\ncur=%s", origSpecJSON, curSpecJSON)
-	}
+	createCRVer(t, ctx, clients, group, apiVersion, ns, name, spec, annotations, labels)
 }
 
-func createCR(t *testing.T, ctx context.Context, clients *kube.Clients, group, ns, name string, spec map[string]any, annotations map[string]string) {
+func createCRVer(t *testing.T, ctx context.Context, clients *kube.Clients, group, ver, ns, name string, spec map[string]any, annotations, labels map[string]string) {
 	t.Helper()
 	obj := &unstructured.Unstructured{
 		Object: map[string]any{
-			"apiVersion": group + "/" + apiVersion,
+			"apiVersion": group + "/" + ver,
 			"kind":       kindName,
 			"metadata": map[string]any{
 				"name":      name,
@@ -683,16 +1457,45 @@ func createCR(t *testing.T, ctx context.Context, clients *kube.Clients, group, n
 	if annotations != nil {
 		obj.SetAnnotations(annotations)
 	}
-	gvr := schema.GroupVersionResource{Group: group, Version: apiVersion, Resource: pluralName}
+	if labels != nil {
+		obj.SetLabels(labels)
+	}
+	gvr := schema.GroupVersionResource{Group: group, Version: ver, Resource: pluralName}
 	if _, err := clients.Dynamic.Resource(gvr).Namespace(ns).Create(ctx, obj, metav1.CreateOptions{}); err != nil {
-		t.Fatalf("create CR %s %s/%s: %v", group, ns, name, err)
+		t.Fatalf("create CR %s/%s %s/%s: %v", group, ver, ns, name, err)
 	}
 }
 
-func dryRunCreateCR(ctx context.Context, clients *kube.Clients, group, ns, name string, spec map[string]any) error {
+func createRouteCR(t *testing.T, ctx context.Context, clients *kube.Clients, group, ns, name string, spec map[string]any, labels map[string]string) {
+	t.Helper()
 	obj := &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": group + "/" + apiVersion,
+			"kind":       routeKind,
+			"metadata": map[string]any{
+				"name":      name,
+				"namespace": ns,
+			},
+			"spec": spec,
+		},
+	}
+	if labels != nil {
+		obj.SetLabels(labels)
+	}
+	gvr := schema.GroupVersionResource{Group: group, Version: apiVersion, Resource: routePlural}
+	if _, err := clients.Dynamic.Resource(gvr).Namespace(ns).Create(ctx, obj, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create AppRoute %s %s/%s: %v", group, ns, name, err)
+	}
+}
+
+func dryRunCreateCR(ctx context.Context, clients *kube.Clients, group, ns, name string, spec map[string]any, labels map[string]string) error {
+	return dryRunCreateCRVer(ctx, clients, group, apiVersion, ns, name, spec, labels)
+}
+
+func dryRunCreateCRVer(ctx context.Context, clients *kube.Clients, group, ver, ns, name string, spec map[string]any, labels map[string]string) error {
+	obj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": group + "/" + ver,
 			"kind":       kindName,
 			"metadata": map[string]any{
 				"name":      name,
@@ -701,7 +1504,32 @@ func dryRunCreateCR(ctx context.Context, clients *kube.Clients, group, ns, name 
 			"spec": spec,
 		},
 	}
-	gvr := schema.GroupVersionResource{Group: group, Version: apiVersion, Resource: pluralName}
+	if labels != nil {
+		obj.SetLabels(labels)
+	}
+	gvr := schema.GroupVersionResource{Group: group, Version: ver, Resource: pluralName}
+	_, err := clients.Dynamic.Resource(gvr).Namespace(ns).Create(ctx, obj, metav1.CreateOptions{
+		DryRun: []string{metav1.DryRunAll},
+	})
+	return err
+}
+
+func dryRunCreateRouteCR(ctx context.Context, clients *kube.Clients, group, ns, name string, spec map[string]any, labels map[string]string) error {
+	obj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": group + "/" + apiVersion,
+			"kind":       routeKind,
+			"metadata": map[string]any{
+				"name":      name,
+				"namespace": ns,
+			},
+			"spec": spec,
+		},
+	}
+	if labels != nil {
+		obj.SetLabels(labels)
+	}
+	gvr := schema.GroupVersionResource{Group: group, Version: apiVersion, Resource: routePlural}
 	_, err := clients.Dynamic.Resource(gvr).Namespace(ns).Create(ctx, obj, metav1.CreateOptions{
 		DryRun: []string{metav1.DryRunAll},
 	})
@@ -710,7 +1538,12 @@ func dryRunCreateCR(ctx context.Context, clients *kube.Clients, group, ns, name 
 
 func waitCRStatus(t *testing.T, ctx context.Context, clients *kube.Clients, group, ns, name, wantPhase, wantHandler, wantGroup, wantRuntimeNS string, timeout time.Duration) string {
 	t.Helper()
-	gvr := schema.GroupVersionResource{Group: group, Version: apiVersion, Resource: pluralName}
+	return waitCRStatusVer(t, ctx, clients, group, apiVersion, ns, name, wantPhase, wantHandler, wantGroup, wantRuntimeNS, timeout)
+}
+
+func waitCRStatusVer(t *testing.T, ctx context.Context, clients *kube.Clients, group, ver, ns, name, wantPhase, wantHandler, wantGroup, wantRuntimeNS string, timeout time.Duration) string {
+	t.Helper()
+	gvr := schema.GroupVersionResource{Group: group, Version: ver, Resource: pluralName}
 	deadline := time.Now().Add(timeout)
 	var last string
 	for {
@@ -729,8 +1562,35 @@ func waitCRStatus(t *testing.T, ctx context.Context, clients *kube.Clients, grou
 			last = err.Error()
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for CR %s/%s (%s): want phase=%q handler=%q group=%q runtimeNS=%q; last=%s",
-				ns, name, group, wantPhase, wantHandler, wantGroup, wantRuntimeNS, last)
+			t.Fatalf("timed out waiting for CR %s/%s (%s/%s): want phase=%q handler=%q group=%q runtimeNS=%q; last=%s",
+				ns, name, group, ver, wantPhase, wantHandler, wantGroup, wantRuntimeNS, last)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+func waitRouteStatus(t *testing.T, ctx context.Context, clients *kube.Clients, group, ns, name, wantHandler, wantGroup, wantMode string, timeout time.Duration) {
+	t.Helper()
+	gvr := schema.GroupVersionResource{Group: group, Version: apiVersion, Resource: routePlural}
+	deadline := time.Now().Add(timeout)
+	var last string
+	for {
+		obj, err := clients.Dynamic.Resource(gvr).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+		if err == nil {
+			phase, _, _ := unstructured.NestedString(obj.Object, "status", "phase")
+			handler, _, _ := unstructured.NestedString(obj.Object, "status", "handledBy")
+			apiGrp, _, _ := unstructured.NestedString(obj.Object, "status", "apiGroup")
+			mode, _, _ := unstructured.NestedString(obj.Object, "status", "shardMode")
+			last = fmt.Sprintf("phase=%q handler=%q group=%q mode=%q", phase, handler, apiGrp, mode)
+			if phase == "Ready" && handler == wantHandler && apiGrp == wantGroup && mode == wantMode {
+				return
+			}
+		} else {
+			last = err.Error()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for AppRoute %s/%s (%s): want handler=%q group=%q mode=%q; last=%s",
+				ns, name, group, wantHandler, wantGroup, wantMode, last)
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
@@ -766,6 +1626,21 @@ func assertNotFound(label string, fn func() error, t *testing.T) {
 	err := fn()
 	if !apierrors.IsNotFound(err) {
 		t.Fatalf("expected %s to be NotFound, got: %v", label, err)
+	}
+}
+
+func waitNotFound(t *testing.T, label string, timeout time.Duration, fn func() error) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		err := fn()
+		if apierrors.IsNotFound(err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s to be NotFound, last err: %v", label, err)
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
 }
 

@@ -1,0 +1,897 @@
+diff --git a/api/v1alpha1/appworkload_conversion.go b/api/v1alpha1/appworkload_conversion.go
+new file mode 100644
+index 0000000..7067f74
+--- /dev/null
++++ b/api/v1alpha1/appworkload_conversion.go
+@@ -0,0 +1,77 @@
++package v1alpha1
++
++import (
++	"sigs.k8s.io/controller-runtime/pkg/conversion"
++
++	"github.com/example/app-operator/api/v1beta1"
++)
++
++const annotationProfile = "appworkload.conversion/v1beta1-profile"
++
++// ConvertTo converts v1alpha1 AppWorkload (spoke) to v1beta1 AppWorkload (hub).
++func (src *AppWorkload) ConvertTo(dstRaw conversion.Hub) error {
++	dst := dstRaw.(*v1beta1.AppWorkload)
++	dst.ObjectMeta = src.ObjectMeta
++
++	profile := "standard"
++	if src.Annotations != nil && src.Annotations[annotationProfile] != "" {
++		profile = src.Annotations[annotationProfile]
++	}
++
++	dst.Spec = v1beta1.AppWorkloadSpec{
++		Image:            src.Spec.Image,
++		Replicas:         src.Spec.Replicas,
++		ServicePort:      src.Spec.Port,
++		Tier:             src.Spec.Tier,
++		Profile:          profile,
++		RuntimeNamespace: src.Spec.RuntimeNamespace,
++		ExternalRef:      src.Spec.ExternalRef,
++	}
++	dst.Status = v1beta1.AppWorkloadStatus{
++		ObservedGeneration: src.Status.ObservedGeneration,
++		Phase:              src.Status.Phase,
++		Message:            src.Status.Message,
++		HandledBy:          src.Status.HandledBy,
++		APIGroup:           src.Status.APIGroup,
++		RuntimeNamespace:   src.Status.RuntimeNamespace,
++		DeploymentName:     src.Status.DeploymentName,
++		ServiceName:        src.Status.ServiceName,
++		QuotaName:          src.Status.QuotaName,
++	}
++	return nil
++}
++
++// ConvertFrom converts v1beta1 AppWorkload (hub) back to v1alpha1 AppWorkload (spoke).
++func (dst *AppWorkload) ConvertFrom(srcRaw conversion.Hub) error {
++	src := srcRaw.(*v1beta1.AppWorkload)
++	dst.ObjectMeta = src.ObjectMeta
++	if src.Spec.Profile != "" && src.Spec.Profile != "standard" {
++		if dst.Annotations == nil {
++			dst.Annotations = map[string]string{}
++		}
++		dst.Annotations[annotationProfile] = src.Spec.Profile
++	} else if dst.Annotations != nil {
++		delete(dst.Annotations, annotationProfile)
++	}
++
++	dst.Spec = AppWorkloadSpec{
++		Image:            src.Spec.Image,
++		Replicas:         src.Spec.Replicas,
++		Port:             src.Spec.ServicePort,
++		Tier:             src.Spec.Tier,
++		RuntimeNamespace: src.Spec.RuntimeNamespace,
++		ExternalRef:      src.Spec.ExternalRef,
++	}
++	dst.Status = AppWorkloadStatus{
++		ObservedGeneration: src.Status.ObservedGeneration,
++		Phase:              src.Status.Phase,
++		Message:            src.Status.Message,
++		HandledBy:          src.Status.HandledBy,
++		APIGroup:           src.Status.APIGroup,
++		RuntimeNamespace:   src.Status.RuntimeNamespace,
++		DeploymentName:     src.Status.DeploymentName,
++		ServiceName:        src.Status.ServiceName,
++		QuotaName:          src.Status.QuotaName,
++	}
++	return nil
++}
+diff --git a/api/v1alpha1/appworkload_conversion_test.go b/api/v1alpha1/appworkload_conversion_test.go
+new file mode 100644
+index 0000000..1b6a05e
+--- /dev/null
++++ b/api/v1alpha1/appworkload_conversion_test.go
+@@ -0,0 +1,63 @@
++package v1alpha1
++
++import (
++	"testing"
++
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
++	"sigs.k8s.io/controller-runtime/pkg/webhook/conversion"
++
++	"github.com/example/app-operator/api/v1beta1"
++)
++
++func TestAppWorkloadConversionRoundTrip(t *testing.T) {
++	replicas := int32(2)
++	src := &AppWorkload{
++		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "team-alpha"},
++		Spec: AppWorkloadSpec{
++			Image:            "example.local/demo-app:v1",
++			Replicas:         &replicas,
++			Port:             9090,
++			Tier:             "prod",
++			RuntimeNamespace: "pay-rt",
++		},
++	}
++
++	hub := &v1beta1.AppWorkload{}
++	if err := src.ConvertTo(hub); err != nil {
++		t.Fatalf("ConvertTo: %v", err)
++	}
++	if hub.Spec.ServicePort != 9090 || hub.Spec.Profile != "standard" {
++		t.Fatalf("unexpected converted hub spec: %+v", hub.Spec)
++	}
++
++	hub.Spec.Profile = "high-availability"
++	hub.Spec.ServicePort = 8085
++	back := &AppWorkload{}
++	if err := back.ConvertFrom(hub); err != nil {
++		t.Fatalf("ConvertFrom: %v", err)
++	}
++	if back.Spec.Port != 8085 || back.Annotations[annotationProfile] != "high-availability" {
++		t.Fatalf("unexpected round-trip spoke: spec=%+v ann=%v", back.Spec, back.Annotations)
++	}
++
++	rehub := &v1beta1.AppWorkload{}
++	if err := back.ConvertTo(rehub); err != nil {
++		t.Fatalf("second ConvertTo: %v", err)
++	}
++	if rehub.Spec.Profile != "high-availability" || rehub.Spec.ServicePort != 8085 {
++		t.Fatalf("unexpected second hub: %+v", rehub.Spec)
++	}
++
++	s := runtime.NewScheme()
++	if err := AddToScheme(s); err != nil {
++		t.Fatal(err)
++	}
++	if err := v1beta1.AddToScheme(s); err != nil {
++		t.Fatal(err)
++	}
++	ok, err := conversion.IsConvertible(s, &AppWorkload{})
++	if err != nil || !ok {
++		t.Fatalf("expected v1alpha1.AppWorkload to be convertible, ok=%v err=%v", ok, err)
++	}
++}
+diff --git a/api/v1beta1/appworkload_types.go b/api/v1beta1/appworkload_types.go
+new file mode 100644
+index 0000000..d468f8f
+--- /dev/null
++++ b/api/v1beta1/appworkload_types.go
+@@ -0,0 +1,88 @@
++package v1beta1
++
++import (
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++)
++
++// AppWorkloadSpec defines the desired state of AppWorkload (v1beta1 hub schema).
++type AppWorkloadSpec struct {
++	// Image is the container image to run.
++	// +kubebuilder:validation:MinLength=1
++	Image string `json:"image"`
++
++	// Replicas is the desired number of pods.
++	// +kubebuilder:default=1
++	// +kubebuilder:validation:Minimum=1
++	// +kubebuilder:validation:Maximum=10
++	Replicas *int32 `json:"replicas,omitempty"`
++
++	// ServicePort replaces v1alpha1's port field.
++	// +kubebuilder:default=8080
++	// +kubebuilder:validation:Minimum=1
++	// +kubebuilder:validation:Maximum=65535
++	ServicePort int32 `json:"servicePort,omitempty"`
++
++	// Tier specifies the workload tier.
++	// +kubebuilder:default="staging"
++	// +kubebuilder:validation:Enum=dev;staging;prod
++	Tier string `json:"tier,omitempty"`
++
++	// Profile specifies availability profile introduced in v1beta1.
++	// +kubebuilder:default="standard"
++	// +kubebuilder:validation:Enum=standard;high-availability
++	Profile string `json:"profile,omitempty"`
++
++	// RuntimeNamespace optionally names the logical runtime namespace created by the controller.
++	RuntimeNamespace string `json:"runtimeNamespace,omitempty"`
++
++	// ExternalRef is an optional identifier for a simulated external resource.
++	ExternalRef string `json:"externalRef,omitempty"`
++}
++
++// AppWorkloadStatus defines the observed state of AppWorkload.
++type AppWorkloadStatus struct {
++	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
++	Phase              string `json:"phase,omitempty"`
++	Message            string `json:"message,omitempty"`
++	HandledBy          string `json:"handledBy,omitempty"`
++	APIGroup           string `json:"apiGroup,omitempty"`
++	RuntimeNamespace   string `json:"runtimeNamespace,omitempty"`
++	DeploymentName     string `json:"deploymentName,omitempty"`
++	ServiceName        string `json:"serviceName,omitempty"`
++	QuotaName          string `json:"quotaName,omitempty"`
++}
++
++// +kubebuilder:object:root=true
++// +kubebuilder:storageversion
++// +kubebuilder:subresource:status
++// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
++// +kubebuilder:printcolumn:name="HandledBy",type=string,JSONPath=`.status.handledBy`
++// +kubebuilder:printcolumn:name="RuntimeNS",type=string,JSONPath=`.status.runtimeNamespace`
++// +kubebuilder:printcolumn:name="Profile",type=string,JSONPath=`.spec.profile`
++// +kubebuilder:printcolumn:name="Group",type=string,JSONPath=`.status.apiGroup`
++// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
++
++// AppWorkload is the Schema for the appworkloads API (v1beta1 storage/hub version).
++type AppWorkload struct {
++	metav1.TypeMeta   `json:",inline"`
++	metav1.ObjectMeta `json:"metadata,omitempty"`
++
++	Spec   AppWorkloadSpec   `json:"spec,omitempty"`
++	Status AppWorkloadStatus `json:"status,omitempty"`
++}
++
++// Hub marks v1beta1.AppWorkload as the conversion hub.
++func (*AppWorkload) Hub() {}
++
++// +kubebuilder:object:root=true
++
++// AppWorkloadList contains a list of AppWorkload.
++type AppWorkloadList struct {
++	metav1.TypeMeta `json:",inline"`
++	metav1.ListMeta `json:"metadata,omitempty"`
++	Items           []AppWorkload `json:"items"`
++}
++
++func init() {
++	SchemeBuilder.Register(&AppWorkload{}, &AppWorkloadList{})
++}
+diff --git a/api/v1beta1/groupversion_info.go b/api/v1beta1/groupversion_info.go
+new file mode 100644
+index 0000000..122db55
+--- /dev/null
++++ b/api/v1beta1/groupversion_info.go
+@@ -0,0 +1,20 @@
++// Package v1beta1 contains API Schema definitions for the workloads v1beta1 API group.
++// +kubebuilder:object:generate=true
++// +groupName=workloads.example.io
++package v1beta1
++
++import (
++	"k8s.io/apimachinery/pkg/runtime/schema"
++	"sigs.k8s.io/controller-runtime/pkg/scheme"
++)
++
++var (
++	// GroupVersion is group version used to register these objects.
++	GroupVersion = schema.GroupVersion{Group: "workloads.example.io", Version: "v1beta1"}
++
++	// SchemeBuilder is used to add go types to the GroupVersionKind scheme.
++	SchemeBuilder = &scheme.Builder{GroupVersion: GroupVersion}
++
++	// AddToScheme adds the types in this group-version to the given scheme.
++	AddToScheme = SchemeBuilder.AddToScheme
++)
+diff --git a/api/v1beta1/zz_generated.deepcopy.go b/api/v1beta1/zz_generated.deepcopy.go
+new file mode 100644
+index 0000000..4f6028f
+--- /dev/null
++++ b/api/v1beta1/zz_generated.deepcopy.go
+@@ -0,0 +1,103 @@
++//go:build !ignore_autogenerated
++
++// Code generated by controller-gen. DO NOT EDIT.
++
++package v1beta1
++
++import (
++	runtime "k8s.io/apimachinery/pkg/runtime"
++)
++
++// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
++func (in *AppWorkload) DeepCopyInto(out *AppWorkload) {
++	*out = *in
++	out.TypeMeta = in.TypeMeta
++	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
++	in.Spec.DeepCopyInto(&out.Spec)
++	out.Status = in.Status
++}
++
++// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new AppWorkload.
++func (in *AppWorkload) DeepCopy() *AppWorkload {
++	if in == nil {
++		return nil
++	}
++	out := new(AppWorkload)
++	in.DeepCopyInto(out)
++	return out
++}
++
++// DeepCopyObject is an autogenerated deepcopy function, copying the receiver, creating a new runtime.Object.
++func (in *AppWorkload) DeepCopyObject() runtime.Object {
++	if c := in.DeepCopy(); c != nil {
++		return c
++	}
++	return nil
++}
++
++// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
++func (in *AppWorkloadList) DeepCopyInto(out *AppWorkloadList) {
++	*out = *in
++	out.TypeMeta = in.TypeMeta
++	in.ListMeta.DeepCopyInto(&out.ListMeta)
++	if in.Items != nil {
++		in, out := &in.Items, &out.Items
++		*out = make([]AppWorkload, len(*in))
++		for i := range *in {
++			(*in)[i].DeepCopyInto(&(*out)[i])
++		}
++	}
++}
++
++// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new AppWorkloadList.
++func (in *AppWorkloadList) DeepCopy() *AppWorkloadList {
++	if in == nil {
++		return nil
++	}
++	out := new(AppWorkloadList)
++	in.DeepCopyInto(out)
++	return out
++}
++
++// DeepCopyObject is an autogenerated deepcopy function, copying the receiver, creating a new runtime.Object.
++func (in *AppWorkloadList) DeepCopyObject() runtime.Object {
++	if c := in.DeepCopy(); c != nil {
++		return c
++	}
++	return nil
++}
++
++// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
++func (in *AppWorkloadSpec) DeepCopyInto(out *AppWorkloadSpec) {
++	*out = *in
++	if in.Replicas != nil {
++		in, out := &in.Replicas, &out.Replicas
++		*out = new(int32)
++		**out = **in
++	}
++}
++
++// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new AppWorkloadSpec.
++func (in *AppWorkloadSpec) DeepCopy() *AppWorkloadSpec {
++	if in == nil {
++		return nil
++	}
++	out := new(AppWorkloadSpec)
++	in.DeepCopyInto(out)
++	return out
++}
++
++// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
++func (in *AppWorkloadStatus) DeepCopyInto(out *AppWorkloadStatus) {
++	*out = *in
++}
++
++// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new AppWorkloadStatus.
++func (in *AppWorkloadStatus) DeepCopy() *AppWorkloadStatus {
++	if in == nil {
++		return nil
++	}
++	out := new(AppWorkloadStatus)
++	in.DeepCopyInto(out)
++	return out
++}
+diff --git a/apislice.yaml b/apislice.yaml
+index 6ad5c6a..365d57f 100644
+--- a/apislice.yaml
++++ b/apislice.yaml
+@@ -7,12 +7,27 @@ crds:
+     plural: appworkloads
+     versions:
+       - v1alpha1
+-    storageVersion: v1alpha1
++      - v1beta1
++    storageVersion: v1beta1
++    conversion: true
+     probeSpec:
+       image: example.local/demo-app:v1
+       replicas: 1
+-      port: 8080
++      servicePort: 8080
+       tier: staging
++      profile: standard
++    versionProbeSpecs:
++      v1alpha1:
++        image: example.local/demo-app:v1
++        replicas: 1
++        port: 8080
++        tier: staging
++      v1beta1:
++        image: example.local/demo-app:v1
++        replicas: 1
++        servicePort: 8080
++        tier: staging
++        profile: standard
+   - kind: AppRoute
+     plural: approutes
+     versions:
+diff --git a/cmd/main.go b/cmd/main.go
+index 69e33fd..3e8562a 100644
+--- a/cmd/main.go
++++ b/cmd/main.go
+@@ -20,6 +20,7 @@ import (
+ 	"sigs.k8s.io/controller-runtime/pkg/webhook"
+ 
+ 	workloadsv1alpha1 "github.com/example/app-operator/api/v1alpha1"
++	workloadsv1beta1 "github.com/example/app-operator/api/v1beta1"
+ 	"github.com/example/app-operator/internal/controller"
+ 	appwebhook "github.com/example/app-operator/internal/webhook"
+ )
+@@ -29,6 +30,7 @@ var scheme = runtime.NewScheme()
+ func init() {
+ 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+ 	utilruntime.Must(workloadsv1alpha1.AddToScheme(scheme))
++	utilruntime.Must(workloadsv1beta1.AddToScheme(scheme))
+ }
+ 
+ func buildCacheSelector(previewID string) (labels.Selector, error) {
+@@ -110,7 +112,7 @@ func main() {
+ 		&corev1.ConfigMap{}:     {Label: sel},
+ 	}
+ 	if crSel != nil {
+-		byObj[&workloadsv1alpha1.AppWorkload{}] = cache.ByObject{Label: crSel}
++		byObj[&workloadsv1beta1.AppWorkload{}] = cache.ByObject{Label: crSel}
+ 		byObj[&workloadsv1alpha1.AppRoute{}] = cache.ByObject{Label: crSel}
+ 	}
+ 
+diff --git a/config/crd/bases/workloads.example.io_appworkloads.yaml b/config/crd/bases/workloads.example.io_appworkloads.yaml
+index 385befa..73b9f3d 100644
+--- a/config/crd/bases/workloads.example.io_appworkloads.yaml
++++ b/config/crd/bases/workloads.example.io_appworkloads.yaml
+@@ -118,6 +118,125 @@ spec:
+             type: object
+         type: object
+     served: true
++    storage: false
++    subresources:
++      status: {}
++  - additionalPrinterColumns:
++    - jsonPath: .status.phase
++      name: Phase
++      type: string
++    - jsonPath: .status.handledBy
++      name: HandledBy
++      type: string
++    - jsonPath: .status.runtimeNamespace
++      name: RuntimeNS
++      type: string
++    - jsonPath: .spec.profile
++      name: Profile
++      type: string
++    - jsonPath: .status.apiGroup
++      name: Group
++      type: string
++    - jsonPath: .metadata.creationTimestamp
++      name: Age
++      type: date
++    name: v1beta1
++    schema:
++      openAPIV3Schema:
++        description: AppWorkload is the Schema for the appworkloads API (v1beta1 storage/hub
++          version).
++        properties:
++          apiVersion:
++            description: |-
++              APIVersion defines the versioned schema of this representation of an object.
++              Servers should convert recognized schemas to the latest internal value, and
++              may reject unrecognized values.
++              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
++            type: string
++          kind:
++            description: |-
++              Kind is a string value representing the REST resource this object represents.
++              Servers may infer this from the endpoint the client submits requests to.
++              Cannot be updated.
++              In CamelCase.
++              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
++            type: string
++          metadata:
++            type: object
++          spec:
++            description: AppWorkloadSpec defines the desired state of AppWorkload
++              (v1beta1 hub schema).
++            properties:
++              externalRef:
++                description: ExternalRef is an optional identifier for a simulated
++                  external resource.
++                type: string
++              image:
++                description: Image is the container image to run.
++                minLength: 1
++                type: string
++              profile:
++                default: standard
++                description: Profile specifies availability profile introduced in
++                  v1beta1.
++                enum:
++                - standard
++                - high-availability
++                type: string
++              replicas:
++                default: 1
++                description: Replicas is the desired number of pods.
++                format: int32
++                maximum: 10
++                minimum: 1
++                type: integer
++              runtimeNamespace:
++                description: RuntimeNamespace optionally names the logical runtime
++                  namespace created by the controller.
++                type: string
++              servicePort:
++                default: 8080
++                description: ServicePort replaces v1alpha1's port field.
++                format: int32
++                maximum: 65535
++                minimum: 1
++                type: integer
++              tier:
++                default: staging
++                description: Tier specifies the workload tier.
++                enum:
++                - dev
++                - staging
++                - prod
++                type: string
++            required:
++            - image
++            type: object
++          status:
++            description: AppWorkloadStatus defines the observed state of AppWorkload.
++            properties:
++              apiGroup:
++                type: string
++              deploymentName:
++                type: string
++              handledBy:
++                type: string
++              message:
++                type: string
++              observedGeneration:
++                format: int64
++                type: integer
++              phase:
++                type: string
++              quotaName:
++                type: string
++              runtimeNamespace:
++                type: string
++              serviceName:
++                type: string
++            type: object
++        type: object
++    served: true
+     storage: true
+     subresources:
+       status: {}
+diff --git a/config/crd/kustomization.yaml b/config/crd/kustomization.yaml
+index 58e1acc..68329d6 100644
+--- a/config/crd/kustomization.yaml
++++ b/config/crd/kustomization.yaml
+@@ -3,3 +3,5 @@ kind: Kustomization
+ resources:
+   - bases/workloads.example.io_appworkloads.yaml
+   - bases/workloads.example.io_approutes.yaml
++patches:
++  - path: patches/webhook_in_appworkloads.yaml
+diff --git a/config/crd/patches/webhook_in_appworkloads.yaml b/config/crd/patches/webhook_in_appworkloads.yaml
+new file mode 100644
+index 0000000..d2958f7
+--- /dev/null
++++ b/config/crd/patches/webhook_in_appworkloads.yaml
+@@ -0,0 +1,15 @@
++apiVersion: apiextensions.k8s.io/v1
++kind: CustomResourceDefinition
++metadata:
++  name: appworkloads.workloads.example.io
++spec:
++  conversion:
++    strategy: Webhook
++    webhook:
++      conversionReviewVersions:
++        - v1
++      clientConfig:
++        service:
++          namespace: system
++          name: webhook-service
++          path: /convert
+diff --git a/config/samples/valid_v1beta1_appworkload.yaml b/config/samples/valid_v1beta1_appworkload.yaml
+new file mode 100644
+index 0000000..7e08615
+--- /dev/null
++++ b/config/samples/valid_v1beta1_appworkload.yaml
+@@ -0,0 +1,12 @@
++apiVersion: workloads.example.io/v1beta1
++kind: AppWorkload
++metadata:
++  name: sample-app-v1beta1
++spec:
++  image: example.local/demo-app:v1
++  replicas: 2
++  servicePort: 8080
++  tier: staging
++  profile: high-availability
++  runtimeNamespace: sample-rt-v1beta1
++  externalRef: sample-ext
+diff --git a/config/webhook/manifests.yaml b/config/webhook/manifests.yaml
+index 9dbd50d..890cf37 100644
+--- a/config/webhook/manifests.yaml
++++ b/config/webhook/manifests.yaml
+@@ -24,6 +24,26 @@ webhooks:
+     resources:
+     - approutes
+   sideEffects: None
++- admissionReviewVersions:
++  - v1
++  clientConfig:
++    service:
++      name: webhook-service
++      namespace: system
++      path: /validate-workloads-example-io-v1beta1-appworkload
++  failurePolicy: Fail
++  name: vappworkload-v1beta1.workloads.example.io
++  rules:
++  - apiGroups:
++    - workloads.example.io
++    apiVersions:
++    - v1beta1
++    operations:
++    - CREATE
++    - UPDATE
++    resources:
++    - appworkloads
++  sideEffects: None
+ - admissionReviewVersions:
+   - v1
+   clientConfig:
+diff --git a/internal/controller/appworkload_controller.go b/internal/controller/appworkload_controller.go
+index 0a40f32..2da4014 100644
+--- a/internal/controller/appworkload_controller.go
++++ b/internal/controller/appworkload_controller.go
+@@ -22,7 +22,7 @@ import (
+ 	"sigs.k8s.io/controller-runtime/pkg/log"
+ 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+ 
+-	workloadsv1alpha1 "github.com/example/app-operator/api/v1alpha1"
++	workloadsv1beta1 "github.com/example/app-operator/api/v1beta1"
+ )
+ 
+ const (
+@@ -50,7 +50,7 @@ const (
+ 
+ // FinalizerName returns the group-scoped finalizer string so main and previews never collide.
+ func FinalizerName() string {
+-	return "appworkload." + workloadsv1alpha1.GroupVersion.Group + "/finalizer"
++	return "appworkload." + workloadsv1beta1.GroupVersion.Group + "/finalizer"
+ }
+ 
+ // ExternalConfigMapName returns the name of the simulated external resource ConfigMap.
+@@ -70,7 +70,7 @@ type AppWorkloadReconciler struct {
+ }
+ 
+ // TargetRuntimeNamespace computes the concrete runtime Namespace name for cr.
+-func (r *AppWorkloadReconciler) TargetRuntimeNamespace(cr *workloadsv1alpha1.AppWorkload) string {
++func (r *AppWorkloadReconciler) TargetRuntimeNamespace(cr *workloadsv1beta1.AppWorkload) string {
+ 	var base string
+ 	if cr.Spec.RuntimeNamespace != "" {
+ 		base = cr.Spec.RuntimeNamespace
+@@ -81,14 +81,14 @@ func (r *AppWorkloadReconciler) TargetRuntimeNamespace(cr *workloadsv1alpha1.App
+ 	return r.ManagedNamespacePrefix + base
+ }
+ 
+-func (r *AppWorkloadReconciler) ownerLabels(cr *workloadsv1alpha1.AppWorkload) map[string]string {
++func (r *AppWorkloadReconciler) ownerLabels(cr *workloadsv1beta1.AppWorkload) map[string]string {
+ 	labels := map[string]string{
+ 		"app.kubernetes.io/name":     cr.Name,
+ 		LabelManagedBy:               "app-operator",
+ 		"staging.example.io/handler": r.HandlerID,
+ 		LabelOwnerCRNamespace:        cr.Namespace,
+ 		LabelOwnerCRName:             cr.Name,
+-		LabelOwnerGroup:              workloadsv1alpha1.GroupVersion.Group,
++		LabelOwnerGroup:              workloadsv1beta1.GroupVersion.Group,
+ 	}
+ 	if r.PreviewID != "" {
+ 		labels[LabelPreviewID] = r.PreviewID
+@@ -107,7 +107,7 @@ func (r *AppWorkloadReconciler) ownerLabels(cr *workloadsv1alpha1.AppWorkload) m
+ func (r *AppWorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+ 	logger := log.FromContext(ctx)
+ 
+-	var cr workloadsv1alpha1.AppWorkload
++	var cr workloadsv1beta1.AppWorkload
+ 	if err := r.Get(ctx, req.NamespacedName, &cr); err != nil {
+ 		return ctrl.Result{}, client.IgnoreNotFound(err)
+ 	}
+@@ -126,7 +126,7 @@ func (r *AppWorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request)
+ 				cr.Status.Phase = "Terminating"
+ 				cr.Status.Message = fmt.Sprintf("cleanup blocked by annotation %s=true", HoldFinalizerAnnotation)
+ 				cr.Status.HandledBy = r.HandlerID
+-				cr.Status.APIGroup = workloadsv1alpha1.GroupVersion.Group
++				cr.Status.APIGroup = workloadsv1beta1.GroupVersion.Group
+ 				cr.Status.RuntimeNamespace = runtimeNS
+ 				if err := r.Status().Update(ctx, &cr); err != nil {
+ 					return ctrl.Result{}, err
+@@ -156,7 +156,7 @@ func (r *AppWorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request)
+ 				cr.Status.Phase = "Terminating"
+ 				cr.Status.Message = fmt.Sprintf("waiting for managed namespace %s deletion", runtimeNS)
+ 				cr.Status.HandledBy = r.HandlerID
+-				cr.Status.APIGroup = workloadsv1alpha1.GroupVersion.Group
++				cr.Status.APIGroup = workloadsv1beta1.GroupVersion.Group
+ 				cr.Status.RuntimeNamespace = runtimeNS
+ 				if statusErr := r.Status().Update(ctx, &cr); statusErr != nil {
+ 					return ctrl.Result{}, statusErr
+@@ -208,7 +208,7 @@ func (r *AppWorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request)
+ 			cr.Status.Phase = "PolicyBlocked"
+ 			cr.Status.Message = err.Error()
+ 			cr.Status.HandledBy = r.HandlerID
+-			cr.Status.APIGroup = workloadsv1alpha1.GroupVersion.Group
++			cr.Status.APIGroup = workloadsv1beta1.GroupVersion.Group
+ 			cr.Status.RuntimeNamespace = runtimeNS
+ 			cr.Status.QuotaName = WorkloadQuotaName
+ 			if statusErr := r.Status().Update(ctx, &cr); statusErr != nil {
+@@ -227,7 +227,7 @@ func (r *AppWorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request)
+ 	cr.Status.Phase = "Ready"
+ 	cr.Status.Message = "reconciled"
+ 	cr.Status.HandledBy = r.HandlerID
+-	cr.Status.APIGroup = workloadsv1alpha1.GroupVersion.Group
++	cr.Status.APIGroup = workloadsv1beta1.GroupVersion.Group
+ 	cr.Status.RuntimeNamespace = runtimeNS
+ 	cr.Status.DeploymentName = cr.Name
+ 	cr.Status.ServiceName = cr.Name
+@@ -238,7 +238,7 @@ func (r *AppWorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request)
+ 	return ctrl.Result{}, nil
+ }
+ 
+-func (r *AppWorkloadReconciler) reconcileExternalConfigMap(ctx context.Context, cr *workloadsv1alpha1.AppWorkload) error {
++func (r *AppWorkloadReconciler) reconcileExternalConfigMap(ctx context.Context, cr *workloadsv1beta1.AppWorkload) error {
+ 	cm := &corev1.ConfigMap{
+ 		ObjectMeta: metav1.ObjectMeta{
+ 			Name:      ExternalConfigMapName(cr.Name),
+@@ -250,7 +250,7 @@ func (r *AppWorkloadReconciler) reconcileExternalConfigMap(ctx context.Context,
+ 		cm.Data = map[string]string{
+ 			"owner":       cr.Name,
+ 			"ownerNS":     cr.Namespace,
+-			"apiGroup":    workloadsv1alpha1.GroupVersion.Group,
++			"apiGroup":    workloadsv1beta1.GroupVersion.Group,
+ 			"handler":     r.HandlerID,
+ 			"externalRef": cr.Spec.ExternalRef,
+ 		}
+@@ -260,7 +260,7 @@ func (r *AppWorkloadReconciler) reconcileExternalConfigMap(ctx context.Context,
+ 	return err
+ }
+ 
+-func (r *AppWorkloadReconciler) reconcileRuntimeNamespace(ctx context.Context, cr *workloadsv1alpha1.AppWorkload, runtimeNS string) (bool, error) {
++func (r *AppWorkloadReconciler) reconcileRuntimeNamespace(ctx context.Context, cr *workloadsv1beta1.AppWorkload, runtimeNS string) (bool, error) {
+ 	createdBy := "main-controller"
+ 	if r.PreviewID != "" {
+ 		createdBy = "preview-controller"
+@@ -309,7 +309,7 @@ func (r *AppWorkloadReconciler) reconcileRuntimeNamespace(ctx context.Context, c
+ 	return false, nil
+ }
+ 
+-func (r *AppWorkloadReconciler) reconcileResourceQuota(ctx context.Context, cr *workloadsv1alpha1.AppWorkload, runtimeNS string) error {
++func (r *AppWorkloadReconciler) reconcileResourceQuota(ctx context.Context, cr *workloadsv1beta1.AppWorkload, runtimeNS string) error {
+ 	rq := &corev1.ResourceQuota{
+ 		ObjectMeta: metav1.ObjectMeta{
+ 			Name:      WorkloadQuotaName,
+@@ -326,12 +326,12 @@ func (r *AppWorkloadReconciler) reconcileResourceQuota(ctx context.Context, cr *
+ 	return err
+ }
+ 
+-func (r *AppWorkloadReconciler) reconcileDeployment(ctx context.Context, cr *workloadsv1alpha1.AppWorkload, runtimeNS string) error {
++func (r *AppWorkloadReconciler) reconcileDeployment(ctx context.Context, cr *workloadsv1beta1.AppWorkload, runtimeNS string) error {
+ 	replicas := int32(1)
+ 	if cr.Spec.Replicas != nil {
+ 		replicas = *cr.Spec.Replicas
+ 	}
+-	port := cr.Spec.Port
++	port := cr.Spec.ServicePort
+ 	if port == 0 {
+ 		port = 8080
+ 	}
+@@ -388,8 +388,8 @@ func (r *AppWorkloadReconciler) reconcileDeployment(ctx context.Context, cr *wor
+ 	return err
+ }
+ 
+-func (r *AppWorkloadReconciler) reconcileService(ctx context.Context, cr *workloadsv1alpha1.AppWorkload, runtimeNS string) error {
+-	port := cr.Spec.Port
++func (r *AppWorkloadReconciler) reconcileService(ctx context.Context, cr *workloadsv1beta1.AppWorkload, runtimeNS string) error {
++	port := cr.Spec.ServicePort
+ 	if port == 0 {
+ 		port = 8080
+ 	}
+@@ -436,7 +436,7 @@ func (r *AppWorkloadReconciler) mapOwnerLabels(_ context.Context, obj client.Obj
+ 	if labels == nil {
+ 		return nil
+ 	}
+-	if labels[LabelOwnerGroup] != workloadsv1alpha1.GroupVersion.Group {
++	if labels[LabelOwnerGroup] != workloadsv1beta1.GroupVersion.Group {
+ 		return nil
+ 	}
+ 	if r.PreviewID == "" {
+@@ -461,7 +461,7 @@ func (r *AppWorkloadReconciler) mapOwnerLabels(_ context.Context, obj client.Obj
+ func (r *AppWorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
+ 	mapper := handler.EnqueueRequestsFromMapFunc(r.mapOwnerLabels)
+ 	return ctrl.NewControllerManagedBy(mgr).
+-		For(&workloadsv1alpha1.AppWorkload{}).
++		For(&workloadsv1beta1.AppWorkload{}).
+ 		Watches(&corev1.Namespace{}, mapper).
+ 		Watches(&appsv1.Deployment{}, mapper).
+ 		Watches(&corev1.Service{}, mapper).
+diff --git a/internal/webhook/appworkload_webhook.go b/internal/webhook/appworkload_webhook.go
+index 523a396..48f479a 100644
+--- a/internal/webhook/appworkload_webhook.go
++++ b/internal/webhook/appworkload_webhook.go
+@@ -9,11 +9,13 @@ import (
+ 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+ 
+ 	workloadsv1alpha1 "github.com/example/app-operator/api/v1alpha1"
++	workloadsv1beta1 "github.com/example/app-operator/api/v1beta1"
+ )
+ 
+ // +kubebuilder:webhook:path=/validate-workloads-example-io-v1alpha1-appworkload,mutating=false,failurePolicy=fail,sideEffects=None,groups=workloads.example.io,resources=appworkloads,verbs=create;update,versions=v1alpha1,name=vappworkload.workloads.example.io,admissionReviewVersions=v1
++// +kubebuilder:webhook:path=/validate-workloads-example-io-v1beta1-appworkload,mutating=false,failurePolicy=fail,sideEffects=None,groups=workloads.example.io,resources=appworkloads,verbs=create;update,versions=v1beta1,name=vappworkload-v1beta1.workloads.example.io,admissionReviewVersions=v1
+ 
+-// AppWorkloadValidator validates AppWorkload create and update requests.
++// AppWorkloadValidator validates v1alpha1 AppWorkload create and update requests.
+ type AppWorkloadValidator struct {
+ 	HandlerID string
+ }
+@@ -42,8 +44,49 @@ func (v *AppWorkloadValidator) ValidateDelete(_ context.Context, _ *workloadsv1a
+ 	return nil, nil
+ }
+ 
+-// SetupWebhookWithManager registers the AppWorkload validating webhook with the Manager.
++// AppWorkloadV1Beta1Validator validates v1beta1 AppWorkload create and update requests.
++type AppWorkloadV1Beta1Validator struct {
++	HandlerID string
++}
++
++var _ admission.Validator[*workloadsv1beta1.AppWorkload] = (*AppWorkloadV1Beta1Validator)(nil)
++
++func (v *AppWorkloadV1Beta1Validator) validate(obj *workloadsv1beta1.AppWorkload) (admission.Warnings, error) {
++	if strings.TrimSpace(obj.Spec.Image) == "" {
++		return nil, fmt.Errorf("[handler=%s group=%s] spec.image must not be empty", v.HandlerID, workloadsv1beta1.GroupVersion.Group)
++	}
++	if obj.Spec.ServicePort == 22 {
++		return nil, fmt.Errorf("[handler=%s group=%s] servicePort 22 is forbidden", v.HandlerID, workloadsv1beta1.GroupVersion.Group)
++	}
++	replicas := int32(1)
++	if obj.Spec.Replicas != nil {
++		replicas = *obj.Spec.Replicas
++	}
++	if obj.Spec.Profile == "high-availability" && replicas < 2 {
++		return nil, fmt.Errorf("[handler=%s group=%s] high-availability profile requires replicas >= 2 in PR-CONV", v.HandlerID, workloadsv1beta1.GroupVersion.Group)
++	}
++	return nil, nil
++}
++
++func (v *AppWorkloadV1Beta1Validator) ValidateCreate(_ context.Context, obj *workloadsv1beta1.AppWorkload) (admission.Warnings, error) {
++	return v.validate(obj)
++}
++
++func (v *AppWorkloadV1Beta1Validator) ValidateUpdate(_ context.Context, _, newObj *workloadsv1beta1.AppWorkload) (admission.Warnings, error) {
++	return v.validate(newObj)
++}
++
++func (v *AppWorkloadV1Beta1Validator) ValidateDelete(_ context.Context, _ *workloadsv1beta1.AppWorkload) (admission.Warnings, error) {
++	return nil, nil
++}
++
++// SetupWebhookWithManager registers both v1beta1 (hub/conversion) and v1alpha1 (spoke) AppWorkload webhooks.
+ func SetupWebhookWithManager(mgr ctrl.Manager, handlerID string) error {
++	if err := ctrl.NewWebhookManagedBy(mgr, &workloadsv1beta1.AppWorkload{}).
++		WithValidator(&AppWorkloadV1Beta1Validator{HandlerID: handlerID}).
++		Complete(); err != nil {
++		return err
++	}
+ 	return ctrl.NewWebhookManagedBy(mgr, &workloadsv1alpha1.AppWorkload{}).
+ 		WithValidator(&AppWorkloadValidator{HandlerID: handlerID}).
+ 		Complete()

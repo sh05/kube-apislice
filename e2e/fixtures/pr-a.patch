@@ -21,3 +21,15 @@
  	return nil, nil
  }
  
+--- a/internal/webhook/approute_webhook.go
++++ b/internal/webhook/approute_webhook.go
+@@ -27,6 +27,9 @@
+ 	if obj.Spec.PathPrefix != "" && !strings.HasPrefix(obj.Spec.PathPrefix, "/") {
+ 		return nil, fmt.Errorf("[handler=%s group=%s] spec.pathPrefix must start with /", v.HandlerID, workloadsv1alpha1.GroupVersion.Group)
+ 	}
++	if obj.Spec.Weight > 50 {
++		return nil, fmt.Errorf("[handler=%s group=%s] route weight > 50 is forbidden in PR-A", v.HandlerID, workloadsv1alpha1.GroupVersion.Group)
++	}
+ 	return nil, nil
+ }
+ 
