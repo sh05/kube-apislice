@@ -6,7 +6,7 @@ metadata:
   labels:
     {{- include "kube-apislice.labels" . | nindent 4 }}
 {{- end }}
-{{- if or .Values.operator.enabled .Values.gcCronJob.enabled }}
+{{- if and .Values.serviceAccount.create (or .Values.operator.enabled .Values.gcCronJob.enabled) }}
 ---
 apiVersion: v1
 kind: ServiceAccount

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -902,23 +903,23 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	}, t)
 
 	// =========================================================================
-	// PROOF #8: PreviewSlice CRD & apislice-operator (zero-trust CI submitter, guardrail reject, DeleteStalled auto-requeue)
+	// PROOF #8: PreviewSlice CRD & apislice-operator via Helm Chart (zero-trust CI submitter, guardrail reject, live /metrics, DeleteStalled auto-requeue)
 	// =========================================================================
-	t.Log("=== PROOF #8: PreviewSlice CRD & apislice-operator ===")
+	t.Log("=== PROOF #8: PreviewSlice CRD & apislice-operator (Helm Chart + live /metrics) ===")
 	const operatorImg = "example.local/apislice-operator:e2e"
 	if err := buildAPISliceOperatorImage(ctx, repoRoot, operatorImg, kindCluster); err != nil {
 		t.Fatalf("build apislice-operator image: %v", err)
 	}
-	for _, f := range []string{
-		"deploy/operator/crd/platform.apislice.sh05.dev_previewslices.yaml",
-		"deploy/operator/manager.yaml",
-		"deploy/operator/ci-submitter-rbac.yaml",
-	} {
-		runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext, "apply", "-f", f)
-	}
-	patchOp := fmt.Sprintf(`{"spec":{"template":{"spec":{"containers":[{"name":"operator","image":%q}]}}}}`, operatorImg)
-	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
-		"-n", config.PlatformNamespace, "patch", "deployment", "apislice-operator", "--type=strategic", "-p", patchOp)
+	runCmd(t, repoRoot, "helm", "upgrade", "--install", "kube-apislice", "charts/kube-apislice",
+		"--kubeconfig", kubeconfig, "--kube-context", kubeContext,
+		"--namespace", config.PlatformNamespace,
+		"--set", "createNamespace=false",
+		"--set", "serviceAccount.create=false",
+		"--set", "vaps.enabled=false",
+		"--set", "gcCronJob.enabled=false",
+		"--set", "operator.image.repository=example.local/apislice-operator",
+		"--set", "operator.image.tag=e2e",
+		"--wait", "--timeout", "120s")
 	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
 		"-n", config.PlatformNamespace, "rollout", "status", "deployment/apislice-operator", "--timeout=120s")
 
@@ -1026,6 +1027,36 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		_, e := clients.Kube.CoreV1().Namespaces().Get(ctx, "as-pr-evil-system", metav1.GetOptions{})
 		return e
 	}, t)
+
+	// Scrape live Prometheus metrics via Kubernetes API server service proxy while pr-op is Ready and pr-evil was rejected.
+	metricsOut := runCmdOutput(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"get", "--raw", "/api/v1/namespaces/apislice-system/services/http:apislice-operator-metrics:8080/proxy/metrics")
+	for _, want := range []string{
+		`apislice_operator_reconcile_total{result="ready"}`,
+		`apislice_operator_reconcile_total{result="guardrail_rejected"}`,
+		`apislice_operator_slice_phase{mode="shard",phase="Ready",preview_id="pr-op"} 1`,
+		`apislice_operator_cert_expiry_timestamp_seconds{preview_id="pr-op"} `,
+	} {
+		if !strings.Contains(metricsOut, want) {
+			t.Fatalf("live operator /metrics missing %q", want)
+		}
+	}
+	foundRejections := false
+	for _, line := range strings.Split(metricsOut, "\n") {
+		if strings.HasPrefix(line, "apislice_operator_guardrail_rejections_total ") {
+			valStr := strings.TrimSpace(strings.TrimPrefix(line, "apislice_operator_guardrail_rejections_total "))
+			val, parseErr := strconv.ParseFloat(valStr, 64)
+			if parseErr != nil || val < 1 {
+				t.Fatalf("expected apislice_operator_guardrail_rejections_total >= 1, got line=%q err=%v", line, parseErr)
+			}
+			foundRejections = true
+			break
+		}
+	}
+	if !foundRejections {
+		t.Fatal("live operator /metrics missing apislice_operator_guardrail_rejections_total")
+	}
+
 	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
 		"--as="+ciSA, "-n", config.PlatformNamespace, "delete", "previewslice", "pr-evil", "--wait=false")
 	waitNotFound(t, "PreviewSlice pr-evil", 60*time.Second, func() error {

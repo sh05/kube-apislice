@@ -26,6 +26,9 @@ jobs:
         with:
           go-version: "1.27"
 
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
       - name: Setup QEMU
         uses: docker/setup-qemu-action@v3
 
@@ -39,7 +42,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build release binaries and checksums
+      - name: Build release binaries and tarballs
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -49,7 +52,24 @@ jobs:
             CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "dist/apislice-operator-linux-${arch}" ./cmd/apislice-operator
             CGO_ENABLED=0 GOOS=darwin GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "dist/apislice-darwin-${arch}" ./cmd/apislice
           done
-          (cd dist && sha256sum apislice-* > checksums.txt)
+          for os in linux darwin; do
+            for arch in amd64 arm64; do
+              stage=".pkg-${os}-${arch}"
+              mkdir -p "${stage}"
+              cp "dist/apislice-${os}-${arch}" "${stage}/apislice"
+              cp LICENSE "${stage}/LICENSE"
+              tar -czf "dist/apislice-${GITHUB_REF_NAME}-${os}-${arch}.tar.gz" -C "${stage}" apislice LICENSE
+              rm -rf "${stage}"
+            done
+          done
+
+      - name: Package Helm chart and generate checksums
+        run: |
+          set -euo pipefail
+          CHART_VER="${GITHUB_REF_NAME#v}"
+          helm lint charts/kube-apislice
+          helm package charts/kube-apislice --version "${CHART_VER}" --app-version "${CHART_VER}" -d dist
+          (cd dist && sha256sum apislice-* kube-apislice-*.tgz > checksums.txt)
 
       - name: Prepare image build contexts
         run: |
@@ -124,10 +144,22 @@ jobs:
             ghcr.io/${{ github.repository }}-operator:${{ github.ref_name }}
             ghcr.io/${{ github.repository }}-operator:latest
 
+      - name: Push Helm chart to GHCR OCI
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          helm push dist/kube-apislice-*.tgz "oci://ghcr.io/${REPO_LOWER}/charts"
+
       - name: Attest release binaries
         uses: actions/attest@v4
         with:
           subject-path: "dist/apislice-*"
+
+      - name: Attest Helm chart archive
+        uses: actions/attest@v4
+        with:
+          subject-path: "dist/kube-apislice-*.tgz"
 
       - name: Attest apislice container image
         uses: actions/attest@v4

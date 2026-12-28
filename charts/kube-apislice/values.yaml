@@ -1,6 +1,9 @@
 namespace: apislice-system
 createNamespace: true
 
+serviceAccount:
+  create: true
+
 vaps:
   enabled: true
 
