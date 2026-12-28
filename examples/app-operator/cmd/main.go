@@ -49,10 +49,28 @@ func buildCacheSelector(previewID string) (labels.Selector, error) {
 	return sel.Add(*managedReq, *notPreviewReq), nil
 }
 
+func buildCRCacheSelector(previewID string, shardMode bool) (labels.Selector, error) {
+	if previewID == "" {
+		sel := labels.NewSelector()
+		notPreviewReq, err := labels.NewRequirement(controller.LabelPreviewID, selection.DoesNotExist, nil)
+		if err != nil {
+			return nil, err
+		}
+		return sel.Add(*notPreviewReq), nil
+	}
+	if shardMode {
+		return labels.SelectorFromSet(labels.Set{
+			controller.LabelPreviewID: previewID,
+		}), nil
+	}
+	return nil, nil
+}
+
 func main() {
 	var (
 		handlerID              string
 		previewID              string
+		shardMode              bool
 		managedNamespacePrefix string
 		metricsBindAddress     string
 		healthProbeBindAddr    string
@@ -61,6 +79,7 @@ func main() {
 	)
 	flag.StringVar(&handlerID, "handler-id", "main", "Identifier reported in status and webhook error messages.")
 	flag.StringVar(&previewID, "preview-id", "", "If set, scopes managed resource cache and owner labels to this apislice preview.")
+	flag.BoolVar(&shardMode, "shard-mode", false, "If true, shares the base CRD and reconciles only CRs labeled with apislice.sh05.dev/preview-id=<preview-id>.")
 	flag.StringVar(&managedNamespacePrefix, "managed-namespace-prefix", "", "Prefix prepended to controller-created runtime namespaces.")
 	flag.StringVar(&metricsBindAddress, "metrics-bind-address", "0", "Address for metrics endpoint (0 disables).")
 	flag.StringVar(&healthProbeBindAddr, "health-probe-bind-address", ":8081", "Address for health and readiness probes.")
@@ -78,12 +97,21 @@ func main() {
 		setupLog.Error(err, "unable to build cache selector")
 		os.Exit(1)
 	}
+	crSel, err := buildCRCacheSelector(previewID, shardMode)
+	if err != nil {
+		setupLog.Error(err, "unable to build CR cache selector")
+		os.Exit(1)
+	}
 	byObj := map[client.Object]cache.ByObject{
 		&corev1.Namespace{}:     {Label: sel},
 		&appsv1.Deployment{}:    {Label: sel},
 		&corev1.Service{}:       {Label: sel},
 		&corev1.ResourceQuota{}: {Label: sel},
 		&corev1.ConfigMap{}:     {Label: sel},
+	}
+	if crSel != nil {
+		byObj[&workloadsv1alpha1.AppWorkload{}] = cache.ByObject{Label: crSel}
+		byObj[&workloadsv1alpha1.AppRoute{}] = cache.ByObject{Label: crSel}
 	}
 
 	mgrOpts := ctrl.Options{
@@ -108,14 +136,31 @@ func main() {
 		Scheme:                 mgr.GetScheme(),
 		HandlerID:              handlerID,
 		PreviewID:              previewID,
+		ShardMode:              shardMode,
 		ManagedNamespacePrefix: managedNamespacePrefix,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "AppWorkload")
 		os.Exit(1)
 	}
 
+	if err := (&controller.AppRouteReconciler{
+		Client:                 mgr.GetClient(),
+		Scheme:                 mgr.GetScheme(),
+		HandlerID:              handlerID,
+		PreviewID:              previewID,
+		ShardMode:              shardMode,
+		ManagedNamespacePrefix: managedNamespacePrefix,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "AppRoute")
+		os.Exit(1)
+	}
+
 	if err := appwebhook.SetupWebhookWithManager(mgr, handlerID); err != nil {
 		setupLog.Error(err, "unable to create webhook", "webhook", "AppWorkload")
+		os.Exit(1)
+	}
+	if err := appwebhook.SetupAppRouteWebhookWithManager(mgr, handlerID); err != nil {
+		setupLog.Error(err, "unable to create webhook", "webhook", "AppRoute")
 		os.Exit(1)
 	}
 
@@ -131,6 +176,7 @@ func main() {
 	setupLog.Info("starting manager",
 		"handlerID", handlerID,
 		"previewID", previewID,
+		"shardMode", shardMode,
 		"managedNamespacePrefix", managedNamespacePrefix,
 		"group", workloadsv1alpha1.GroupVersion.Group,
 	)

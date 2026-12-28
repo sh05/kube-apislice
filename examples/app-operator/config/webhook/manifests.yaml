@@ -10,6 +10,26 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
+      path: /validate-workloads-example-io-v1alpha1-approute
+  failurePolicy: Fail
+  name: vapproute.workloads.example.io
+  rules:
+  - apiGroups:
+    - workloads.example.io
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - approutes
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
       path: /validate-workloads-example-io-v1alpha1-appworkload
   failurePolicy: Fail
   name: vappworkload.workloads.example.io

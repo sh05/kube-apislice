@@ -1,0 +1,108 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: approutes.workloads.example.io
+spec:
+  group: workloads.example.io
+  names:
+    kind: AppRoute
+    listKind: AppRouteList
+    plural: approutes
+    singular: approute
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.handledBy
+      name: HandledBy
+      type: string
+    - jsonPath: .spec.host
+      name: Host
+      type: string
+    - jsonPath: .spec.weight
+      name: Weight
+      type: integer
+    - jsonPath: .status.shardMode
+      name: Mode
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: AppRoute is the Schema for the approutes API.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: AppRouteSpec defines the desired state of AppRoute.
+            properties:
+              host:
+                description: Host is the HTTP hostname routed to the workload.
+                minLength: 1
+                type: string
+              pathPrefix:
+                default: /
+                description: PathPrefix is the HTTP path prefix matched by this route.
+                type: string
+              weight:
+                default: 100
+                description: Weight specifies the traffic weight percentage (1..100).
+                format: int32
+                maximum: 100
+                minimum: 1
+                type: integer
+              workloadName:
+                description: WorkloadName is the target AppWorkload name in the same
+                  namespace.
+                minLength: 1
+                type: string
+            required:
+            - host
+            - workloadName
+            type: object
+          status:
+            description: AppRouteStatus defines the observed state of AppRoute.
+            properties:
+              apiGroup:
+                type: string
+              configMapName:
+                type: string
+              handledBy:
+                type: string
+              message:
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                type: string
+              shardMode:
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

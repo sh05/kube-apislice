@@ -1,0 +1,66 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: app-operator
+  namespace: system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-operator
+  namespace: system
+  labels:
+    app.kubernetes.io/name: app-operator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: app-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: app-operator
+    spec:
+      serviceAccountName: app-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: manager
+          image: example.local/app-operator:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          args:
+            - --metrics-bind-address=0
+            - --health-probe-bind-address=:8081
+            - --webhook-cert-dir=/tmp/k8s-webhook-server/serving-certs
+            - --webhook-port=9443
+          ports:
+            - name: webhook
+              containerPort: 9443
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: app-operator-webhook
+  namespace: system
+spec:
+  selector:
+    app.kubernetes.io/name: app-operator
+  ports:
+    - name: webhook
+      port: 443
+      targetPort: 9443
+      protocol: TCP

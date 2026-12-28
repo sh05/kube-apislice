@@ -1,0 +1,16 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-operator
+  namespace: system
+spec:
+  template:
+    metadata:
+      annotations:
+        apislice.example.io/kustomize-overlay: config/apislice
+    spec:
+      containers:
+        - name: manager
+          env:
+            - name: APISLICE_OVERLAY
+              value: enabled

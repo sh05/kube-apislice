@@ -41,6 +41,7 @@ rules:
 - apiGroups:
   - workloads.example.io
   resources:
+  - approutes
   - appworkloads
   verbs:
   - create
@@ -53,12 +54,14 @@ rules:
 - apiGroups:
   - workloads.example.io
   resources:
+  - approutes/finalizers
   - appworkloads/finalizers
   verbs:
   - update
 - apiGroups:
   - workloads.example.io
   resources:
+  - approutes/status
   - appworkloads/status
   verbs:
   - get

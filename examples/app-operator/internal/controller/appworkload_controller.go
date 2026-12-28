@@ -65,6 +65,7 @@ type AppWorkloadReconciler struct {
 	Scheme                 *runtime.Scheme
 	HandlerID              string
 	PreviewID              string
+	ShardMode              bool
 	ManagedNamespacePrefix string
 }
 
@@ -109,6 +110,9 @@ func (r *AppWorkloadReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	var cr workloadsv1alpha1.AppWorkload
 	if err := r.Get(ctx, req.NamespacedName, &cr); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !ShouldReconcileCR(r.PreviewID, r.ShardMode, r.ManagedNamespacePrefix, cr.Namespace, cr.Labels) {
+		return ctrl.Result{}, nil
 	}
 
 	runtimeNS := r.TargetRuntimeNamespace(&cr)
@@ -427,7 +431,7 @@ func mergeLabels(existing, desired map[string]string) map[string]string {
 	return out
 }
 
-func mapOwnerLabels(_ context.Context, obj client.Object) []reconcile.Request {
+func (r *AppWorkloadReconciler) mapOwnerLabels(_ context.Context, obj client.Object) []reconcile.Request {
 	labels := obj.GetLabels()
 	if labels == nil {
 		return nil
@@ -435,9 +439,19 @@ func mapOwnerLabels(_ context.Context, obj client.Object) []reconcile.Request {
 	if labels[LabelOwnerGroup] != workloadsv1alpha1.GroupVersion.Group {
 		return nil
 	}
+	if r.PreviewID == "" {
+		if labels[LabelPreviewID] != "" {
+			return nil
+		}
+	} else if r.ShardMode && labels[LabelPreviewID] != r.PreviewID {
+		return nil
+	}
 	ns := labels[LabelOwnerCRNamespace]
 	name := labels[LabelOwnerCRName]
 	if ns == "" || name == "" {
+		return nil
+	}
+	if r.PreviewID == "" && strings.HasPrefix(ns, "as-") {
 		return nil
 	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ns, Name: name}}}
@@ -445,7 +459,7 @@ func mapOwnerLabels(_ context.Context, obj client.Object) []reconcile.Request {
 
 // SetupWithManager sets up the controller with the Manager using label-based watches across namespaces.
 func (r *AppWorkloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	mapper := handler.EnqueueRequestsFromMapFunc(mapOwnerLabels)
+	mapper := handler.EnqueueRequestsFromMapFunc(r.mapOwnerLabels)
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&workloadsv1alpha1.AppWorkload{}).
 		Watches(&corev1.Namespace{}, mapper).

@@ -1,0 +1,52 @@
+apiVersion: apislice.sh05.dev/v1alpha1
+kind: SliceConfig
+name: app-operator
+baseGroup: workloads.example.io
+crds:
+  - kind: AppWorkload
+    plural: appworkloads
+    versions:
+      - v1alpha1
+    storageVersion: v1alpha1
+    probeSpec:
+      image: example.local/demo-app:v1
+      replicas: 1
+      port: 8080
+      tier: staging
+  - kind: AppRoute
+    plural: approutes
+    versions:
+      - v1alpha1
+    storageVersion: v1alpha1
+    probeSpec:
+      workloadName: probe-app
+      host: probe.example.io
+      pathPrefix: /
+      weight: 50
+kustomize:
+  overlay: config/apislice
+  crdBasesDir: config/crd/bases
+  rbacFile: config/rbac/role.yaml
+  webhookFile: config/webhook/manifests.yaml
+  samplesDir: config/samples
+controllerGen:
+  apiPaths: ./api/...
+  internalPaths: ./internal/...
+  rbacRoleName: app-operator-role
+goReferenceFiles:
+  - api/...
+  - internal/...
+  - cmd/...
+manifestDirs:
+  - config/crd/bases
+  - config/crd
+  - config/rbac
+  - config/webhook
+  - config/manager
+  - config/apislice
+  - config/samples
+apiDiffPaths:
+  - api/
+  - config/crd/
+  - apislice.yaml
+sharedContractAllowlist: []

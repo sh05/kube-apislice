@@ -1,0 +1,9 @@
+apiVersion: workloads.example.io/v1alpha1
+kind: AppRoute
+metadata:
+  name: sample-route
+spec:
+  workloadName: sample-app
+  host: sample.example.io
+  pathPrefix: /
+  weight: 100
