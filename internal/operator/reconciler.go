@@ -50,11 +50,44 @@ const (
 // TLS, guardrail, ApplySet, readiness, and ordered-teardown engine as the apislice CLI.
 type PreviewSliceReconciler struct {
 	client.Client
-	Scheme        *runtime.Scheme
-	KubeClients   *kube.Clients
-	DeleteTimeout time.Duration
-	Now           func() time.Time
-	Recorder      events.EventRecorder
+	Scheme          *runtime.Scheme
+	KubeClients     *kube.Clients
+	DeleteTimeout   time.Duration
+	MaxActiveSlices int
+	Now             func() time.Time
+	Recorder        events.EventRecorder
+}
+
+func isActiveSlicePhase(phase string) bool {
+	switch phase {
+	case PhaseApplying, PhaseReady, PhaseDeleting, PhaseDeleteStalled:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *PreviewSliceReconciler) countOtherActiveSlices(ctx context.Context, excludeName string) (int, error) {
+	var list platformv1alpha1.PreviewSliceList
+	if err := r.List(ctx, &list, client.InNamespace(config.PlatformNamespace)); err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, s := range list.Items {
+		if s.Name == excludeName {
+			continue
+		}
+		if isActiveSlicePhase(s.Status.Phase) {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func (r *PreviewSliceReconciler) refreshActiveSlicesMetric(ctx context.Context) {
+	if count, err := r.countOtherActiveSlices(ctx, ""); err == nil {
+		recordActiveSlices(count)
+	}
 }
 
 func (r *PreviewSliceReconciler) emitEvent(ps *platformv1alpha1.PreviewSlice, eventType, reason, action, msg string) {
@@ -221,14 +254,16 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	bundle, err := manifest.BuildBundleFromManifestDocs(manifest.BuildOptions{
-		PreviewID:        ps.Spec.PreviewID,
-		Mode:             mode,
-		Target:           target,
-		Image:            ps.Spec.Image,
-		TLS:              tlsBundle,
-		CertIssuer:       certIssuerRef,
-		CertTTL:          certTTL,
-		TenantNamespaces: ps.Spec.TenantNamespaces,
+		PreviewID:            ps.Spec.PreviewID,
+		Mode:                 mode,
+		Target:               target,
+		Image:                ps.Spec.Image,
+		TLS:                  tlsBundle,
+		CertIssuer:           certIssuerRef,
+		CertTTL:              certTTL,
+		TenantNamespaces:     ps.Spec.TenantNamespaces,
+		EnforcePSARestricted: ps.Spec.EnforcePSARestricted,
+		NetworkPolicyEnabled: ps.Spec.NetworkPolicy,
 	}, docs)
 	if err != nil {
 		return r.markFailed(ctx, &ps, "BundleBuildFailed", err.Error())
@@ -251,6 +286,8 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		WebhookServiceName:    opCfg.WebhookServiceName,
 		WebhookTLSSecretName:  opCfg.WebhookTLSSecretName,
 		CertManagerEnabled:    certIssuerRef != nil,
+		EnforcePSARestricted:  ps.Spec.EnforcePSARestricted,
+		NetworkPolicyEnabled:  ps.Spec.NetworkPolicy,
 		ExtraAllowedResources: target.ExtraAllowedResources,
 	}); err != nil {
 		recordGuardrailRejection()
@@ -282,6 +319,9 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if certIssuerRef != nil {
 		owned.TLSCertificate = opCfg.WebhookTLSSecretName
 	}
+	if bundle.NetworkPolicy != nil {
+		owned.NetworkPolicy = config.SystemNetworkPolicyName
+	}
 	rec := &state.PreviewRecord{
 		PreviewID:         ps.Spec.PreviewID,
 		Mode:              mode,
@@ -311,6 +351,39 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if prevErr != nil && !apierrors.IsNotFound(prevErr) {
 		return ctrl.Result{}, prevErr
 	}
+
+	if r.MaxActiveSlices > 0 {
+		alreadyActive := prevErr == nil || ps.Status.Phase == PhaseApplying || ps.Status.Phase == PhaseReady
+		otherActive, listErr := r.countOtherActiveSlices(ctx, ps.Name)
+		if listErr != nil {
+			return ctrl.Result{}, listErr
+		}
+		totalActive := otherActive
+		if alreadyActive {
+			totalActive++
+		}
+		recordActiveSlices(totalActive)
+		if !alreadyActive && otherActive >= r.MaxActiveSlices {
+			msg := fmt.Sprintf("waiting for cluster capacity (%d/%d active slices)", otherActive, r.MaxActiveSlices)
+			ps.Status.ObservedGeneration = ps.Generation
+			ps.Status.Phase = PhasePending
+			ps.Status.Message = msg
+			setCondition(&ps.Status.Conditions, ps.Generation, "Ready", metav1.ConditionFalse, "QuotaExceeded", msg)
+			if !apiequality.Semantic.DeepEqual(beforeStatus, &ps.Status) {
+				if err := r.Status().Update(ctx, &ps); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			if prevPhase != PhasePending {
+				r.emitEvent(&ps, corev1.EventTypeWarning, "QuotaExceeded", "Admit", msg)
+				recordQuotaRejection()
+			}
+			recordReconcileResult("quota_pending")
+			recordSlicePhase(ps.Spec.PreviewID, string(mode), PhasePending)
+			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		}
+	}
+
 	needsApply := prevErr != nil ||
 		prevRec.AppliedDigest != digest ||
 		prevRec.Phase == state.PhaseApplying ||
@@ -380,6 +453,7 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	recordReconcileResult("ready")
 	recordSlicePhase(ps.Spec.PreviewID, string(mode), PhaseReady)
 	recordCertExpiry(ps.Spec.PreviewID, certNotAfter)
+	r.refreshActiveSlicesMetric(ctx)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 }
 
@@ -434,6 +508,7 @@ func (r *PreviewSliceReconciler) reconcileDelete(ctx context.Context, ps *platfo
 	r.emitEvent(ps, corev1.EventTypeNormal, "Deleted", "Teardown", "slice deleted cleanly")
 	recordReconcileResult("deleted")
 	clearSliceMetrics(ps.Spec.PreviewID, ps.Spec.Mode)
+	r.refreshActiveSlicesMetric(ctx)
 	return ctrl.Result{}, nil
 }
 

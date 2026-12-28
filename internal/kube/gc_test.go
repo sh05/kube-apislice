@@ -13,6 +13,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	apiextfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
@@ -259,5 +260,106 @@ func TestNotifyGCAlertRejectsNonHTTPURL(t *testing.T) {
 		if err := NotifyGCAlert(context.Background(), bad, &GCReport{}); err == nil {
 			t.Fatalf("expected error for invalid webhook URL %q", bad)
 		}
+	}
+}
+
+func TestRunGCDelegatesPreviewSliceToOperator(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	kubeClient := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: config.PlatformNamespace}})
+	apiExtClient := apiextfake.NewSimpleClientset()
+	listKinds := map[schema.GroupVersionResource]string{
+		previewSliceGVR: "PreviewSliceList",
+		{Group: "pr-del-op.workloads.example.io", Version: "v1alpha1", Resource: "appworkloads"}: "AppWorkloadList",
+		{Group: "pr-st-op.workloads.example.io", Version: "v1alpha1", Resource: "appworkloads"}:  "AppWorkloadList",
+	}
+	dynClient := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds)
+
+	addSliceToFake(t, kubeClient, apiExtClient, "pr-del-op", config.ModeGroup, state.PhaseReady, now.Add(-2*time.Hour), "")
+	addSliceToFake(t, kubeClient, apiExtClient, "pr-st-op", config.ModeGroup, state.PhaseDeleteStalled, now.Add(-2*time.Hour), "")
+
+	// Seed PreviewSlice CRs for both slices (pr-st-op already terminating).
+	delTS := now.Add(-5 * time.Minute).UTC().Format(time.RFC3339)
+	for _, tc := range []struct {
+		name string
+		del  bool
+	}{
+		{name: "pr-del-op", del: false},
+		{name: "pr-st-op", del: true},
+	} {
+		meta := map[string]any{
+			"name":      tc.name,
+			"namespace": config.PlatformNamespace,
+		}
+		if tc.del {
+			meta["deletionTimestamp"] = delTS
+		}
+		obj := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "platform.apislice.sh05.dev/v1alpha1",
+				"kind":       "PreviewSlice",
+				"metadata":   meta,
+			},
+		}
+		if _, err := dynClient.Resource(previewSliceGVR).Namespace(config.PlatformNamespace).Create(t.Context(), obj, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	clients := &Clients{Kube: kubeClient, APIExt: apiExtClient, Dynamic: dynClient}
+
+	// 1. Dry-run mentions PreviewSlice CR delegation.
+	dryRep, err := RunGC(context.Background(), clients, GCOptions{
+		TTL:                  1 * time.Hour,
+		IncludeDeleteStalled: true,
+		DryRun:               true,
+		Now:                  now,
+	})
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+	for _, it := range dryRep.Items {
+		if it.Action != GCActionWouldDelete || !strings.Contains(it.Reason, "PreviewSlice CR") {
+			t.Fatalf("expected would-delete via PreviewSlice CR, got %+v", it)
+		}
+	}
+
+	// 2. Execute: pr-del-op delegates to PreviewSlice CR deletion (leaving PreviewRecord CM intact);
+	// pr-st-op stays DeleteStalled and triggers webhook alert.
+	var alertCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		alertCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	metricsPath := filepath.Join(t.TempDir(), "gc-delegated.prom")
+	rep, err := RunGC(context.Background(), clients, GCOptions{
+		TTL:                  1 * time.Hour,
+		IncludeDeleteStalled: true,
+		MetricsFile:          metricsPath,
+		WebhookURL:           srv.URL,
+		Now:                  now,
+	})
+	if err != nil {
+		t.Fatalf("RunGC delegated execute failed: %v", err)
+	}
+	if rep.DelegatedCount != 1 || rep.StalledCount != 1 || rep.DeletedCount != 0 || rep.FailedCount != 0 {
+		t.Fatalf("unexpected delegated GC report: %+v", rep)
+	}
+	if _, err := dynClient.Resource(previewSliceGVR).Namespace(config.PlatformNamespace).Get(t.Context(), "pr-del-op", metav1.GetOptions{}); err == nil {
+		t.Fatal("expected pr-del-op PreviewSlice CR deleted by GC delegation")
+	}
+	if _, err := state.Load(t.Context(), kubeClient, "pr-del-op"); err != nil {
+		t.Fatalf("expected PreviewRecord CM preserved for operator teardown, got err=%v", err)
+	}
+	if alertCalls.Load() != 1 {
+		t.Fatalf("expected 1 webhook alert for terminating stalled PreviewSlice, got %d", alertCalls.Load())
+	}
+	metricsRaw, err := os.ReadFile(metricsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(metricsRaw), "apislice_gc_delegated_total 1") {
+		t.Fatalf("metrics file missing apislice_gc_delegated_total 1:\n%s", string(metricsRaw))
 	}
 }

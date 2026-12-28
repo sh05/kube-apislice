@@ -47,6 +47,20 @@ var (
 		},
 		[]string{"preview_id"},
 	)
+
+	activeSlicesGauge = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "apislice_operator_active_slices",
+			Help: "Number of active PreviewSlices occupying cluster capacity (Applying, Ready, Deleting, or DeleteStalled).",
+		},
+	)
+
+	quotaRejectionsTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "apislice_operator_quota_rejections_total",
+			Help: "Total number of PreviewSlice admission deferrals triggered by --max-active-slices.",
+		},
+	)
 )
 
 func init() {
@@ -55,6 +69,8 @@ func init() {
 		guardrailRejectionsTotal,
 		slicePhaseGauge,
 		certExpirySeconds,
+		activeSlicesGauge,
+		quotaRejectionsTotal,
 	)
 }
 
@@ -100,4 +116,12 @@ func clearSliceMetrics(previewID, mode string) {
 		slicePhaseGauge.DeleteLabelValues(previewID, mode, p)
 	}
 	certExpirySeconds.DeleteLabelValues(previewID)
+}
+
+func recordActiveSlices(n int) {
+	activeSlicesGauge.Set(float64(n))
+}
+
+func recordQuotaRejection() {
+	quotaRejectionsTotal.Inc()
 }

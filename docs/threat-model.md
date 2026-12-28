@@ -85,7 +85,8 @@ flowchart TB
 ### Recommended Production Mitigations
 
 - Trigger PR preview workflows only on **trusted internal branches** (require maintainer approval for forks).
-- Enforce **Pod Security Admission (`restricted`)** and **default-deny `NetworkPolicy`** on `as-<id>-*` namespaces.
+- Enforce **Pod Security Admission (`restricted`)** and **default-deny `NetworkPolicy`** on `as-<id>-*` namespaces (supported directly via `--enforce-psa-restricted` and `--network-policy` / `apislice.yaml` `security` / `PreviewSlice.spec`).
+- Bound concurrent preview capacity with **`--max-active-slices`** (Helm `operator.maxActiveSlices`) and enable Helm `operator.networkPolicy.enabled=true` + `operator.podDisruptionBudget.enabled=true`.
 - Enable **`--cert-issuer`** with short-lived `cert-manager` issuers (`Issuer`/`ClusterIssuer`) for centrally audited TLS rotation.
 - Configure **`apislice-gc`** (`--ttl`, `--stalled-ttl`, `--webhook-url`, `--metrics-file`) and alert on `apislice_operator_guardrail_rejections_total` spikes and expiring `apislice_operator_cert_expiry_timestamp_seconds`.
 - For untrusted workloads or kernel-level isolation requirements, use **dedicated ephemeral clusters** (or vCluster with strict host isolation).

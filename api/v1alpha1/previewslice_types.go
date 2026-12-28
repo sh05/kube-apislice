@@ -95,6 +95,12 @@ type PreviewSliceSpec struct {
 
 	// ExtraAllowedResources declares extra non-forbidden RBAC allowlist entries.
 	ExtraAllowedResources []PreviewSliceAllowedResource `json:"extraAllowedResources,omitempty"`
+
+	// EnforcePSARestricted attaches Pod Security Admission restricted labels to slice namespaces.
+	EnforcePSARestricted bool `json:"enforcePSARestricted,omitempty"`
+
+	// NetworkPolicy synthesizes a least-privilege NetworkPolicy isolating the slice system controller pod.
+	NetworkPolicy bool `json:"networkPolicy,omitempty"`
 }
 
 // PreviewSliceStatus defines the observed state of PreviewSlice.

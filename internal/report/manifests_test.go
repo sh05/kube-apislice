@@ -173,8 +173,8 @@ func TestOperatorManifests(t *testing.T) {
 	if !foundMgrSA || !foundMgrCR || !foundMgrDep {
 		t.Fatalf("manager.yaml missing expected objects: sa=%v cr=%v dep=%v", foundMgrSA, foundMgrCR, foundMgrDep)
 	}
-	if !strings.Contains(string(rawMgr), `"events.k8s.io"`) {
-		t.Fatalf("manager.yaml ClusterRole must grant events.k8s.io events access")
+	if !strings.Contains(string(rawMgr), `"events.k8s.io"`) || !strings.Contains(string(rawMgr), `"networking.k8s.io"`) {
+		t.Fatalf("manager.yaml ClusterRole must grant events.k8s.io and networking.k8s.io access")
 	}
 
 	// Validate deploy/operator/ci-submitter-rbac.yaml is strictly namespace-scoped to previewslices & configmaps.
@@ -488,14 +488,27 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		}
 		tmplCmd := exec.CommandContext(context.Background(), helmBin, "template", "kube-apislice", chartDir,
 			"--set", "operator.leaderElect=true",
+			"--set", "operator.maxActiveSlices=5",
 			"--set", "operator.serviceMonitor.enabled=true",
-			"--set", "operator.prometheusRule.enabled=true")
+			"--set", "operator.prometheusRule.enabled=true",
+			"--set", "operator.podDisruptionBudget.enabled=true",
+			"--set", "operator.networkPolicy.enabled=true")
 		out, err := tmplCmd.CombinedOutput()
 		if err != nil || len(bytes.TrimSpace(out)) == 0 {
 			t.Fatalf("helm template failed: err=%v\n%s", err, string(out))
 		}
-		if !strings.Contains(string(out), "--leader-elect=true") || !strings.Contains(string(out), "kind: ServiceMonitor") || !strings.Contains(string(out), "kind: PrometheusRule") || !strings.Contains(string(out), `"events.k8s.io"`) {
-			t.Fatalf("helm template missing leader-elect, ServiceMonitor, PrometheusRule, or events.k8s.io RBAC output")
+		tmplStr := string(out)
+		for _, want := range []string{"--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`} {
+			if !strings.Contains(tmplStr, want) {
+				t.Fatalf("helm template missing %q", want)
+			}
+		}
+
+		// Verify values.schema.json rejects unknown fields.
+		badCmd := exec.CommandContext(context.Background(), helmBin, "template", "kube-apislice", chartDir,
+			"--set", "operator.unknownField=true")
+		if badOut, badErr := badCmd.CombinedOutput(); badErr == nil {
+			t.Fatalf("expected helm template to reject unknown field via values.schema.json, output:\n%s", string(badOut))
 		}
 	}
 
@@ -576,6 +589,9 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 	}
 	if !strings.Contains(string(secWFRaw), "limit-severities-for-sarif: true") {
 		t.Fatalf("security.yaml missing limit-severities-for-sarif: true")
+	}
+	if !strings.Contains(string(secWFRaw), "repo-checkout: false") || !strings.Contains(string(secWFRaw), "cache: false") {
+		t.Fatalf("security.yaml must set repo-checkout: false and cache: false to avoid govulncheck cache restore warnings")
 	}
 
 	// Validate every `uses:` entry across all workflows is pinned by a 40-char commit SHA.

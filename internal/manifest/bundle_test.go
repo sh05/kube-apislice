@@ -373,3 +373,64 @@ func TestBuildBundleCertManagerMode(t *testing.T) {
 		t.Fatalf("shard cert-manager bundle must have Certificate and no Secret")
 	}
 }
+
+func TestBuildBundlePSARestrictedAndNetworkPolicy(t *testing.T) {
+	sourceDir := filepath.Join("..", "..", "examples", "app-operator")
+	target, err := config.LoadTargetConfig(sourceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsBundle, err := certs.GenerateWebhookTLS(config.WebhookServiceName, config.SystemNamespace("pr-sec"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := BuildBundle(BuildOptions{
+		PreviewID:            "pr-sec",
+		Mode:                 config.ModeShard,
+		OutputDir:            sourceDir,
+		Target:               target,
+		Image:                "example.local/app-operator:pr-sec",
+		TLS:                  tlsBundle,
+		TenantNamespaces:     []string{"team-alpha"},
+		EnforcePSARestricted: true,
+		NetworkPolicyEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildBundle security: %v", err)
+	}
+	if bundle.SystemNamespace.Labels[config.LabelPSAEnforce] != "restricted" ||
+		bundle.TenantNamespaces[0].Labels[config.LabelPSAEnforce] != "restricted" ||
+		bundle.SystemNamespace.Labels[config.LabelPSAWarn] != "restricted" {
+		t.Fatalf("expected PSA restricted labels on system/tenant NS, got sys=%v tenant=%v", bundle.SystemNamespace.Labels, bundle.TenantNamespaces[0].Labels)
+	}
+	if bundle.NetworkPolicy == nil || bundle.NetworkPolicy.Name != config.SystemNetworkPolicyName || bundle.NetworkPolicy.Namespace != "as-pr-sec-system" {
+		t.Fatalf("unexpected synthesized NetworkPolicy: %+v", bundle.NetworkPolicy)
+	}
+	hasNPRef := false
+	for _, ref := range bundle.MemberRefs() {
+		if ref.Kind == "NetworkPolicy" && ref.Group == "networking.k8s.io" {
+			hasNPRef = true
+		}
+	}
+	if !hasNPRef {
+		t.Fatal("expected NetworkPolicy in MemberRefs")
+	}
+	files, err := bundle.RenderYAMLFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := files["42-networkpolicy.yaml"]; !ok {
+		t.Fatal("expected 42-networkpolicy.yaml in rendered files")
+	}
+	rec := &state.PreviewRecord{
+		PreviewID: "pr-sec",
+		CRDs:      state.NewCRDRecords(target, bundle.TargetGroup),
+	}
+	_, ps, err := BuildPreviewSliceSubmission(bundle, rec, target, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ps.Spec.EnforcePSARestricted || !ps.Spec.NetworkPolicy {
+		t.Fatalf("expected PSA & NetworkPolicy propagated to PreviewSlice.Spec, got %+v", ps.Spec)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,6 +50,7 @@ type Bundle struct {
 	ClusterRoleBinding *rbacv1.ClusterRoleBinding
 	Deployment         *appsv1.Deployment
 	Service            *corev1.Service
+	NetworkPolicy      *networkingv1.NetworkPolicy
 	ValidatingWebhook  *admissionregistrationv1.ValidatingWebhookConfiguration
 	MutatingWebhook    *admissionregistrationv1.MutatingWebhookConfiguration
 	Samples            []*unstructured.Unstructured
@@ -56,15 +58,17 @@ type Bundle struct {
 
 // BuildOptions configures BuildBundle.
 type BuildOptions struct {
-	PreviewID        string
-	Mode             config.SliceMode
-	OutputDir        string
-	Target           *config.TargetConfig
-	Image            string
-	TLS              *certs.Bundle
-	CertIssuer       *config.CertIssuerRef
-	CertTTL          time.Duration
-	TenantNamespaces []string
+	PreviewID            string
+	Mode                 config.SliceMode
+	OutputDir            string
+	Target               *config.TargetConfig
+	Image                string
+	TLS                  *certs.Bundle
+	CertIssuer           *config.CertIssuerRef
+	CertTTL              time.Duration
+	TenantNamespaces     []string
+	EnforcePSARestricted bool
+	NetworkPolicyEnabled bool
 }
 
 type loadedArtifacts struct {
@@ -195,27 +199,35 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 	memberLabels := applyset.MemberLabels(applySetID, opts.PreviewID)
 	memberLabels[config.LabelShardMode] = string(mode)
 
+	sysLabels := mergeMaps(memberLabels, map[string]string{
+		config.LabelSliceRole:         config.RoleSystem,
+		config.LabelWorkloadNamespace: "true",
+	})
+	if opts.EnforcePSARestricted {
+		sysLabels = mergeMaps(sysLabels, psaRestrictedLabels())
+	}
 	systemNS := &corev1.Namespace{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
 		ObjectMeta: metav1.ObjectMeta{
-			Name: systemNSName,
-			Labels: mergeMaps(memberLabels, map[string]string{
-				config.LabelSliceRole:         config.RoleSystem,
-				config.LabelWorkloadNamespace: "true",
-			}),
+			Name:   systemNSName,
+			Labels: sysLabels,
 		},
 	}
 
 	tenantNSObjs := make([]*corev1.Namespace, 0, len(tenantNSNames))
 	for _, nsName := range tenantNSNames {
+		tLabels := mergeMaps(memberLabels, map[string]string{
+			config.LabelSliceRole:         config.RoleTenant,
+			config.LabelWorkloadNamespace: "true",
+		})
+		if opts.EnforcePSARestricted {
+			tLabels = mergeMaps(tLabels, psaRestrictedLabels())
+		}
 		tenantNSObjs = append(tenantNSObjs, &corev1.Namespace{
 			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
 			ObjectMeta: metav1.ObjectMeta{
-				Name: nsName,
-				Labels: mergeMaps(memberLabels, map[string]string{
-					config.LabelSliceRole:         config.RoleTenant,
-					config.LabelWorkloadNamespace: "true",
-				}),
+				Name:   nsName,
+				Labels: tLabels,
 			},
 		})
 	}
@@ -321,6 +333,10 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		certIssuerAnno,
 	)
 	svc := buildWebhookService(op, systemNSName, opts.PreviewID, memberLabels)
+	var netpol *networkingv1.NetworkPolicy
+	if opts.NetworkPolicyEnabled {
+		netpol = buildSystemNetworkPolicy(op, systemNSName, opts.PreviewID, memberLabels)
+	}
 
 	nsSelector := &metav1.LabelSelector{
 		MatchLabels: map[string]string{
@@ -404,6 +420,7 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		ClusterRoleBinding: clusterRoleBinding,
 		Deployment:         dep,
 		Service:            svc,
+		NetworkPolicy:      netpol,
 		ValidatingWebhook:  vwc,
 		MutatingWebhook:    mwc,
 		Samples:            samples,
@@ -461,6 +478,11 @@ func (b *Bundle) MemberRefs() []applyset.MemberRef {
 	if b.Service != nil {
 		refs = append(refs, applyset.MemberRef{
 			Group: "", Version: "v1", Kind: "Service", Resource: "services", Namespace: b.Service.Namespace, Name: b.Service.Name,
+		})
+	}
+	if b.NetworkPolicy != nil {
+		refs = append(refs, applyset.MemberRef{
+			Group: "networking.k8s.io", Version: "v1", Kind: "NetworkPolicy", Resource: "networkpolicies", Namespace: b.NetworkPolicy.Namespace, Name: b.NetworkPolicy.Name,
 		})
 	}
 	if b.ValidatingWebhook != nil {
@@ -635,6 +657,11 @@ func (b *Bundle) RenderYAMLFiles() (map[string][]byte, error) {
 	}
 	if err := add("41-service.yaml", b.Service); err != nil {
 		return nil, err
+	}
+	if b.NetworkPolicy != nil {
+		if err := add("42-networkpolicy.yaml", b.NetworkPolicy); err != nil {
+			return nil, err
+		}
 	}
 	if b.ValidatingWebhook != nil {
 		if err := add("50-validatingwebhook.yaml", b.ValidatingWebhook); err != nil {
@@ -1088,6 +1115,68 @@ func buildWebhookService(op config.OperatorConfig, nsName, instance string, extr
 					Port:       443,
 					TargetPort: intstr.FromInt32(9443),
 					Protocol:   corev1.ProtocolTCP,
+				},
+			},
+		},
+	}
+}
+
+func psaRestrictedLabels() map[string]string {
+	return map[string]string{
+		config.LabelPSAEnforce:        "restricted",
+		config.LabelPSAEnforceVersion: "latest",
+		config.LabelPSAWarn:           "restricted",
+		config.LabelPSAAudit:          "restricted",
+	}
+}
+
+func buildSystemNetworkPolicy(op config.OperatorConfig, nsName, instance string, extraLabels map[string]string) *networkingv1.NetworkPolicy {
+	tcp := corev1.ProtocolTCP
+	udp := corev1.ProtocolUDP
+	port9443 := intstr.FromInt32(9443)
+	port8081 := intstr.FromInt32(8081)
+	port53 := intstr.FromInt32(53)
+	port443 := intstr.FromInt32(443)
+	port6443 := intstr.FromInt32(6443)
+
+	return &networkingv1.NetworkPolicy{
+		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      config.SystemNetworkPolicyName,
+			Namespace: nsName,
+			Labels:    mergeMaps(extraLabels, nil),
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"app.kubernetes.io/name":     op.DeploymentName,
+					"app.kubernetes.io/instance": instance,
+				},
+			},
+			PolicyTypes: []networkingv1.PolicyType{
+				networkingv1.PolicyTypeIngress,
+				networkingv1.PolicyTypeEgress,
+			},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{
+				{
+					Ports: []networkingv1.NetworkPolicyPort{
+						{Protocol: &tcp, Port: &port9443},
+						{Protocol: &tcp, Port: &port8081},
+					},
+				},
+			},
+			Egress: []networkingv1.NetworkPolicyEgressRule{
+				{
+					Ports: []networkingv1.NetworkPolicyPort{
+						{Protocol: &udp, Port: &port53},
+						{Protocol: &tcp, Port: &port53},
+					},
+				},
+				{
+					Ports: []networkingv1.NetworkPolicyPort{
+						{Protocol: &tcp, Port: &port443},
+						{Protocol: &tcp, Port: &port6443},
+					},
 				},
 			},
 		},

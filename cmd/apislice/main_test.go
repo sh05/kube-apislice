@@ -143,6 +143,8 @@ func TestCmdDiffJSONAndMarkdown(t *testing.T) {
 			"--mode", "shard",
 			"--source", srcDir,
 			"--cert-issuer", "ClusterIssuer/staging-ca",
+			"--enforce-psa-restricted",
+			"--network-policy",
 			"--json",
 		})
 	})
@@ -153,7 +155,7 @@ func TestCmdDiffJSONAndMarkdown(t *testing.T) {
 	if err := json.Unmarshal([]byte(jsonOut), &plan); err != nil {
 		t.Fatalf("unmarshal diff JSON %q: %v", jsonOut, err)
 	}
-	if plan.TLSMode != "cert-manager" || plan.CertIssuer != "ClusterIssuer/staging-ca" || !plan.GuardrailPassed || len(plan.Members) == 0 {
+	if plan.TLSMode != "cert-manager" || plan.CertIssuer != "ClusterIssuer/staging-ca" || !plan.EnforcePSARestricted || !plan.NetworkPolicy || !plan.GuardrailPassed || len(plan.Members) == 0 {
 		t.Fatalf("unexpected diff plan: %+v", plan)
 	}
 
@@ -194,6 +196,11 @@ func TestCmdInitAndCompletion(t *testing.T) {
 		})
 		if err != nil || !strings.Contains(script, "doctor") || !strings.Contains(script, "extend") || !strings.Contains(script, "logs") || !strings.Contains(script, "completion") {
 			t.Fatalf("cmdCompletion %s failed: err=%v out=%s", shell, err, script)
+		}
+		for _, wantFlag := range []string{"enforce-psa-restricted", "network-policy", "events", "ttl", "tail"} {
+			if !strings.Contains(script, wantFlag) {
+				t.Fatalf("cmdCompletion %s missing flag %q:\n%s", shell, wantFlag, script)
+			}
 		}
 	}
 	if err := cmdCompletion([]string{"powershell"}); err == nil {

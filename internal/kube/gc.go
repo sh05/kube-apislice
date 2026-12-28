@@ -12,6 +12,10 @@ import (
 	"path/filepath"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/sh05/kube-apislice/internal/config"
 	"github.com/sh05/kube-apislice/internal/state"
 )
@@ -35,6 +39,7 @@ const (
 	GCActionSkipped       GCAction = "skipped"
 	GCActionWouldDelete   GCAction = "would-delete"
 	GCActionDeleted       GCAction = "deleted"
+	GCActionDelegated     GCAction = "delegated"
 	GCActionDeleteStalled GCAction = "delete-stalled"
 	GCActionFailed        GCAction = "failed"
 )
@@ -60,13 +65,14 @@ type GCReport struct {
 	DefaultTTL   string    `json:"defaultTTL"`
 	StalledTTL   string    `json:"stalledTTL"`
 	DryRun       bool      `json:"dryRun"`
-	Total        int       `json:"total"`
-	Candidates   int       `json:"candidates"`
-	DeletedCount int       `json:"deletedCount"`
-	StalledCount int       `json:"stalledCount"`
-	FailedCount  int       `json:"failedCount"`
-	SkippedCount int       `json:"skippedCount"`
-	Items        []GCItem  `json:"items"`
+	Total          int       `json:"total"`
+	Candidates     int       `json:"candidates"`
+	DeletedCount   int       `json:"deletedCount"`
+	DelegatedCount int       `json:"delegatedCount"`
+	StalledCount   int       `json:"stalledCount"`
+	FailedCount    int       `json:"failedCount"`
+	SkippedCount   int       `json:"skippedCount"`
+	Items          []GCItem  `json:"items"`
 }
 
 // RunGC lists all PreviewRecords in apislice-system, identifies expired or DeleteStalled slices,
@@ -139,9 +145,54 @@ func RunGC(ctx context.Context, clients *Clients, opts GCOptions) (*GCReport, er
 
 		if shouldDelete {
 			report.Candidates++
-			if opts.DryRun {
+			var (
+				hasPreviewSlice bool
+				psTerminating   bool
+				psCheckErr      error
+			)
+			if clients.Dynamic != nil {
+				psObj, psErr := clients.Dynamic.Resource(previewSliceGVR).Namespace(config.PlatformNamespace).Get(ctx, rec.PreviewID, metav1.GetOptions{})
+				if psErr == nil {
+					hasPreviewSlice = true
+					psTerminating = psObj.GetDeletionTimestamp() != nil
+				} else if !apierrors.IsNotFound(psErr) && !meta.IsNoMatchError(psErr) {
+					psCheckErr = psErr
+				}
+			}
+
+			switch {
+			case psCheckErr != nil:
+				item.Action = GCActionFailed
+				item.Error = fmt.Sprintf("check PreviewSlice %s/%s: %v", config.PlatformNamespace, rec.PreviewID, psCheckErr)
+				report.FailedCount++
+			case opts.DryRun:
 				item.Action = GCActionWouldDelete
-			} else {
+				if hasPreviewSlice {
+					item.Reason += " (via PreviewSlice CR deletion)"
+				}
+			case hasPreviewSlice && psTerminating:
+				if rec.Phase == state.PhaseDeleteStalled {
+					item.Action = GCActionDeleteStalled
+					item.Reason = "PreviewSlice already terminating; operator is retrying teardown"
+					item.Diagnostics = rec.StallDiagnostics
+					report.StalledCount++
+				} else {
+					item.Action = GCActionDelegated
+					item.Reason += " (PreviewSlice already terminating)"
+					report.DelegatedCount++
+				}
+			case hasPreviewSlice:
+				delErr := clients.Dynamic.Resource(previewSliceGVR).Namespace(config.PlatformNamespace).Delete(ctx, rec.PreviewID, metav1.DeleteOptions{})
+				if delErr == nil || apierrors.IsNotFound(delErr) {
+					item.Action = GCActionDelegated
+					item.Reason += " (delegated deletion to PreviewSlice operator)"
+					report.DelegatedCount++
+				} else {
+					item.Action = GCActionFailed
+					item.Error = delErr.Error()
+					report.FailedCount++
+				}
+			default:
 				_, delErr := Delete(ctx, clients, DeleteOptions{
 					PreviewID: rec.PreviewID,
 					Timeout:   opts.DeleteTimeout,
@@ -193,6 +244,9 @@ func FormatGCPrometheusMetrics(rep *GCReport) string {
 	fmt.Fprintf(&b, "# HELP apislice_gc_deleted_total Slices reclaimed in this GC run.\n")
 	fmt.Fprintf(&b, "# TYPE apislice_gc_deleted_total gauge\n")
 	fmt.Fprintf(&b, "apislice_gc_deleted_total %d\n", rep.DeletedCount)
+	fmt.Fprintf(&b, "# HELP apislice_gc_delegated_total Slices whose deletion was delegated to PreviewSlice operator.\n")
+	fmt.Fprintf(&b, "# TYPE apislice_gc_delegated_total gauge\n")
+	fmt.Fprintf(&b, "apislice_gc_delegated_total %d\n", rep.DelegatedCount)
 	fmt.Fprintf(&b, "# HELP apislice_gc_stalled_total Slices that remained DeleteStalled.\n")
 	fmt.Fprintf(&b, "# TYPE apislice_gc_stalled_total gauge\n")
 	fmt.Fprintf(&b, "apislice_gc_stalled_total %d\n", rep.StalledCount)

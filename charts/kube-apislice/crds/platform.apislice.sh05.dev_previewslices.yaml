@@ -124,6 +124,10 @@ spec:
                   - versions
                   type: object
                 type: array
+              enforcePSARestricted:
+                description: EnforcePSARestricted attaches Pod Security Admission
+                  restricted labels to slice namespaces.
+                type: boolean
               extraAllowedResources:
                 description: ExtraAllowedResources declares extra non-forbidden RBAC
                   allowlist entries.
@@ -155,6 +159,10 @@ spec:
                 - group
                 - shard
                 type: string
+              networkPolicy:
+                description: NetworkPolicy synthesizes a least-privilege NetworkPolicy
+                  isolating the slice system controller pod.
+                type: boolean
               operator:
                 description: Operator optionally overrides default operator resource
                   names.

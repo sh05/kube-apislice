@@ -48,6 +48,9 @@ func TestFormatStatusMarkdown(t *testing.T) {
 		LiveCRCountsByCRD:        map[string]int{"appworkloads": 1},
 		ManagedRuntimeNamespaces: []string{"as-pr-conv-rt-stuck"},
 		ControllerPods:           []state.PodHealthInfo{{Name: "app-operator-xyz", Phase: "Running", Ready: true}},
+		RecentEvents: []state.SliceEventInfo{
+			{Timestamp: now, Type: "Warning", Reason: "DeleteStalled", Action: "Teardown", Note: "1 CR remained"},
+		},
 	})
 	for _, needle := range []string{
 		"<!-- apislice-status:pr-conv -->",
@@ -60,6 +63,8 @@ func TestFormatStatusMarkdown(t *testing.T) {
 		"Verification Scope",
 		"Verified against shared staging",
 		"Out of scope",
+		"#### Recent Events",
+		"DeleteStalled",
 	} {
 		if !strings.Contains(md, needle) {
 			t.Errorf("markdown missing %q:\n%s", needle, md)
@@ -74,14 +79,15 @@ func TestFormatGCMarkdown(t *testing.T) {
 		StalledTTL:   "0s",
 		DryRun:       true,
 		Total:        2,
-		Candidates:   1,
-		SkippedCount: 1,
+		Candidates:     2,
+		DelegatedCount: 1,
+		SkippedCount:   1,
 		Items: []kube.GCItem{
 			{PreviewID: "pr-old", Mode: config.ModeGroup, Phase: state.PhaseReady, Age: "25h0m0s", EffectiveTTL: "24h0m0s", Action: kube.GCActionWouldDelete, Reason: "expired"},
 			{PreviewID: "pr-new", Mode: config.ModeShard, Phase: state.PhaseReady, Age: "5m0s", EffectiveTTL: "24h0m0s", Action: kube.GCActionSkipped, Reason: "active"},
 		},
 	})
-	for _, needle := range []string{"GC Report (`dry-run`)", "pr-old", "would-delete", "pr-new", "skipped"} {
+	for _, needle := range []string{"GC Report (`dry-run`)", "delegated=`1`", "pr-old", "would-delete", "pr-new", "skipped"} {
 		if !strings.Contains(md, needle) {
 			t.Errorf("GC markdown missing %q:\n%s", needle, md)
 		}
@@ -114,12 +120,14 @@ func TestFormatDiffMarkdownAndStatusTLSMode(t *testing.T) {
 		Image:            "example.local/app-operator:pr-diff",
 		TLSMode:          "cert-manager",
 		CertIssuer:       "ClusterIssuer/staging-ca",
-		Substitutions:    12,
-		ManifestCount:    10,
-		Members:          []applyset.MemberRef{{Kind: "Namespace", Name: "as-pr-diff-system"}},
-		GuardrailPassed:  true,
+		Substitutions:        12,
+		ManifestCount:        10,
+		EnforcePSARestricted: true,
+		NetworkPolicy:        true,
+		Members:              []applyset.MemberRef{{Kind: "Namespace", Name: "as-pr-diff-system"}},
+		GuardrailPassed:      true,
 	})
-	for _, needle := range []string{"Diff Plan `pr-diff`", "cert-manager (ClusterIssuer/staging-ca)", "api/v1alpha1/types.go", "as-pr-diff-system", "**`PASS`**"} {
+	for _, needle := range []string{"Diff Plan `pr-diff`", "cert-manager (ClusterIssuer/staging-ca)", "| PSA Restricted | `true` |", "| System NetworkPolicy | `true` |", "api/v1alpha1/types.go", "as-pr-diff-system", "**`PASS`**"} {
 		if !strings.Contains(md, needle) {
 			t.Errorf("diff markdown missing %q:\n%s", needle, md)
 		}

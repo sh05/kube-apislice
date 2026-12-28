@@ -74,6 +74,7 @@ type OwnedResources struct {
 	ServiceAccount     string   `json:"serviceAccount"`
 	Deployment         string   `json:"deployment"`
 	Service            string   `json:"service"`
+	NetworkPolicy      string   `json:"networkPolicy,omitempty"`
 	TLSSecret          string   `json:"tlsSecret"`
 	TLSCertificate     string   `json:"tlsCertificate,omitempty"`
 }
@@ -113,6 +114,15 @@ type PodHealthInfo struct {
 	Phase     string `json:"phase"`
 	Ready     bool   `json:"ready"`
 	Message   string `json:"message,omitempty"`
+}
+
+// SliceEventInfo captures a recent events.k8s.io/v1 Event associated with a PreviewSlice.
+type SliceEventInfo struct {
+	Timestamp time.Time `json:"timestamp"`
+	Type      string    `json:"type"`
+	Reason    string    `json:"reason"`
+	Action    string    `json:"action,omitempty"`
+	Note      string    `json:"note"`
 }
 
 // StallDiagnostics records exact details about why teardown halted.

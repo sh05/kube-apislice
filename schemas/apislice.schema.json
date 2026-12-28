@@ -141,6 +141,21 @@
         }
       }
     },
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional slice-level Pod Security Admission and NetworkPolicy hardening settings.",
+      "properties": {
+        "enforcePSARestricted": {
+          "type": "boolean",
+          "description": "Attach pod-security.kubernetes.io/{enforce,warn,audit}=restricted labels to slice namespaces."
+        },
+        "networkPolicy": {
+          "type": "boolean",
+          "description": "Synthesize apislice-system-isolation NetworkPolicy in as-<id>-system."
+        }
+      }
+    },
     "extraAllowedResources": {
       "type": "array",
       "description": "Extra non-forbidden RBAC resources permitted for this operator. Cannot override forbidden groups, baseGroup in group mode, secrets, or '*'.",

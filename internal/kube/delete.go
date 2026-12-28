@@ -257,6 +257,11 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 	if err := ignoreNotFound(clients.Kube.CoreV1().Services(rec.SystemNamespace).Delete(ctx, rec.OwnedResources.Service, metav1.DeleteOptions{})); err != nil {
 		return rec, fmt.Errorf("delete Service: %w", err)
 	}
+	if rec.OwnedResources.NetworkPolicy != "" {
+		if err := ignoreNotFound(clients.Kube.NetworkingV1().NetworkPolicies(rec.SystemNamespace).Delete(ctx, rec.OwnedResources.NetworkPolicy, metav1.DeleteOptions{})); err != nil {
+			return rec, fmt.Errorf("delete NetworkPolicy: %w", err)
+		}
+	}
 	if err := ignoreNotFound(clients.Kube.CoreV1().Secrets(rec.SystemNamespace).Delete(ctx, rec.OwnedResources.TLSSecret, metav1.DeleteOptions{})); err != nil {
 		return rec, fmt.Errorf("delete Secret: %w", err)
 	}

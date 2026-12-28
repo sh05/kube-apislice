@@ -9,6 +9,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -102,6 +103,11 @@ func Apply(ctx context.Context, clients *Clients, bundle *manifest.Bundle, rec *
 	}
 	if err := ensureService(ctx, clients, bundle.Service); err != nil {
 		return fail("apply Service", err)
+	}
+	if bundle.NetworkPolicy != nil {
+		if err := ensureNetworkPolicy(ctx, clients, bundle.NetworkPolicy); err != nil {
+			return fail("apply NetworkPolicy", err)
+		}
 	}
 	if bundle.ValidatingWebhook != nil {
 		if err := ensureValidatingWebhook(ctx, clients, bundle.ValidatingWebhook); err != nil {
@@ -581,6 +587,21 @@ func ensureService(ctx context.Context, c *Clients, desired *corev1.Service) err
 	updated.Spec.ClusterIP = existing.Spec.ClusterIP
 	updated.Spec.ClusterIPs = existing.Spec.ClusterIPs
 	_, err = c.Kube.CoreV1().Services(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
+func ensureNetworkPolicy(ctx context.Context, c *Clients, desired *networkingv1.NetworkPolicy) error {
+	existing, err := c.Kube.NetworkingV1().NetworkPolicies(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = c.Kube.NetworkingV1().NetworkPolicies(desired.Namespace).Create(ctx, desired, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := desired.DeepCopy()
+	updated.ResourceVersion = existing.ResourceVersion
+	_, err = c.Kube.NetworkingV1().NetworkPolicies(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
 	return err
 }
 

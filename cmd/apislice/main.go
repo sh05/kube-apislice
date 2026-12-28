@@ -132,18 +132,20 @@ func parseTenants(raw string) []string {
 }
 
 type prepareOptions struct {
-	ID            string
-	SourceDir     string
-	BaseSourceDir string
-	BaseRef       string
-	Mode          config.SliceMode
-	WorkRoot      string
-	Image         string
-	ControllerGen string
-	Tenants       []string
-	TTL           string
-	CertTTL       time.Duration
-	CertIssuer    *config.CertIssuerRef
+	ID                   string
+	SourceDir            string
+	BaseSourceDir        string
+	BaseRef              string
+	Mode                 config.SliceMode
+	WorkRoot             string
+	Image                string
+	ControllerGen        string
+	Tenants              []string
+	TTL                  string
+	CertTTL              time.Duration
+	CertIssuer           *config.CertIssuerRef
+	EnforcePSARestricted bool
+	NetworkPolicy        bool
 }
 
 func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, error) {
@@ -224,16 +226,21 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		certNotAfter = tlsBundle.NotAfter
 	}
 
+	enforcePSA := opts.EnforcePSARestricted || target.EnforcePSARestricted()
+	networkPolicy := opts.NetworkPolicy || target.NetworkPolicyEnabled()
+
 	bundle, err := manifest.BuildBundleContext(ctx, manifest.BuildOptions{
-		PreviewID:        opts.ID,
-		Mode:             mode,
-		OutputDir:        bundleInputDir,
-		Target:           target,
-		Image:            opts.Image,
-		TLS:              tlsBundle,
-		CertIssuer:       opts.CertIssuer,
-		CertTTL:          certTTL,
-		TenantNamespaces: opts.Tenants,
+		PreviewID:            opts.ID,
+		Mode:                 mode,
+		OutputDir:            bundleInputDir,
+		Target:               target,
+		Image:                opts.Image,
+		TLS:                  tlsBundle,
+		CertIssuer:           opts.CertIssuer,
+		CertTTL:              certTTL,
+		TenantNamespaces:     opts.Tenants,
+		EnforcePSARestricted: enforcePSA,
+		NetworkPolicyEnabled: networkPolicy,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build bundle: %w", err)
@@ -250,6 +257,8 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		WebhookServiceName:    opCfg.WebhookServiceName,
 		WebhookTLSSecretName:  opCfg.WebhookTLSSecretName,
 		CertManagerEnabled:    opts.CertIssuer != nil,
+		EnforcePSARestricted:  enforcePSA,
+		NetworkPolicyEnabled:  networkPolicy,
 		ExtraAllowedResources: target.ExtraAllowedResources,
 	}); err != nil {
 		return nil, err
@@ -280,6 +289,9 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	owned := state.NewOwnedResourcesWithOperator(opts.ID, mode, opCfg, crdNames, bundle.ValidatingWebhook != nil, bundle.MutatingWebhook != nil, bundle.TenantNSNames)
 	if opts.CertIssuer != nil {
 		owned.TLSCertificate = opCfg.WebhookTLSSecretName
+	}
+	if bundle.NetworkPolicy != nil {
+		owned.NetworkPolicy = config.SystemNetworkPolicyName
 	}
 
 	rec := &state.PreviewRecord{
@@ -333,6 +345,8 @@ func cmdRender(ctx context.Context, args []string) error {
 	ttl := fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)")
 	certTTL := fs.Duration("cert-ttl", 0, "Optional TLS certificate lifetime (0 auto-sizes from --ttl with 6h buffer, min 24h)")
 	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager issuer (e.g. ClusterIssuer/my-ca or Issuer/ns-ca); omits self-signed TLS Secret")
+	enforcePSA := fs.Bool("enforce-psa-restricted", false, "Attach pod-security.kubernetes.io/{enforce,warn,audit}=restricted labels to slice namespaces")
+	networkPolicy := fs.Bool("network-policy", false, "Synthesize apislice-system-isolation NetworkPolicy in as-<id>-system")
 	out := fs.String("out", "", "Output directory for rendered manifests and audit reports")
 	image := fs.String("image", "", "Container image tag for the slice operator")
 	tenants := fs.String("tenant-namespaces", strings.Join(config.DefaultTenantNamespaces, ","), "Comma-separated logical tenant namespace names")
@@ -366,9 +380,11 @@ func cmdRender(ctx context.Context, args []string) error {
 		Image:         *image,
 		ControllerGen: *controllerGen,
 		Tenants:       parseTenants(*tenants),
-		TTL:           *ttl,
-		CertTTL:       *certTTL,
-		CertIssuer:    certIssuer,
+		TTL:                  *ttl,
+		CertTTL:              *certTTL,
+		CertIssuer:           certIssuer,
+		EnforcePSARestricted: *enforcePSA,
+		NetworkPolicy:        *networkPolicy,
 	})
 	if err != nil {
 		return err
@@ -442,6 +458,8 @@ func cmdDiff(ctx context.Context, args []string) error {
 	ttl := fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)")
 	certTTL := fs.Duration("cert-ttl", 0, "Optional TLS certificate lifetime (0 auto-sizes from --ttl with 6h buffer, min 24h)")
 	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager issuer (e.g. ClusterIssuer/my-ca or Issuer/ns-ca); omits self-signed TLS Secret")
+	enforcePSA := fs.Bool("enforce-psa-restricted", false, "Attach pod-security.kubernetes.io/{enforce,warn,audit}=restricted labels to slice namespaces")
+	networkPolicy := fs.Bool("network-policy", false, "Synthesize apislice-system-isolation NetworkPolicy in as-<id>-system")
 	image := fs.String("image", "", "Container image tag for the slice operator")
 	tenants := fs.String("tenant-namespaces", strings.Join(config.DefaultTenantNamespaces, ","), "Comma-separated logical tenant namespace names")
 	controllerGen := fs.String("controller-gen", "", "Path to controller-gen binary")
@@ -484,9 +502,11 @@ func cmdDiff(ctx context.Context, args []string) error {
 		Image:         *image,
 		ControllerGen: *controllerGen,
 		Tenants:       parseTenants(*tenants),
-		TTL:           *ttl,
-		CertTTL:       *certTTL,
-		CertIssuer:    certIssuer,
+		TTL:                  *ttl,
+		CertTTL:              *certTTL,
+		CertIssuer:           certIssuer,
+		EnforcePSARestricted: *enforcePSA,
+		NetworkPolicy:        *networkPolicy,
 	})
 	if err != nil {
 		return err
@@ -503,24 +523,26 @@ func cmdDiff(ctx context.Context, args []string) error {
 		issuerStr = certIssuer.String()
 	}
 	plan := report.DiffPlan{
-		PreviewID:        *id,
-		Mode:             prep.Mode,
-		ModeReason:       prep.ModeReason,
-		ChangedAPIFiles:  prep.ChangedFiles,
-		BaseGroup:        prep.Target.BaseGroup,
-		TargetGroup:      prep.TargetGroup,
-		ApplySetID:       prep.Record.ApplySetID,
-		SystemNamespace:  prep.Record.SystemNamespace,
-		TenantNamespaces: prep.Record.TenantNamespaces,
-		Image:            *image,
-		TLSMode:          tlsMode,
-		CertIssuer:       issuerStr,
-		CertTTL:          prep.CertTTL.String(),
-		Substitutions:    subs,
-		ManifestCount:    len(prep.RenderedFiles),
-		CRDs:             prep.Record.CRDs,
-		Members:          prep.Record.Members,
-		GuardrailPassed:  true,
+		PreviewID:            *id,
+		Mode:                 prep.Mode,
+		ModeReason:           prep.ModeReason,
+		ChangedAPIFiles:      prep.ChangedFiles,
+		BaseGroup:            prep.Target.BaseGroup,
+		TargetGroup:          prep.TargetGroup,
+		ApplySetID:           prep.Record.ApplySetID,
+		SystemNamespace:      prep.Record.SystemNamespace,
+		TenantNamespaces:     prep.Record.TenantNamespaces,
+		Image:                *image,
+		TLSMode:              tlsMode,
+		CertIssuer:           issuerStr,
+		CertTTL:              prep.CertTTL.String(),
+		Substitutions:        subs,
+		ManifestCount:        len(prep.RenderedFiles),
+		EnforcePSARestricted: prep.Bundle.SystemNamespace != nil && prep.Bundle.SystemNamespace.Labels[config.LabelPSAEnforce] == "restricted",
+		NetworkPolicy:        prep.Bundle.NetworkPolicy != nil,
+		CRDs:                 prep.Record.CRDs,
+		Members:              prep.Record.Members,
+		GuardrailPassed:      true,
 	}
 	if *jsonOut {
 		return printJSON(plan)
@@ -544,6 +566,8 @@ func cmdApply(ctx context.Context, args []string) error {
 	ttl := fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)")
 	certTTL := fs.Duration("cert-ttl", 0, "Optional TLS certificate lifetime (0 auto-sizes from --ttl with 6h buffer, min 24h)")
 	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager issuer (e.g. ClusterIssuer/my-ca or Issuer/ns-ca); omits self-signed TLS Secret")
+	enforcePSA := fs.Bool("enforce-psa-restricted", false, "Attach pod-security.kubernetes.io/{enforce,warn,audit}=restricted labels to slice namespaces")
+	networkPolicy := fs.Bool("network-policy", false, "Synthesize apislice-system-isolation NetworkPolicy in as-<id>-system")
 	image := fs.String("image", "", "Container image tag for the slice operator")
 	tenants := fs.String("tenant-namespaces", strings.Join(config.DefaultTenantNamespaces, ","), "Comma-separated logical tenant namespace names")
 	kindCluster := fs.String("kind-cluster", "", "If set, loads the built image into this kind cluster")
@@ -590,9 +614,11 @@ func cmdApply(ctx context.Context, args []string) error {
 		Image:         *image,
 		ControllerGen: *controllerGen,
 		Tenants:       parseTenants(*tenants),
-		TTL:           *ttl,
-		CertTTL:       *certTTL,
-		CertIssuer:    certIssuer,
+		TTL:                  *ttl,
+		CertTTL:              *certTTL,
+		CertIssuer:           certIssuer,
+		EnforcePSARestricted: *enforcePSA,
+		NetworkPolicy:        *networkPolicy,
 	})
 	if err != nil {
 		return err
@@ -704,7 +730,8 @@ func cmdStatus(ctx context.Context, args []string) error {
 	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path")
 	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
 	jsonOut := fs.Bool("json", false, "Emit status as JSON")
-	markdownOut := fs.Bool("markdown", false, "Emit status as PR-ready Markdown with sticky marker")
+	markdownOut := fs.Bool("markdown", false, "Emit status as Markdown with sticky marker")
+	showEvents := fs.Bool("events", false, "Include recent events.k8s.io/v1 Events for this slice from apislice-system")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -769,12 +796,21 @@ func cmdStatus(ctx context.Context, args []string) error {
 		}
 	}
 
+	var recentEvents []state.SliceEventInfo
+	if *showEvents {
+		recentEvents, err = kube.RecentSliceEvents(ctx, clients, *id, 10)
+		if err != nil {
+			return err
+		}
+	}
+
 	out := report.StatusReport{
 		Record:                   rec,
 		LiveCRCount:              crCount,
 		LiveCRCountsByCRD:        countsByCRD,
 		ManagedRuntimeNamespaces: runtimeNSs,
 		ControllerPods:           podInfos,
+		RecentEvents:             recentEvents,
 	}
 	if *jsonOut {
 		return printJSON(out)
@@ -793,6 +829,12 @@ func cmdStatus(ctx context.Context, args []string) error {
 	if rec.StallDiagnostics != nil {
 		fmt.Printf("stallDiagnostics: phase=%s reason=%s remainingCRs=%d remainingRuntimeNS=%v\n",
 			rec.StallDiagnostics.StalledPhase, rec.StallDiagnostics.Reason, len(rec.StallDiagnostics.RemainingCRs), rec.StallDiagnostics.RemainingManagedNamespaces)
+	}
+	if len(recentEvents) > 0 {
+		fmt.Println("recentEvents:")
+		for _, ev := range recentEvents {
+			fmt.Printf("  - %s %s/%s: %s\n", ev.Timestamp.Format(time.RFC3339), ev.Type, ev.Reason, ev.Note)
+		}
 	}
 	return nil
 }
@@ -911,8 +953,8 @@ func cmdGC(ctx context.Context, args []string) error {
 	} else if *markdownOut {
 		fmt.Print(report.FormatGCMarkdown(rep))
 	} else {
-		fmt.Printf("apislice gc (dryRun=%v ttl=%s): total=%d candidates=%d deleted=%d stalled=%d failed=%d skipped=%d\n",
-			rep.DryRun, rep.DefaultTTL, rep.Total, rep.Candidates, rep.DeletedCount, rep.StalledCount, rep.FailedCount, rep.SkippedCount)
+		fmt.Printf("apislice gc (dryRun=%v ttl=%s): total=%d candidates=%d deleted=%d delegated=%d stalled=%d failed=%d skipped=%d\n",
+			rep.DryRun, rep.DefaultTTL, rep.Total, rep.Candidates, rep.DeletedCount, rep.DelegatedCount, rep.StalledCount, rep.FailedCount, rep.SkippedCount)
 		for _, it := range rep.Items {
 			fmt.Printf("  - %s (mode=%s phase=%s age=%s ttl=%s): %s (%s)\n",
 				it.PreviewID, it.Mode, it.Phase, it.Age, it.EffectiveTTL, it.Action, it.Reason)

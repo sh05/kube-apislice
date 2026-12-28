@@ -838,3 +838,148 @@ func TestMapConfigMapToPreviewSlices(t *testing.T) {
 		t.Fatalf("expected 0 requests for unrelated ConfigMap, got %+v", got)
 	}
 }
+
+func TestReconcileMaxActiveSlicesQuota(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+	cm1, ps1 := newTestSubmission(t, "pr-q1")
+	ps1.Finalizers = []string{FinalizerName}
+	ps1.Status.Phase = PhaseReady
+	cm2, ps2 := newTestSubmission(t, "pr-q2")
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).
+		WithObjects(cm1, ps1, cm2, ps2).
+		Build()
+	kc, kubeCS, _ := newFakeKubeClients("pr-q2")
+	recorder := events.NewFakeRecorder(16)
+
+	r := &PreviewSliceReconciler{
+		Client:          cl,
+		Scheme:          scheme,
+		KubeClients:     kc,
+		MaxActiveSlices: 1,
+		Recorder:        recorder,
+	}
+	req2 := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-q2"}}
+
+	// Add finalizer first.
+	if _, err := r.Reconcile(ctx, req2); err != nil {
+		t.Fatal(err)
+	}
+	beforeQuota := testutil.ToFloat64(quotaRejectionsTotal)
+	res, err := r.Reconcile(ctx, req2)
+	if err != nil {
+		t.Fatalf("quota pending reconcile returned error: %v", err)
+	}
+	if res.RequeueAfter != 15*time.Second {
+		t.Fatalf("expected 15s requeue on QuotaExceeded, got %+v", res)
+	}
+	if afterQuota := testutil.ToFloat64(quotaRejectionsTotal); afterQuota != beforeQuota+1 {
+		t.Fatalf("expected quota_rejections_total to increment (%v -> %v)", beforeQuota, afterQuota)
+	}
+	var got2 platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req2.NamespacedName, &got2); err != nil {
+		t.Fatal(err)
+	}
+	if got2.Status.Phase != PhasePending {
+		t.Fatalf("expected Phase=%s when over quota, got %q", PhasePending, got2.Status.Phase)
+	}
+	if _, err := kubeCS.CoreV1().Namespaces().Get(ctx, "as-pr-q2-system", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("quota-deferred slice must not create system NS, got err=%v", err)
+	}
+	assertHasEvent(t, drainEvents(recorder), "Warning QuotaExceeded")
+
+	// Existing active slice pr-q1 MUST still reconcile cleanly even while at capacity.
+	req1 := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-q1"}}
+	if _, err := r.Reconcile(ctx, req1); err != nil {
+		t.Fatalf("existing slice reconcile must not fail under quota: %v", err)
+	}
+	if _, err := kubeCS.CoreV1().Namespaces().Get(ctx, "as-pr-q1-system", metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected existing slice pr-q1 applied despite capacity limit: %v", err)
+	}
+
+	// Deleting pr-q1 (completing its finalizer teardown) frees capacity; pr-q2 transitions to Applying.
+	var cur1 platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req1.NamespacedName, &cur1); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Delete(ctx, &cur1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req1); err != nil {
+		t.Fatalf("pr-q1 teardown reconcile failed: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, req2); err != nil {
+		t.Fatalf("pr-q2 admission after slot freed failed: %v", err)
+	}
+	if err := cl.Get(ctx, req2.NamespacedName, &got2); err != nil {
+		t.Fatal(err)
+	}
+	if got2.Status.Phase != PhaseApplying {
+		t.Fatalf("expected pr-q2 to advance to Applying after slot freed, got %q", got2.Status.Phase)
+	}
+}
+
+func TestReconcilePSARestrictedAndNetworkPolicy(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+	cm, ps := newTestSubmission(t, "pr-hard")
+	ps.Spec.EnforcePSARestricted = true
+	ps.Spec.NetworkPolicy = true
+
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).
+		WithObjects(cm, ps).
+		Build()
+	kc, kubeCS, _ := newFakeKubeClients("pr-hard")
+
+	r := &PreviewSliceReconciler{
+		Client:        cl,
+		Scheme:        scheme,
+		KubeClients:   kc,
+		DeleteTimeout: 200 * time.Millisecond,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-hard"}}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("hardened apply reconcile failed: %v", err)
+	}
+
+	sysNS, err := kubeCS.CoreV1().Namespaces().Get(ctx, "as-pr-hard-system", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sysNS.Labels[config.LabelPSAEnforce] != "restricted" {
+		t.Fatalf("expected PSA restricted label on system NS, got %v", sysNS.Labels)
+	}
+	tenNS, err := kubeCS.CoreV1().Namespaces().Get(ctx, "as-pr-hard-team-alpha", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tenNS.Labels[config.LabelPSAEnforce] != "restricted" {
+		t.Fatalf("expected PSA restricted label on tenant NS, got %v", tenNS.Labels)
+	}
+	if _, err := kubeCS.NetworkingV1().NetworkPolicies("as-pr-hard-system").Get(ctx, config.SystemNetworkPolicyName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected %s NetworkPolicy created: %v", config.SystemNetworkPolicyName, err)
+	}
+
+	var got platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Delete(ctx, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("hardened delete reconcile failed: %v", err)
+	}
+	if _, err := kubeCS.NetworkingV1().NetworkPolicies("as-pr-hard-system").Get(ctx, config.SystemNetworkPolicyName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected NetworkPolicy deleted on teardown, got err=%v", err)
+	}
+}

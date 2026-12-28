@@ -71,6 +71,21 @@ const (
 
 	// AnnotationCertManagerInjectCA triggers cert-manager cainjector to populate webhook/conversion caBundle.
 	AnnotationCertManagerInjectCA = "cert-manager.io/inject-ca-from"
+
+	// LabelPSAEnforce sets Kubernetes Pod Security Admission enforce level on slice namespaces.
+	LabelPSAEnforce = "pod-security.kubernetes.io/enforce"
+
+	// LabelPSAEnforceVersion pins Pod Security Admission enforce version on slice namespaces.
+	LabelPSAEnforceVersion = "pod-security.kubernetes.io/enforce-version"
+
+	// LabelPSAWarn sets Kubernetes Pod Security Admission warn level on slice namespaces.
+	LabelPSAWarn = "pod-security.kubernetes.io/warn"
+
+	// LabelPSAAudit sets Kubernetes Pod Security Admission audit level on slice namespaces.
+	LabelPSAAudit = "pod-security.kubernetes.io/audit"
+
+	// SystemNetworkPolicyName is the default NetworkPolicy isolating a slice's system controller pod.
+	SystemNetworkPolicyName = "apislice-system-isolation"
 )
 
 // CertIssuerRef identifies a cert-manager Issuer or ClusterIssuer for webhook TLS provisioning.
@@ -271,6 +286,12 @@ type OperatorConfig struct {
 	WebhookTLSSecretName string `json:"webhookTLSSecretName,omitempty"`
 }
 
+// SecurityConfig enables optional slice-level Pod Security Admission and NetworkPolicy hardening.
+type SecurityConfig struct {
+	EnforcePSARestricted bool `json:"enforcePSARestricted,omitempty"`
+	NetworkPolicy        bool `json:"networkPolicy,omitempty"`
+}
+
 // AllowedResourceRule declares extra non-forbidden RBAC resources allowed for a target operator.
 type AllowedResourceRule struct {
 	APIGroup  string   `json:"apiGroup"`
@@ -291,6 +312,7 @@ type TargetConfig struct {
 	Kustomize               *KustomizeConfig      `json:"kustomize,omitempty"`
 	ControllerGen           *ControllerGenConfig  `json:"controllerGen,omitempty"`
 	Operator                *OperatorConfig       `json:"operator,omitempty"`
+	Security                *SecurityConfig       `json:"security,omitempty"`
 	ExtraAllowedResources   []AllowedResourceRule `json:"extraAllowedResources,omitempty"`
 	GoReferenceFiles        []string              `json:"goReferenceFiles"`
 	ManifestDirs            []string              `json:"manifestDirs"`
@@ -550,6 +572,16 @@ func (c *TargetConfig) EffectiveOperator() OperatorConfig {
 		}
 	}
 	return cfg
+}
+
+// EnforcePSARestricted reports whether slice namespaces should carry Pod Security Admission restricted labels.
+func (c *TargetConfig) EnforcePSARestricted() bool {
+	return c != nil && c.Security != nil && c.Security.EnforcePSARestricted
+}
+
+// NetworkPolicyEnabled reports whether apislice should synthesize a NetworkPolicy in as-<id>-system.
+func (c *TargetConfig) NetworkPolicyEnabled() bool {
+	return c != nil && c.Security != nil && c.Security.NetworkPolicy
 }
 
 // EffectiveAPIDiffPaths returns the paths checked by --mode=auto to detect API/CRD changes.

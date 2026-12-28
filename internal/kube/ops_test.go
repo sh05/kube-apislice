@@ -8,6 +8,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -136,5 +137,53 @@ func TestStreamControllerLogsNoPodsAndCustomDeployment(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "fake logs") {
 		t.Fatalf("expected fake logs stream output, got %q", buf.String())
+	}
+}
+
+func TestRecentSliceEventsSortingAndLimit(t *testing.T) {
+	base := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	kubeClient := kubefake.NewClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: config.PlatformNamespace}},
+		&eventsv1.Event{
+			ObjectMeta: metav1.ObjectMeta{Name: "ev-old", Namespace: config.PlatformNamespace},
+			Regarding:  corev1.ObjectReference{Name: "pr-ev"},
+			EventTime:  metav1.NewMicroTime(base.Add(-10 * time.Minute)),
+			Type:       corev1.EventTypeNormal,
+			Reason:     "Applied",
+			Note:       "oldest",
+		},
+		&eventsv1.Event{
+			ObjectMeta: metav1.ObjectMeta{Name: "ev-new", Namespace: config.PlatformNamespace},
+			Regarding:  corev1.ObjectReference{Name: "pr-ev"},
+			EventTime:  metav1.NewMicroTime(base),
+			Type:       corev1.EventTypeNormal,
+			Reason:     "Ready",
+			Note:       "newest",
+		},
+		&eventsv1.Event{
+			ObjectMeta: metav1.ObjectMeta{Name: "ev-mid", Namespace: config.PlatformNamespace},
+			Regarding:  corev1.ObjectReference{Name: "pr-ev"},
+			EventTime:  metav1.NewMicroTime(base.Add(-5 * time.Minute)),
+			Type:       corev1.EventTypeWarning,
+			Reason:     "QuotaExceeded",
+			Note:       "middle",
+		},
+		&eventsv1.Event{
+			ObjectMeta: metav1.ObjectMeta{Name: "ev-other", Namespace: config.PlatformNamespace},
+			Regarding:  corev1.ObjectReference{Name: "other-slice"},
+			EventTime:  metav1.NewMicroTime(base.Add(5 * time.Minute)),
+			Type:       corev1.EventTypeNormal,
+			Reason:     "Ready",
+			Note:       "ignore me",
+		},
+	)
+	clients := &Clients{Kube: kubeClient}
+
+	evs, err := RecentSliceEvents(context.Background(), clients, "pr-ev", 2)
+	if err != nil {
+		t.Fatalf("RecentSliceEvents failed: %v", err)
+	}
+	if len(evs) != 2 || evs[0].Reason != "Ready" || evs[1].Reason != "QuotaExceeded" {
+		t.Fatalf("expected newest 2 events [Ready, QuotaExceeded], got %+v", evs)
 	}
 }

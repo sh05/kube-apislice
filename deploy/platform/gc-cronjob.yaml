@@ -51,6 +51,12 @@ rules:
   - apiGroups: ["cert-manager.io"]
     resources: ["certificates"]
     verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: ["platform.apislice.sh05.dev"]
+    resources: ["previewslices"]
+    verbs: ["get", "list", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch", "delete"]
   # Dynamic slice CRs across isolated PR API groups (and shard CRs under base group).
   - apiGroups: ["*"]
     resources: ["*"]

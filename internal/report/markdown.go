@@ -13,11 +13,12 @@ import (
 
 // StatusReport bundles the live cluster status returned by `apislice status`.
 type StatusReport struct {
-	Record                   *state.PreviewRecord  `json:"record"`
-	LiveCRCount              int                   `json:"liveCRCount"`
-	LiveCRCountsByCRD        map[string]int        `json:"liveCRCountsByCRD,omitempty"`
-	ManagedRuntimeNamespaces []string              `json:"managedRuntimeNamespaces,omitempty"`
-	ControllerPods           []state.PodHealthInfo `json:"controllerPods,omitempty"`
+	Record                   *state.PreviewRecord   `json:"record"`
+	LiveCRCount              int                    `json:"liveCRCount"`
+	LiveCRCountsByCRD        map[string]int         `json:"liveCRCountsByCRD,omitempty"`
+	ManagedRuntimeNamespaces []string               `json:"managedRuntimeNamespaces,omitempty"`
+	ControllerPods           []state.PodHealthInfo  `json:"controllerPods,omitempty"`
+	RecentEvents             []state.SliceEventInfo `json:"recentEvents,omitempty"`
 }
 
 // StickyMarker returns the HTML comment marker used by CI workflows to upsert PR comments.
@@ -140,6 +141,22 @@ func FormatStatusMarkdown(rep StatusReport) string {
 	for _, s := range rec.VerificationScope.OutOfScope {
 		fmt.Fprintf(&b, "- %s\n", s)
 	}
+	if len(rep.RecentEvents) > 0 {
+		b.WriteString("\n#### Recent Events\n\n")
+		b.WriteString("| Time | Type | Reason | Action | Message |\n")
+		b.WriteString("|---|---|---|---|---|\n")
+		for _, ev := range rep.RecentEvents {
+			ts := "n/a"
+			if !ev.Timestamp.IsZero() {
+				ts = ev.Timestamp.UTC().Format(time.RFC3339)
+			}
+			action := ev.Action
+			if action == "" {
+				action = "-"
+			}
+			fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | `%s` | %s |\n", ts, ev.Type, ev.Reason, action, strings.ReplaceAll(ev.Note, "\n", " "))
+		}
+	}
 	return b.String()
 }
 
@@ -156,8 +173,8 @@ func FormatGCMarkdown(rep *kube.GCReport) string {
 	fmt.Fprintf(&b, "### apislice GC Report (`%s`)\n\n", mode)
 	fmt.Fprintf(&b, "- **Evaluated At**: `%s`\n", rep.EvaluatedAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(&b, "- **Default TTL**: `%s` (Stalled TTL: `%s`)\n", rep.DefaultTTL, rep.StalledTTL)
-	fmt.Fprintf(&b, "- **Summary**: total=`%d`, candidates=`%d`, deleted=`%d`, stalled=`%d`, failed=`%d`, skipped=`%d`\n\n",
-		rep.Total, rep.Candidates, rep.DeletedCount, rep.StalledCount, rep.FailedCount, rep.SkippedCount)
+	fmt.Fprintf(&b, "- **Summary**: total=`%d`, candidates=`%d`, deleted=`%d`, delegated=`%d`, stalled=`%d`, failed=`%d`, skipped=`%d`\n\n",
+		rep.Total, rep.Candidates, rep.DeletedCount, rep.DelegatedCount, rep.StalledCount, rep.FailedCount, rep.SkippedCount)
 
 	if len(rep.Items) == 0 {
 		b.WriteString("_No managed slices found._\n")
@@ -201,11 +218,13 @@ type DiffPlan struct {
 	TLSMode          string               `json:"tlsMode"`
 	CertIssuer       string               `json:"certIssuer,omitempty"`
 	CertTTL          string               `json:"certTTL,omitempty"`
-	Substitutions    int                  `json:"substitutions"`
-	ManifestCount    int                  `json:"manifestCount"`
-	CRDs             []state.CRDRecord    `json:"crds,omitempty"`
-	Members          []applyset.MemberRef `json:"members,omitempty"`
-	GuardrailPassed  bool                 `json:"guardrailPassed"`
+	Substitutions        int                  `json:"substitutions"`
+	ManifestCount        int                  `json:"manifestCount"`
+	EnforcePSARestricted bool                 `json:"enforcePSARestricted,omitempty"`
+	NetworkPolicy        bool                 `json:"networkPolicy,omitempty"`
+	CRDs                 []state.CRDRecord    `json:"crds,omitempty"`
+	Members              []applyset.MemberRef `json:"members,omitempty"`
+	GuardrailPassed      bool                 `json:"guardrailPassed"`
 }
 
 // FormatDiffMarkdown renders a DiffPlan as GitHub-flavored Markdown.
@@ -237,6 +256,8 @@ func FormatDiffMarkdown(plan DiffPlan) string {
 	fmt.Fprintf(&b, "| TLS Mode | `%s` |\n", tlsDesc)
 	fmt.Fprintf(&b, "| Rewrite Substitutions | `%d` |\n", plan.Substitutions)
 	fmt.Fprintf(&b, "| Manifests | `%d` |\n", plan.ManifestCount)
+	fmt.Fprintf(&b, "| PSA Restricted | `%v` |\n", plan.EnforcePSARestricted)
+	fmt.Fprintf(&b, "| System NetworkPolicy | `%v` |\n", plan.NetworkPolicy)
 	fmt.Fprintf(&b, "| Guardrails | **`%s`** |\n\n", guardrail)
 
 	if len(plan.ChangedAPIFiles) > 0 {

@@ -36,12 +36,14 @@ func main() {
 		metricsBindAddr     string
 		healthProbeBindAddr string
 		deleteTimeout       time.Duration
+		maxActiveSlices     int
 		leaderElect         bool
 		showVersion         bool
 	)
 	flag.StringVar(&metricsBindAddr, "metrics-bind-address", "0", "Address for Prometheus metrics (0 disables).")
 	flag.StringVar(&healthProbeBindAddr, "health-probe-bind-address", ":8081", "Address for health/readiness probes.")
 	flag.DurationVar(&deleteTimeout, "delete-timeout", 10*time.Second, "Per-reconcile teardown wait before reporting DeleteStalled and requeuing.")
+	flag.IntVar(&maxActiveSlices, "max-active-slices", 0, "Maximum concurrent active PreviewSlices (0 means unlimited).")
 	flag.BoolVar(&leaderElect, "leader-elect", false, "Enable leader election for multi-replica operator deployments.")
 	flag.BoolVar(&showVersion, "version", false, "Print build version metadata and exit.")
 	opts := zap.Options{Development: true}
@@ -82,11 +84,12 @@ func main() {
 	}
 
 	if err := (&operator.PreviewSliceReconciler{
-		Client:        mgr.GetClient(),
-		Scheme:        mgr.GetScheme(),
-		KubeClients:   kubeClients,
-		DeleteTimeout: deleteTimeout,
-		Recorder:      mgr.GetEventRecorder("apislice-operator"),
+		Client:          mgr.GetClient(),
+		Scheme:          mgr.GetScheme(),
+		KubeClients:     kubeClients,
+		DeleteTimeout:   deleteTimeout,
+		MaxActiveSlices: maxActiveSlices,
+		Recorder:        mgr.GetEventRecorder("apislice-operator"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "PreviewSlice")
 		os.Exit(1)

@@ -8,6 +8,7 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -585,5 +586,55 @@ func TestValidateBundleWorkloadRejections(t *testing.T) {
 		err := ValidateBundle(&b, opts)
 		assertViolation(t, err, "namespace")
 		assertViolation(t, err, "serviceAccountName")
+	})
+
+	t.Run("PSA restricted and NetworkPolicy enforcement", func(t *testing.T) {
+		sourceDir := filepath.Join("..", "..", "examples", "app-operator")
+		target, err := config.LoadTargetConfig(sourceDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsBundle, err := certs.GenerateWebhookTLS(config.WebhookServiceName, config.SystemNamespace("pr-np"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		npBundle, err := manifest.BuildBundle(manifest.BuildOptions{
+			PreviewID:            "pr-np",
+			Mode:                 config.ModeShard,
+			OutputDir:            sourceDir,
+			Target:               target,
+			Image:                "example.local/app-operator:pr-np",
+			TLS:                  tlsBundle,
+			EnforcePSARestricted: true,
+			NetworkPolicyEnabled: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		npOpts := ValidateOptions{
+			BaseGroup:            opts.BaseGroup,
+			TargetGroup:          opts.BaseGroup,
+			PreviewID:            "pr-np",
+			Plurals:              opts.Plurals,
+			Mode:                 config.ModeShard,
+			EnforcePSARestricted: true,
+			NetworkPolicyEnabled: true,
+		}
+		if err := ValidateBundle(npBundle, npOpts); err != nil {
+			t.Fatalf("expected valid PSA+NetworkPolicy bundle to pass, got: %v", err)
+		}
+
+		bad := *npBundle
+		sysNS := npBundle.SystemNamespace.DeepCopy()
+		delete(sysNS.Labels, config.LabelPSAEnforce)
+		bad.SystemNamespace = sysNS
+		np := npBundle.NetworkPolicy.DeepCopy()
+		np.Namespace = "other-ns"
+		np.Spec.PolicyTypes = []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}
+		bad.NetworkPolicy = np
+		vErr := ValidateBundle(&bad, npOpts)
+		assertViolation(t, vErr, config.LabelPSAEnforce)
+		assertViolation(t, vErr, "NetworkPolicy/")
+		assertViolation(t, vErr, "both Ingress and Egress")
 	})
 }

@@ -7,6 +7,7 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -47,6 +48,8 @@ type ValidateOptions struct {
 	WebhookServiceName    string
 	WebhookTLSSecretName  string
 	CertManagerEnabled    bool
+	EnforcePSARestricted  bool
+	NetworkPolicyEnabled  bool
 	ExtraAllowedResources []config.AllowedResourceRule
 }
 
@@ -109,7 +112,7 @@ func ValidateBundle(bundle *manifest.Bundle, opts ValidateOptions) error {
 		tlsSecretName = config.WebhookTLSSecretName
 	}
 
-	validateNamespaces(bundle, opts.PreviewID, systemNS, prefix, add)
+	validateNamespaces(bundle, opts.PreviewID, systemNS, prefix, opts.EnforcePSARestricted, add)
 	validateTLS(bundle, opts, systemNS, webhookSvc, tlsSecretName, add)
 	validateCRDs(bundle.CRDs, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
 	validateRBAC(bundle.ClusterRole, bundle.ClusterRoleBinding, opts, mode, systemNS, add)
@@ -256,6 +259,30 @@ func validateWorkloadResources(
 			add("%s volumes[%d] (%s): secret volume %q is forbidden (only %q is allowed)", owner, i, v.Name, v.Secret.SecretName, tlsSecretName)
 		}
 	}
+
+	if opts.NetworkPolicyEnabled && bundle.NetworkPolicy == nil {
+		add("NetworkPolicy is missing")
+	} else if bundle.NetworkPolicy != nil {
+		np := bundle.NetworkPolicy
+		if np.Namespace != systemNS {
+			add("NetworkPolicy/%s namespace %q must equal %q", np.Name, np.Namespace, systemNS)
+		}
+		if np.Name != config.SystemNetworkPolicyName {
+			add("NetworkPolicy name %q must equal %q", np.Name, config.SystemNetworkPolicyName)
+		}
+		if np.Labels[config.LabelPreviewID] != opts.PreviewID {
+			add("NetworkPolicy/%s missing label %s=%q", np.Name, config.LabelPreviewID, opts.PreviewID)
+		}
+		if np.Labels[applyset.LabelPartOf] != bundle.ApplySetID {
+			add("NetworkPolicy/%s missing label %s=%q", np.Name, applyset.LabelPartOf, bundle.ApplySetID)
+		}
+		if np.Spec.PodSelector.MatchLabels["app.kubernetes.io/name"] != opDep {
+			add("NetworkPolicy/%s spec.podSelector.matchLabels[app.kubernetes.io/name] %q must equal %q", np.Name, np.Spec.PodSelector.MatchLabels["app.kubernetes.io/name"], opDep)
+		}
+		if !slices.Contains(np.Spec.PolicyTypes, networkingv1.PolicyTypeIngress) || !slices.Contains(np.Spec.PolicyTypes, networkingv1.PolicyTypeEgress) {
+			add("NetworkPolicy/%s spec.policyTypes must include both Ingress and Egress (got %v)", np.Name, np.Spec.PolicyTypes)
+		}
+	}
 }
 
 func validateTLS(bundle *manifest.Bundle, opts ValidateOptions, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
@@ -311,7 +338,7 @@ func validateTLS(bundle *manifest.Bundle, opts ValidateOptions, systemNS, webhoo
 	}
 }
 
-func validateNamespaces(bundle *manifest.Bundle, previewID, systemNS, prefix string, add func(string, ...any)) {
+func validateNamespaces(bundle *manifest.Bundle, previewID, systemNS, prefix string, enforcePSA bool, add func(string, ...any)) {
 	if bundle.SystemNamespace == nil {
 		add("SystemNamespace is missing")
 	} else {
@@ -323,6 +350,9 @@ func validateNamespaces(bundle *manifest.Bundle, previewID, systemNS, prefix str
 		}
 		if bundle.SystemNamespace.Labels[applyset.LabelPartOf] != bundle.ApplySetID {
 			add("SystemNamespace/%s missing label %s=%q", bundle.SystemNamespace.Name, applyset.LabelPartOf, bundle.ApplySetID)
+		}
+		if enforcePSA && bundle.SystemNamespace.Labels[config.LabelPSAEnforce] != "restricted" {
+			add("SystemNamespace/%s missing label %s=restricted", bundle.SystemNamespace.Name, config.LabelPSAEnforce)
 		}
 	}
 	if len(bundle.TenantNamespaces) == 0 {
@@ -340,6 +370,9 @@ func validateNamespaces(bundle *manifest.Bundle, previewID, systemNS, prefix str
 		}
 		if ns.Labels[applyset.LabelPartOf] != bundle.ApplySetID {
 			add("TenantNamespace/%s missing label %s=%q", ns.Name, applyset.LabelPartOf, bundle.ApplySetID)
+		}
+		if enforcePSA && ns.Labels[config.LabelPSAEnforce] != "restricted" {
+			add("TenantNamespace/%s missing label %s=restricted", ns.Name, config.LabelPSAEnforce)
 		}
 	}
 }

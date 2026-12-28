@@ -202,3 +202,51 @@ func isPodReady(pod *corev1.Pod) bool {
 	}
 	return false
 }
+
+// RecentSliceEvents lists events.k8s.io/v1 Events in apislice-system related to previewID,
+// sorted newest-first and capped at limit (default 10 when limit <= 0).
+func RecentSliceEvents(ctx context.Context, clients *Clients, previewID string, limit int) ([]state.SliceEventInfo, error) {
+	if err := config.ValidatePreviewID(previewID); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	evList, err := clients.Kube.EventsV1().Events(config.PlatformNamespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []state.SliceEventInfo
+	for _, ev := range evList.Items {
+		if ev.Regarding.Name != previewID {
+			continue
+		}
+		ts := ev.EventTime.Time
+		if ts.IsZero() {
+			ts = ev.CreationTimestamp.Time
+		}
+		out = append(out, state.SliceEventInfo{
+			Timestamp: ts.UTC(),
+			Type:      ev.Type,
+			Reason:    ev.Reason,
+			Action:    ev.Action,
+			Note:      ev.Note,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Timestamp.Equal(out[j].Timestamp) {
+			return out[i].Timestamp.After(out[j].Timestamp)
+		}
+		if out[i].Reason != out[j].Reason {
+			return out[i].Reason < out[j].Reason
+		}
+		return out[i].Note < out[j].Note
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}

@@ -184,6 +184,8 @@ func BuildPreviewSliceSubmission(
 			CRDs:                  crds,
 			Operator:              opSpec,
 			ExtraAllowedResources: extra,
+			EnforcePSARestricted:  bundle.SystemNamespace != nil && bundle.SystemNamespace.Labels[config.LabelPSAEnforce] == "restricted",
+			NetworkPolicy:         bundle.NetworkPolicy != nil,
 		},
 	}
 	return cm, ps, nil

@@ -937,7 +937,7 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	opRenderDir := filepath.Join(tmp, "op-render")
 	runCmd(t, repoRoot, cliBin, "render",
 		"--id", "pr-op", "--mode", "shard", "--source", prShardSrc, "--image", prShardImg,
-		"--tenant-namespaces", "team-alpha", "--emit-cr", "--out", opRenderDir)
+		"--tenant-namespaces", "team-alpha", "--enforce-psa-restricted", "--network-policy", "--emit-cr", "--out", opRenderDir)
 
 	ciSA := "system:serviceaccount:" + config.PlatformNamespace + ":apislice-ci-submitter"
 	// Verify low-privilege CI submitter is denied direct Namespace and CRD creation.
@@ -967,6 +967,37 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	opSysNS, _, _ := unstructured.NestedString(opReadyObj.Object, "status", "systemNamespace")
 	if certExp == "" || opSysNS != "as-pr-op-system" {
 		t.Fatalf("unexpected Ready PreviewSlice pr-op status: certExpiresAt=%q systemNamespace=%q", certExp, opSysNS)
+	}
+
+	// Verify PSA restricted labels and system NetworkPolicy synthesized by apislice-operator.
+	for _, nsName := range []string{"as-pr-op-system", "as-pr-op-team-alpha"} {
+		nsObj, nsErr := clients.Kube.CoreV1().Namespaces().Get(ctx, nsName, metav1.GetOptions{})
+		if nsErr != nil || nsObj.Labels[config.LabelPSAEnforce] != "restricted" {
+			t.Fatalf("expected %s=%q on %s, got labels=%v err=%v", config.LabelPSAEnforce, "restricted", nsName, nsObj.Labels, nsErr)
+		}
+	}
+	npObj, npErr := clients.Kube.NetworkingV1().NetworkPolicies("as-pr-op-system").Get(ctx, config.SystemNetworkPolicyName, metav1.GetOptions{})
+	if npErr != nil || npObj.Labels[config.LabelPreviewID] != "pr-op" {
+		t.Fatalf("expected NetworkPolicy %s in as-pr-op-system, got labels=%v err=%v", config.SystemNetworkPolicyName, npObj.Labels, npErr)
+	}
+
+	// Verify apislice status --events returns events.k8s.io/v1 Events (Applied / Ready).
+	evStatusOut := runCmdOutput(t, repoRoot, cliBin, "status", "--id", "pr-op", "--events",
+		"--kubeconfig", kubeconfig, "--context", kubeContext, "--json")
+	var evStatusRep struct {
+		RecentEvents []state.SliceEventInfo `json:"recentEvents"`
+	}
+	if err := json.Unmarshal([]byte(evStatusOut), &evStatusRep); err != nil {
+		t.Fatalf("unmarshal status --events JSON %q: %v", evStatusOut, err)
+	}
+	hasReadyEv := false
+	for _, ev := range evStatusRep.RecentEvents {
+		if ev.Reason == "Ready" || ev.Reason == "Applied" {
+			hasReadyEv = true
+		}
+	}
+	if !hasReadyEv {
+		t.Fatalf("expected Applied/Ready event in status --events output, got %+v", evStatusRep.RecentEvents)
 	}
 
 	// Verify Day-2 CLI subcommands: apislice extend (syncs PreviewSlice.spec.ttl) and apislice logs.
