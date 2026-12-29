@@ -81,6 +81,26 @@ on:
         required: false
         type: string
         default: "1.27"
+      apislice-version:
+        description: "Optional kube-apislice release tag (e.g. v0.1.0) downloaded with SHA-256 verification; empty builds local ./cmd/apislice or runs go install @latest"
+        required: false
+        type: string
+        default: ""
+      enforce-psa-restricted:
+        description: "Pass --enforce-psa-restricted to apislice render/apply"
+        required: false
+        type: boolean
+        default: false
+      network-policy:
+        description: "Pass --network-policy to apislice render/apply"
+        required: false
+        type: boolean
+        default: false
+      include-events:
+        description: "Pass --events to apislice status outputs"
+        required: false
+        type: boolean
+        default: true
     secrets:
       KUBECONFIG_B64:
         description: "Base64-encoded kubeconfig for the shared staging cluster"
@@ -128,9 +148,39 @@ jobs:
         with:
           go-version: ${{ inputs.go-version }}
 
-      - name: Build apislice CLI and install controller-gen
+      - name: Install apislice CLI and controller-gen
+        env:
+          APISLICE_VERSION: ${{ inputs.apislice-version }}
         run: |
-          make tools build
+          set -euo pipefail
+          BIN_DIR="${RUNNER_TEMP}/apislice-bin"
+          mkdir -p "${BIN_DIR}"
+          GOBIN="${BIN_DIR}" go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
+          if [ -n "$APISLICE_VERSION" ]; then
+            RAW_ARCH="$(uname -m)"
+            case "$RAW_ARCH" in
+              x86_64|amd64) ARCH="amd64" ;;
+              aarch64|arm64) ARCH="arm64" ;;
+              *)
+                echo "Unsupported runner architecture: ${RAW_ARCH}" >&2
+                exit 1
+                ;;
+            esac
+            DL_DIR="$(mktemp -d "${RUNNER_TEMP}/apislice-dl-XXXXXX")"
+            TARBALL="apislice-${APISLICE_VERSION}-linux-${ARCH}.tar.gz"
+            BASE_URL="https://github.com/sh05/kube-apislice/releases/download/${APISLICE_VERSION}"
+            curl -fsSLo "${DL_DIR}/${TARBALL}" "${BASE_URL}/${TARBALL}"
+            curl -fsSLo "${DL_DIR}/checksums.txt" "${BASE_URL}/checksums.txt"
+            (cd "${DL_DIR}" && grep " ${TARBALL}$" checksums.txt | sha256sum --check)
+            tar -xzf "${DL_DIR}/${TARBALL}" -C "${DL_DIR}" apislice
+            mv "${DL_DIR}/apislice" "${BIN_DIR}/apislice"
+            chmod +x "${BIN_DIR}/apislice"
+            rm -rf "${DL_DIR}"
+          elif [ -f "./cmd/apislice/main.go" ]; then
+            go build -o "${BIN_DIR}/apislice" ./cmd/apislice
+          else
+            GOBIN="${BIN_DIR}" go install github.com/sh05/kube-apislice/cmd/apislice@latest
+          fi
 
       - name: Write isolated kubeconfig
         env:
@@ -153,9 +203,13 @@ jobs:
           USE_OPERATOR: ${{ inputs.use-operator }}
           WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
           SKIP_BUILD: ${{ inputs.skip-build }}
+          ENFORCE_PSA_RESTRICTED: ${{ inputs.enforce-psa-restricted }}
+          NETWORK_POLICY: ${{ inputs.network-policy }}
           KUBE_CONTEXT: ${{ inputs.kube-context }}
         run: |
           KCFG="${RUNNER_TEMP}/apislice-kubeconfig.yaml"
+          APISLICE_BIN="${RUNNER_TEMP}/apislice-bin/apislice"
+          CONTROLLER_GEN_BIN="${RUNNER_TEMP}/apislice-bin/controller-gen"
           CTX_ARGS=()
           if [ -n "$KUBE_CONTEXT" ]; then
             CTX_ARGS+=(--context "$KUBE_CONTEXT")
@@ -172,21 +226,43 @@ jobs:
           if [ -n "$CERT_ISSUER" ]; then
             CERT_ARGS+=(--cert-issuer "$CERT_ISSUER")
           fi
+          SEC_ARGS=()
+          if [ "$ENFORCE_PSA_RESTRICTED" = "true" ]; then
+            SEC_ARGS+=(--enforce-psa-restricted)
+          fi
+          if [ "$NETWORK_POLICY" = "true" ]; then
+            SEC_ARGS+=(--network-policy)
+          fi
           if [ "$USE_OPERATOR" = "true" ]; then
-            ./bin/apislice render \
+            "$APISLICE_BIN" render \
               --id "$PREVIEW_ID" \
               --source "$SOURCE_DIR" \
               --mode "$MODE" \
               --base-ref "$BASE_REF" \
               --tenant-namespaces "$TENANTS" \
               --ttl "$TTL" \
-              --controller-gen ./bin/controller-gen \
+              --controller-gen "$CONTROLLER_GEN_BIN" \
               --emit-cr \
               --out "${RUNNER_TEMP}/apislice-render" \
               "${IMG_ARGS[@]}" \
-              "${CERT_ARGS[@]}"
+              "${CERT_ARGS[@]}" \
+              "${SEC_ARGS[@]}"
             kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system apply -f "${RUNNER_TEMP}/apislice-render/previewslice.yaml"
-            DEADLINE_SEC=$(date -d "+$(echo "$WAIT_TIMEOUT" | sed 's/s$//')" +%s 2>/dev/null || echo $(( $(date +%s) + 180 )))
+            DEADLINE_SEC=$(python3 - <<'PY'
+          import os, re, time
+          raw = os.environ.get("WAIT_TIMEOUT", "").strip()
+          total = 0
+          if raw.isdigit():
+              total = int(raw)
+          elif raw:
+              m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", raw)
+              if m:
+                  total = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+          if total <= 0:
+              total = 180
+          print(int(time.time()) + total)
+          PY
+            )
             while true; do
               PHASE=$(kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system get previewslice "$PREVIEW_ID" -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
               if [ "$PHASE" = "Ready" ]; then
@@ -205,20 +281,21 @@ jobs:
               sleep 3
             done
           else
-            ./bin/apislice apply \
+            "$APISLICE_BIN" apply \
               --id "$PREVIEW_ID" \
               --source "$SOURCE_DIR" \
               --mode "$MODE" \
               --base-ref "$BASE_REF" \
               --tenant-namespaces "$TENANTS" \
               --ttl "$TTL" \
-              --controller-gen ./bin/controller-gen \
+              --controller-gen "$CONTROLLER_GEN_BIN" \
               --kubeconfig "$KCFG" \
               "${CTX_ARGS[@]}" \
               "${BUILD_ARGS[@]}" \
               "${IMG_ARGS[@]}" \
-              "${CERT_ARGS[@]}"
-            ./bin/apislice wait \
+              "${CERT_ARGS[@]}" \
+              "${SEC_ARGS[@]}"
+            "$APISLICE_BIN" wait \
               --id "$PREVIEW_ID" \
               --timeout "$WAIT_TIMEOUT" \
               --kubeconfig "$KCFG" \
@@ -230,14 +307,20 @@ jobs:
         if: always() && inputs.action == 'apply'
         env:
           PREVIEW_ID: ${{ inputs.preview-id }}
+          INCLUDE_EVENTS: ${{ inputs.include-events }}
           KUBE_CONTEXT: ${{ inputs.kube-context }}
         run: |
           KCFG="${RUNNER_TEMP}/apislice-kubeconfig.yaml"
+          APISLICE_BIN="${RUNNER_TEMP}/apislice-bin/apislice"
           CTX_ARGS=()
           if [ -n "$KUBE_CONTEXT" ]; then
             CTX_ARGS+=(--context "$KUBE_CONTEXT")
           fi
-          if ./bin/apislice status --id "$PREVIEW_ID" --json --kubeconfig "$KCFG" "${CTX_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.json"; then
+          EVENT_ARGS=()
+          if [ "$INCLUDE_EVENTS" = "true" ]; then
+            EVENT_ARGS+=(--events)
+          fi
+          if "$APISLICE_BIN" status --id "$PREVIEW_ID" --json --kubeconfig "$KCFG" "${CTX_ARGS[@]}" "${EVENT_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.json"; then
             jq -r '
               "preview-id=" + .record.previewID,
               "mode=" + (.record.mode // "group"),
@@ -246,7 +329,7 @@ jobs:
               "applyset-id=" + .record.applySetID
             ' "${RUNNER_TEMP}/apislice-status.json" >> "$GITHUB_OUTPUT"
           fi
-          if ./bin/apislice status --id "$PREVIEW_ID" --markdown --kubeconfig "$KCFG" "${CTX_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.md"; then
+          if "$APISLICE_BIN" status --id "$PREVIEW_ID" --markdown --kubeconfig "$KCFG" "${CTX_ARGS[@]}" "${EVENT_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.md"; then
             cat "${RUNNER_TEMP}/apislice-status.md" >> "$GITHUB_STEP_SUMMARY"
           fi
 
@@ -281,6 +364,7 @@ jobs:
           KUBE_CONTEXT: ${{ inputs.kube-context }}
         run: |
           KCFG="${RUNNER_TEMP}/apislice-kubeconfig.yaml"
+          APISLICE_BIN="${RUNNER_TEMP}/apislice-bin/apislice"
           CTX_ARGS=()
           if [ -n "$KUBE_CONTEXT" ]; then
             CTX_ARGS+=(--context "$KUBE_CONTEXT")
@@ -288,7 +372,7 @@ jobs:
           if [ "$USE_OPERATOR" = "true" ]; then
             kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system delete previewslice "$PREVIEW_ID" --wait=true --timeout="$DELETE_TIMEOUT"
           else
-            ./bin/apislice delete \
+            "$APISLICE_BIN" delete \
               --id "$PREVIEW_ID" \
               --timeout "$DELETE_TIMEOUT" \
               --json \

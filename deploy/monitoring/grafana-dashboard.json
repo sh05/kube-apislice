@@ -2,7 +2,7 @@
   "title": "kube-apislice Operator Overview",
   "uid": "kube-apislice-operator",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
   "tags": ["kubernetes", "kube-apislice", "operator"],
   "time": {
@@ -55,6 +55,30 @@
         {
           "expr": "apislice_operator_cert_expiry_timestamp_seconds - time()",
           "legendFormat": "{{preview_id}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Active Slices Occupying Capacity",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "expr": "apislice_operator_active_slices",
+          "legendFormat": "active"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Quota Admission Deferrals (Total)",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        {
+          "expr": "apislice_operator_quota_rejections_total",
+          "legendFormat": "deferrals"
         }
       ]
     }

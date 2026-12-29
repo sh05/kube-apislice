@@ -163,7 +163,7 @@ flowchart LR
 | [`docs/onboarding.md`](docs/onboarding.md) | 既存 Kubebuilder / Operator SDK プロジェクトへの 5 分導入ガイド |
 | [`deploy/operator/`](deploy/operator/) | `PreviewSlice` CRD、`manager.yaml`（`:8080/metrics`）、`ci-submitter-rbac.yaml`、`kustomization.yaml`（`kubectl apply -k` 一発導入）、マルチアーキ対応 `Dockerfile.operator` |
 | [`deploy/platform/gc-cronjob.yaml`](deploy/platform/gc-cronjob.yaml) | `apislice-system/apislice-gc` CronJob・`apislice-platform` SA / RBAC マニフェスト（`kustomization.yaml` 同梱） |
-| [`deploy/platform/Dockerfile.apislice`](deploy/platform/Dockerfile.apislice) | GC CronJob 等で使う `apislice` 最小コンテナイメージ定義（`FROM scratch`、マルチアーキ `ARG TARGETARCH` 対応） |
+| [`deploy/platform/Dockerfile.apislice`](deploy/platform/Dockerfile.apislice) | GC CronJob 等で使う `apislice` 最小コンテナイメージ定義（`gcr.io/distroless/static-debian12:nonroot` digest 固定・CA 証明書同梱・マルチアーキ `ARG TARGETARCH` 対応） |
 | [`.github/release.yml`](.github/release.yml) | 自動リリースノート生成のラベルカテゴリ定義 |
 | [`deploy/staging/`](deploy/staging/) | プラットフォーム Namespace、4 種のプラットフォーム VAP（`apislice-routing-label-guard` の任意 SA 名対応・`apislice-platform-gc-guard` 追加）、共有ステージング VAP、共有 `staging-policy-controller` マニフェスト |
 | [`.github/renovate.json`](.github/renovate.json) | Renovate 設定（`go.mod` / `examples/app-operator/go.mod` / Actions / `Makefile` `controller-gen` / `ci.yaml` `KUSTOMIZE_VERSION`、`osvVulnerabilityAlerts`、`minimumReleaseAge`、`gomodTidy`） |
@@ -503,7 +503,7 @@ make kind-down
 
 ## CI パイプライン連携例
 
-再利用可能ワークフロー [`.github/workflows/apislice-preview.yaml`](.github/workflows/apislice-preview.yaml)（`workflow_call`）を同梱しています。`apply` / `wait` / `status --markdown` の `$GITHUB_STEP_SUMMARY` 出力＋ sticky PR コメント（`<!-- apislice-status:<id> -->`）の upsert、`use-operator`（`PreviewSlice` CR モード）・`cert-issuer` 指定、および PR クローズ時の `delete` までを分離 kubeconfig で実行します。
+再利用可能ワークフロー [`.github/workflows/apislice-preview.yaml`](.github/workflows/apislice-preview.yaml)（`workflow_call`）を同梱しています。外部リポジトリからの呼び出し（`apislice-version` 指定時の SHA-256 検証付きリリース取得 / ローカルビルド / `go install`）、`apply` / `wait` / `status --markdown`（`include-events` で `--events` 付与）の `$GITHUB_STEP_SUMMARY` 出力＋ sticky PR コメント（`<!-- apislice-status:<id> -->`）の upsert、`use-operator`（`PreviewSlice` CR モード）・`cert-issuer`・`enforce-psa-restricted`・`network-policy` 指定、および PR クローズ時の `delete` までを分離 kubeconfig で実行します。
 
 ```yaml
 jobs:
