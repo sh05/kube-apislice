@@ -209,11 +209,30 @@ func BuildPreviewSliceSubmission(
 
 	var opSpec *platformv1alpha1.PreviewSliceOperator
 	if target.Operator != nil {
+		var extraNS, extraPod map[string]string
+		if len(target.Operator.ExtraNamespaceLabels) > 0 {
+			extraNS = make(map[string]string, len(target.Operator.ExtraNamespaceLabels))
+			for k, v := range target.Operator.ExtraNamespaceLabels {
+				extraNS[k] = v
+			}
+		}
+		if len(target.Operator.ExtraPodLabels) > 0 {
+			extraPod = make(map[string]string, len(target.Operator.ExtraPodLabels))
+			for k, v := range target.Operator.ExtraPodLabels {
+				extraPod[k] = v
+			}
+		}
 		opSpec = &platformv1alpha1.PreviewSliceOperator{
 			ServiceAccountName:   target.Operator.ServiceAccountName,
 			DeploymentName:       target.Operator.DeploymentName,
 			WebhookServiceName:   target.Operator.WebhookServiceName,
 			WebhookTLSSecretName: target.Operator.WebhookTLSSecretName,
+			Args:                 append([]string(nil), target.Operator.Args...),
+			WebhookCertDir:       target.Operator.WebhookCertDir,
+			WebhookPort:          target.Operator.WebhookPort,
+			HealthPort:           target.Operator.HealthPort,
+			ExtraNamespaceLabels: extraNS,
+			ExtraPodLabels:       extraPod,
 		}
 	}
 	var extra []platformv1alpha1.PreviewSliceAllowedResource

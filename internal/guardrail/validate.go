@@ -143,7 +143,9 @@ func ValidateBundle(bundle *manifest.Bundle, opts ValidateOptions) error {
 	validateCRDs(bundle.CRDs, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
 	validateRBAC(bundle.ClusterRole, bundle.ClusterRoleBinding, opts, mode, systemNS, add)
 	validateWorkloadResources(bundle, opts, systemNS, opSA, opDep, webhookSvc, tlsSecretName, add)
-	validateValidatingWebhook(bundle.ValidatingWebhook, opts, mode, systemNS, tlsSecretName, add)
+	if bundle.ValidatingWebhook != nil {
+		validateValidatingWebhook(bundle.ValidatingWebhook, opts, mode, systemNS, tlsSecretName, add)
+	}
 	if bundle.MutatingWebhook != nil {
 		validateMutatingWebhook(bundle.MutatingWebhook, opts, mode, systemNS, tlsSecretName, add)
 	}
@@ -152,6 +154,21 @@ func ValidateBundle(bundle *manifest.Bundle, opts ValidateOptions) error {
 		return &ValidationError{Violations: violations}
 	}
 	return nil
+}
+
+func bundleNeedsWebhookTLS(bundle *manifest.Bundle) bool {
+	if bundle == nil {
+		return false
+	}
+	if bundle.ValidatingWebhook != nil || bundle.MutatingWebhook != nil {
+		return true
+	}
+	for _, crd := range bundle.CRDs {
+		if crd != nil && crd.Spec.Conversion != nil && crd.Spec.Conversion.Strategy == apiextensionsv1.WebhookConverter {
+			return true
+		}
+	}
+	return false
 }
 
 func validateWorkloadResources(
@@ -179,7 +196,9 @@ func validateWorkloadResources(
 	}
 
 	if bundle.Service == nil {
-		add("Service is missing")
+		if bundleNeedsWebhookTLS(bundle) {
+			add("Service is missing")
+		}
 	} else {
 		svc := bundle.Service
 		if svc.Namespace != systemNS {
@@ -319,6 +338,7 @@ func validateWorkloadResources(
 }
 
 func validateTLS(bundle *manifest.Bundle, opts ValidateOptions, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
+	needsTLS := bundleNeedsWebhookTLS(bundle)
 	if !opts.CertManagerEnabled {
 		if bundle.Certificate != nil {
 			add("unexpected cert-manager Certificate when cert-manager mode is disabled")
@@ -329,7 +349,9 @@ func validateTLS(bundle *manifest.Bundle, opts ValidateOptions, systemNS, webhoo
 		add("cert-manager mode must not include static TLS Secret")
 	}
 	if bundle.Certificate == nil {
-		add("cert-manager Certificate is missing")
+		if needsTLS {
+			add("cert-manager Certificate is missing")
+		}
 		return
 	}
 	cert := bundle.Certificate

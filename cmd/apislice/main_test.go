@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	platformv1alpha1 "github.com/sh05/kube-apislice/api/v1alpha1"
 	"github.com/sh05/kube-apislice/internal/doctor"
 	"github.com/sh05/kube-apislice/internal/report"
 	"github.com/sh05/kube-apislice/internal/version"
@@ -205,5 +208,86 @@ func TestCmdInitAndCompletion(t *testing.T) {
 	}
 	if err := cmdCompletion([]string{"powershell"}); err == nil {
 		t.Fatal("expected unsupported shell error")
+	}
+	zshScript, err := captureStdout(t, func() error {
+		return cmdCompletion([]string{"zsh"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantFlag := range []string{"--push", "--build", "--from-previewslice", "--direct"} {
+		if !strings.Contains(zshScript, wantFlag) {
+			t.Fatalf("zsh completion missing flag %q", wantFlag)
+		}
+	}
+}
+
+func TestStatusFromPreviewSlice(t *testing.T) {
+	ps := &platformv1alpha1.PreviewSlice{
+		ObjectMeta: metav1.ObjectMeta{Name: "pr-ps", Namespace: "apislice-system"},
+		Spec: platformv1alpha1.PreviewSliceSpec{
+			PreviewID:   "pr-ps",
+			Mode:        "group",
+			BaseGroup:   "widgets.example.io",
+			TargetGroup: "pr-ps.widgets.example.io",
+			Image:       "ghcr.io/org/widget:pr-ps",
+			TTL:         "12h",
+			CRDs: []platformv1alpha1.PreviewSliceCRD{
+				{Kind: "Widget", Plural: "widgets", Versions: []string{"v1alpha1"}, StorageVersion: "v1alpha1"},
+			},
+		},
+		Status: platformv1alpha1.PreviewSliceStatus{
+			Phase:                    "Ready",
+			ApplySetID:               "applyset-test",
+			TargetGroup:              "pr-ps.widgets.example.io",
+			SystemNamespace:          "as-pr-ps-system",
+			TenantNamespaces:         []string{"as-pr-ps-team-alpha"},
+			ManagedRuntimeNamespaces: []string{"as-pr-ps-rt-1"},
+			LiveCRCount:              2,
+		},
+	}
+	rep := statusFromPreviewSlice(ps)
+	if rep.Record.PreviewID != "pr-ps" || rep.Record.SystemNamespace != "as-pr-ps-system" || rep.LiveCRCount != 2 || len(rep.ManagedRuntimeNamespaces) != 1 {
+		t.Fatalf("unexpected StatusReport from PreviewSlice: %+v (rec=%+v)", rep, rep.Record)
+	}
+	md := report.FormatStatusMarkdown(rep)
+	if !strings.Contains(md, "<!-- apislice-status:pr-ps -->") || !strings.Contains(md, "as-pr-ps-rt-1") {
+		t.Fatalf("unexpected markdown from PreviewSlice status:\n%s", md)
+	}
+}
+
+func TestCmdRenderGroupModePassesResidualAudit(t *testing.T) {
+	srcDir, err := filepath.Abs(filepath.Join("..", "..", "examples", "app-operator"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgPath, err := filepath.Abs(filepath.Join("..", "..", "bin", "controller-gen"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outDir := t.TempDir()
+	_, err = captureStdout(t, func() error {
+		return cmdRender(context.Background(), []string{
+			"--id", "pr-grp",
+			"--mode", "group",
+			"--source", srcDir,
+			"--controller-gen", cgPath,
+			"--emit-cr",
+			"--out", outDir,
+		})
+	})
+	if err != nil {
+		t.Fatalf("cmdRender --mode group failed (expected ResidualAudit to pass): %v", err)
+	}
+	depBytes, err := os.ReadFile(filepath.Join(outDir, "manifests", "40-deployment.yaml"))
+	if err != nil {
+		t.Fatalf("read rendered 40-deployment.yaml: %v", err)
+	}
+	depStr := string(depBytes)
+	if strings.Contains(depStr, "APISLICE_BASE_GROUP") {
+		t.Fatalf("40-deployment.yaml must not inject APISLICE_BASE_GROUP:\n%s", depStr)
+	}
+	if !strings.Contains(depStr, "APISLICE_TARGET_GROUP") {
+		t.Fatalf("40-deployment.yaml missing APISLICE_TARGET_GROUP:\n%s", depStr)
 	}
 }

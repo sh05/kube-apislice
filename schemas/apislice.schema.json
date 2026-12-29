@@ -25,6 +25,15 @@
       "minLength": 1,
       "description": "Logical operator name."
     },
+    "defaultMode": {
+      "type": "string",
+      "enum": [
+        "group",
+        "auto",
+        "shard"
+      ],
+      "description": "Default slice mode when --mode is omitted (defaults safely to 'group')."
+    },
     "baseGroup": {
       "type": "string",
       "minLength": 1,
@@ -138,6 +147,43 @@
         },
         "webhookTLSSecretName": {
           "type": "string"
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional CLI arguments injected into the operator container (supports {{.PreviewID}}, {{.HandlerID}}, {{.ShardMode}}, {{.ManagedNamespacePrefix}}, {{.SystemNamespace}}, {{.WebhookCertDir}}, {{.WebhookPort}}, {{.TargetGroup}}, {{.BaseGroup}})."
+        },
+        "webhookCertDir": {
+          "type": "string",
+          "description": "Absolute directory path where webhook TLS certificates are mounted (default /tmp/k8s-webhook-server/serving-certs)."
+        },
+        "webhookPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Container port for webhook server (default 9443)."
+        },
+        "healthPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Container port for health/readiness probes (default 8081)."
+        },
+        "extraNamespaceLabels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional extra labels applied to slice system and tenant namespaces (reserved prefixes apislice.sh05.dev/, applyset.kubernetes.io/, and pod-security.kubernetes.io/ are rejected)."
+        },
+        "extraPodLabels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional extra labels applied to slice operator Deployment and Pod template (reserved prefixes apislice.sh05.dev/ and applyset.kubernetes.io/ are rejected)."
         }
       }
     },

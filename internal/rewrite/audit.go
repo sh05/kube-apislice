@@ -179,7 +179,7 @@ func ResidualAudit(outputDir string, target *config.TargetConfig, targetGroup st
 		return nil, fmt.Errorf("walk outputDir: %w", err)
 	}
 	for _, rel := range files {
-		if config.IsConfigFile(rel) {
+		if config.IsConfigFile(rel) || strings.HasSuffix(rel, "_test.go") {
 			continue
 		}
 		if !strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, ".yaml") && !strings.HasSuffix(rel, ".yml") {

@@ -10,7 +10,11 @@ import (
 	"sort"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
 
@@ -65,7 +69,11 @@ func Generate(opts Options) (*config.TargetConfig, []byte, error) {
 	}
 	if dirExists(filepath.Join(absSource, "config", "samples")) {
 		kustomize.SamplesDir = "config/samples"
+		applySampleProbeSpecs(filepath.Join(absSource, "config", "samples"), baseGroup, crds)
 	}
+
+	cgCfg := discoverControllerGen(absSource, kustomize.RBACFile)
+	opCfg := discoverOperatorConfig(absSource)
 
 	var manifestDirs []string
 	for _, rel := range []string{
@@ -92,9 +100,12 @@ func Generate(opts Options) (*config.TargetConfig, []byte, error) {
 		APIVersion:       "apislice.sh05.dev/v1alpha1",
 		Kind:             "SliceConfig",
 		Name:             name,
+		DefaultMode:      config.ModeGroup,
 		BaseGroup:        baseGroup,
 		CRDs:             crds,
 		Kustomize:        kustomize,
+		ControllerGen:    cgCfg,
+		Operator:         opCfg,
 		GoReferenceFiles: goRefs,
 		ManifestDirs:     manifestDirs,
 		APIDiffPaths:     []string{"api/", "config/crd/"},
@@ -237,6 +248,129 @@ func discoverGoReferenceFiles(absSource, baseGroup string) ([]string, error) {
 	}
 	sort.Strings(refs)
 	return refs, nil
+}
+
+func discoverControllerGen(absSource, rbacRel string) *config.ControllerGenConfig {
+	roleName := "manager-role"
+	if rbacRel != "" {
+		if raw, err := os.ReadFile(filepath.Join(absSource, filepath.FromSlash(rbacRel))); err == nil {
+			var cr rbacv1.ClusterRole
+			if yaml.Unmarshal(raw, &cr) == nil && strings.TrimSpace(cr.Name) != "" {
+				roleName = strings.TrimSpace(cr.Name)
+			}
+		}
+	}
+	internalPaths := "./..."
+	switch {
+	case dirExists(filepath.Join(absSource, "internal")):
+		internalPaths = "./internal/..."
+	case dirExists(filepath.Join(absSource, "controllers")):
+		internalPaths = "./controllers/..."
+	}
+	return &config.ControllerGenConfig{
+		APIPaths:      "./api/...",
+		InternalPaths: internalPaths,
+		RBACRoleName:  roleName,
+	}
+}
+
+func discoverOperatorConfig(absSource string) *config.OperatorConfig {
+	mgrPath := filepath.Join(absSource, "config", "manager", "manager.yaml")
+	raw, err := os.ReadFile(mgrPath)
+	if err != nil {
+		return nil
+	}
+	var op config.OperatorConfig
+	found := false
+	dec := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+	for {
+		var m map[string]any
+		err := dec.Decode(&m)
+		if err == io.EOF {
+			break
+		}
+		if err != nil || len(m) == 0 {
+			continue
+		}
+		b, err := yaml.Marshal(m)
+		if err != nil {
+			continue
+		}
+		u := unstructured.Unstructured{Object: m}
+		switch u.GetKind() {
+		case "Deployment":
+			var dep appsv1.Deployment
+			if yaml.Unmarshal(b, &dep) == nil && dep.Name != "" {
+				op.DeploymentName = dep.Name
+				found = true
+				if dep.Spec.Template.Spec.ServiceAccountName != "" {
+					op.ServiceAccountName = dep.Spec.Template.Spec.ServiceAccountName
+				}
+			}
+		case "ServiceAccount":
+			var sa corev1.ServiceAccount
+			if yaml.Unmarshal(b, &sa) == nil && sa.Name != "" && op.ServiceAccountName == "" {
+				op.ServiceAccountName = sa.Name
+				found = true
+			}
+		case "Service":
+			var svc corev1.Service
+			if yaml.Unmarshal(b, &svc) == nil && svc.Name != "" && op.WebhookServiceName == "" {
+				op.WebhookServiceName = svc.Name
+				found = true
+			}
+		}
+	}
+	if !found {
+		return nil
+	}
+	return &op
+}
+
+func applySampleProbeSpecs(sampleDir, baseGroup string, crds []config.CRDConfig) {
+	entries, err := os.ReadDir(sampleDir)
+	if err != nil {
+		return
+	}
+	idxByKind := map[string]int{}
+	for i, c := range crds {
+		idxByKind[c.Kind] = i
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && (strings.HasSuffix(e.Name(), ".yaml") || strings.HasSuffix(e.Name(), ".yml")) {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		raw, err := os.ReadFile(filepath.Join(sampleDir, name))
+		if err != nil {
+			continue
+		}
+		dec := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+		for {
+			var m map[string]any
+			err := dec.Decode(&m)
+			if err == io.EOF {
+				break
+			}
+			if err != nil || len(m) == 0 {
+				continue
+			}
+			u := unstructured.Unstructured{Object: m}
+			if u.GroupVersionKind().Group != baseGroup {
+				continue
+			}
+			idx, ok := idxByKind[u.GetKind()]
+			if !ok || len(crds[idx].ProbeSpec) > 0 {
+				continue
+			}
+			if spec, ok := m["spec"].(map[string]any); ok && len(spec) > 0 {
+				crds[idx].ProbeSpec = spec
+			}
+		}
+	}
 }
 
 func fileExists(path string) bool {

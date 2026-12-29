@@ -707,4 +707,28 @@ func TestValidateBundleWorkloadRejections(t *testing.T) {
 		assertViolation(t, vErr, "NetworkPolicy/")
 		assertViolation(t, vErr, "both Ingress and Egress")
 	})
+
+	t.Run("Webhookless bundle passes ValidateBundle in self-signed and cert-manager modes", func(t *testing.T) {
+		b := *base
+		b.ValidatingWebhook = nil
+		b.MutatingWebhook = nil
+		b.Service = nil
+		b.Secret = nil
+		b.Certificate = nil
+		crds := make([]*apiextensionsv1.CustomResourceDefinition, len(base.CRDs))
+		for i, c := range base.CRDs {
+			cp := c.DeepCopy()
+			cp.Spec.Conversion = nil
+			crds[i] = cp
+		}
+		b.CRDs = crds
+		if err := ValidateBundle(&b, opts); err != nil {
+			t.Fatalf("expected webhookless bundle to pass ValidateBundle, got: %v", err)
+		}
+		cmOpts := opts
+		cmOpts.CertManagerEnabled = true
+		if err := ValidateBundle(&b, cmOpts); err != nil {
+			t.Fatalf("expected webhookless bundle to pass ValidateBundle with CertManagerEnabled=true, got: %v", err)
+		}
+	})
 }

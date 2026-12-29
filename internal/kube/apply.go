@@ -110,8 +110,10 @@ func Apply(ctx context.Context, clients *Clients, bundle *manifest.Bundle, rec *
 	if err := ensureDeployment(ctx, clients, bundle.Deployment); err != nil {
 		return fail("apply Deployment", err)
 	}
-	if err := ensureService(ctx, clients, bundle.Service); err != nil {
-		return fail("apply Service", err)
+	if bundle.Service != nil {
+		if err := ensureService(ctx, clients, bundle.Service); err != nil {
+			return fail("apply Service", err)
+		}
 	}
 	if bundle.NetworkPolicy != nil {
 		if err := ensureNetworkPolicy(ctx, clients, bundle.NetworkPolicy); err != nil {
@@ -314,30 +316,32 @@ func CheckReady(ctx context.Context, clients *Clients, rec *state.PreviewRecord)
 			rec.SystemNamespace, rec.OwnedResources.Deployment, dep.Status.ReadyReplicas, desired, dep.Status.UpdatedReplicas, dep.Status.Replicas, available), nil
 	}
 
-	// 3. Webhook EndpointSlice has >= 1 ready endpoint.
-	list, err := clients.Kube.DiscoveryV1().EndpointSlices(rec.SystemNamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: discoveryv1.LabelServiceName + "=" + rec.OwnedResources.Service,
-	})
-	if err != nil {
-		return false, "", err
-	}
-	hasReadyEP := false
-	for _, slice := range list.Items {
-		for _, ep := range slice.Endpoints {
-			if ep.Conditions.Ready != nil && *ep.Conditions.Ready {
-				hasReadyEP = true
+	// 3. Webhook EndpointSlice has >= 1 ready endpoint (when a webhook Service is present).
+	if rec.OwnedResources.Service != "" {
+		list, err := clients.Kube.DiscoveryV1().EndpointSlices(rec.SystemNamespace).List(ctx, metav1.ListOptions{
+			LabelSelector: discoveryv1.LabelServiceName + "=" + rec.OwnedResources.Service,
+		})
+		if err != nil {
+			return false, "", err
+		}
+		hasReadyEP := false
+		for _, slice := range list.Items {
+			for _, ep := range slice.Endpoints {
+				if ep.Conditions.Ready != nil && *ep.Conditions.Ready {
+					hasReadyEP = true
+					break
+				}
+			}
+			if hasReadyEP {
 				break
 			}
 		}
-		if hasReadyEP {
-			break
+		if !hasReadyEP {
+			return false, fmt.Sprintf("no ready EndpointSlice for Service %s/%s", rec.SystemNamespace, rec.OwnedResources.Service), nil
 		}
 	}
-	if !hasReadyEP {
-		return false, fmt.Sprintf("no ready EndpointSlice for Service %s/%s", rec.SystemNamespace, rec.OwnedResources.Service), nil
-	}
 
-	// 4. DryRun=All probe CRs inside a real tenant namespace verify apiserver -> webhook (and conversion) TLS routing.
+	// 4. DryRun=All probe CRs inside a real tenant namespace verify apiserver -> schema/webhook (and conversion) TLS routing.
 	probeNS := rec.SystemNamespace
 	if len(rec.TenantNamespaces) > 0 {
 		probeNS = rec.TenantNamespaces[0]
@@ -350,7 +354,7 @@ func CheckReady(ctx context.Context, clients *Clients, rec *state.PreviewRecord)
 		for _, ver := range versionsToProbe {
 			spec := crdRec.ProbeSpecForVersion(ver)
 			if len(spec) == 0 {
-				spec = defaultProbeSpec(crdRec.Kind)
+				continue
 			}
 			meta := map[string]any{
 				"name":      "apislice-readiness-probe",
@@ -400,23 +404,6 @@ func Wait(ctx context.Context, clients *Clients, rec *state.PreviewRecord, timeo
 		}
 	}
 	return nil
-}
-
-func defaultProbeSpec(kind string) map[string]any {
-	if kind == "AppRoute" {
-		return map[string]any{
-			"workloadName": "probe-app",
-			"host":         "probe.example.io",
-			"pathPrefix":   "/",
-			"weight":       int64(50),
-		}
-	}
-	return map[string]any{
-		"image":    "example.local/demo-app:v1",
-		"replicas": int64(1),
-		"port":     int64(8080),
-		"tier":     "staging",
-	}
 }
 
 func pollUntil(ctx context.Context, deadline time.Time, interval time.Duration, fn func(context.Context) (bool, string, error)) error {

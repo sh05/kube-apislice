@@ -493,10 +493,23 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			t.Fatalf("helm lint failed: %v\n%s", err, string(out))
 		}
 		tmplCmd := exec.CommandContext(context.Background(), helmBin, "template", "kube-apislice", chartDir,
+			"--set", "imagePullSecrets[0].name=ghcr-creds",
 			"--set", "operator.leaderElect=true",
 			"--set", "operator.maxActiveSlices=5",
 			"--set", "operator.maxConcurrentReconciles=6",
 			"--set", "operator.allowedExtraResources[0]=batch:jobs",
+			"--set-string", "operator.podAnnotations.example\\.io/scrape=true",
+			"--set", "operator.extraEnv[0].name=LOG_LEVEL",
+			"--set", "operator.extraEnv[0].value=debug",
+			"--set", "operator.nodeSelector.kubernetes\\.io/os=linux",
+			"--set", "operator.tolerations[0].key=dedicated",
+			"--set", "operator.tolerations[0].operator=Equal",
+			"--set", "operator.tolerations[0].value=ci",
+			"--set", "operator.tolerations[0].effect=NoSchedule",
+			"--set", "operator.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key=pool",
+			"--set", "operator.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].operator=In",
+			"--set", "operator.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values[0]=staging",
+			"--set", "gcCronJob.nodeSelector.kubernetes\\.io/os=linux",
 			"--set", "operator.serviceMonitor.enabled=true",
 			"--set", "operator.prometheusRule.enabled=true",
 			"--set", "operator.podDisruptionBudget.enabled=true",
@@ -506,7 +519,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			t.Fatalf("helm template failed: err=%v\n%s", err, string(out))
 		}
 		tmplStr := string(out)
-		for _, want := range []string{"APISLICE_NAMESPACE", "apislice-state-guard", "--max-concurrent-reconciles=6", "--allowed-extra-resources=batch:jobs", "--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`} {
+		for _, want := range []string{"ghcr-creds", "LOG_LEVEL", "nodeSelector:", "tolerations:", "affinity:", "example.io/scrape", "APISLICE_NAMESPACE", "apislice-state-guard", "--max-concurrent-reconciles=6", "--allowed-extra-resources=batch:jobs", "--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`} {
 			if !strings.Contains(tmplStr, want) {
 				t.Fatalf("helm template missing %q", want)
 			}
@@ -587,7 +600,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		t.Fatalf("read apislice-preview.yaml: %v", err)
 	}
 	previewStr := string(previewRaw)
-	for _, needle := range []string{"use-operator", "cert-issuer", "apislice-version", "enforce-psa-restricted", "network-policy", "include-events"} {
+	for _, needle := range []string{"use-operator", "cert-issuer", "apislice-version", "enforce-psa-restricted", "network-policy", "include-events", "push-image", "--from-previewslice"} {
 		if !strings.Contains(previewStr, needle) {
 			t.Fatalf("apislice-preview.yaml missing %q", needle)
 		}

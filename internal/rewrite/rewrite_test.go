@@ -225,3 +225,55 @@ func TestResidualAuditDetectsUnconvertedReferences(t *testing.T) {
 		})
 	}
 }
+
+func TestRewriteConstGroupNameMultiGroupRBACAndIgnoresTestFiles(t *testing.T) {
+	tmp := t.TempDir()
+	goPath := filepath.Join(tmp, "group.go")
+	src := `package v1alpha1
+
+import "k8s.io/apimachinery/pkg/runtime/schema"
+
+const GroupName = "workloads.example.io"
+
+// +kubebuilder:rbac:groups=other.io;workloads.example.io,resources=appworkloads,verbs=get;list
+var GVK = schema.GroupVersionKind{Group: "workloads.example.io", Version: "v1alpha1", Kind: "AppWorkload"}
+`
+	if err := os.WriteFile(goPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := rewriteGoFile(goPath, "workloads.example.io", "pr-x.workloads.example.io", "workloads-example-io", "pr-x-workloads-example-io")
+	if err != nil || !changed {
+		t.Fatalf("rewriteGoFile failed: changed=%v err=%v", changed, err)
+	}
+	out, err := os.ReadFile(goPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outStr := string(out)
+	for _, want := range []string{
+		`const GroupName = "pr-x.workloads.example.io"`,
+		`groups=other.io;pr-x.workloads.example.io`,
+		`Group: "pr-x.workloads.example.io"`,
+	} {
+		if !strings.Contains(outStr, want) {
+			t.Fatalf("rewritten Go file missing %q:\n%s", want, outStr)
+		}
+	}
+
+	// Verify ResidualAudit skips *_test.go files.
+	auditDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(auditDir, "foo_test.go"), []byte("package foo\nconst g = \"workloads.example.io\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target := &config.TargetConfig{
+		BaseGroup:    "workloads.example.io",
+		ManifestDirs: []string{},
+	}
+	rep, err := ResidualAudit(auditDir, target, "pr-x.workloads.example.io", nil)
+	if err != nil {
+		t.Fatalf("ResidualAudit: %v", err)
+	}
+	if !rep.Passed() {
+		t.Fatalf("expected ResidualAudit to skip *_test.go files, got findings: %+v", rep.Findings)
+	}
+}

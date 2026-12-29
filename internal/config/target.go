@@ -326,12 +326,67 @@ type ControllerGenConfig struct {
 	RBACRoleName  string `json:"rbacRoleName,omitempty"`
 }
 
-// OperatorConfig allows customizing operator Kubernetes resource names per target repo.
+// OperatorConfig allows customizing operator Kubernetes resource names, ports, args, and extra labels per target repo.
 type OperatorConfig struct {
-	ServiceAccountName   string `json:"serviceAccountName,omitempty"`
-	DeploymentName       string `json:"deploymentName,omitempty"`
-	WebhookServiceName   string `json:"webhookServiceName,omitempty"`
-	WebhookTLSSecretName string `json:"webhookTLSSecretName,omitempty"`
+	ServiceAccountName   string            `json:"serviceAccountName,omitempty"`
+	DeploymentName       string            `json:"deploymentName,omitempty"`
+	WebhookServiceName   string            `json:"webhookServiceName,omitempty"`
+	WebhookTLSSecretName string            `json:"webhookTLSSecretName,omitempty"`
+	Args                 []string          `json:"args,omitempty"`
+	WebhookCertDir       string            `json:"webhookCertDir,omitempty"`
+	WebhookPort          int32             `json:"webhookPort,omitempty"`
+	HealthPort           int32             `json:"healthPort,omitempty"`
+	ExtraNamespaceLabels map[string]string `json:"extraNamespaceLabels,omitempty"`
+	ExtraPodLabels       map[string]string `json:"extraPodLabels,omitempty"`
+}
+
+// ValidateOperatorConfig validates operator naming, ports, webhook cert path, and extra label keys.
+func ValidateOperatorConfig(op *OperatorConfig) error {
+	if op == nil {
+		return nil
+	}
+	var errs []string
+	for field, val := range map[string]string{
+		"operator.serviceAccountName":   op.ServiceAccountName,
+		"operator.deploymentName":       op.DeploymentName,
+		"operator.webhookServiceName":   op.WebhookServiceName,
+		"operator.webhookTLSSecretName": op.WebhookTLSSecretName,
+	} {
+		if strings.TrimSpace(val) == "" {
+			continue
+		}
+		if len(val) > 63 || !dns1123LabelRegex.MatchString(val) {
+			errs = append(errs, fmt.Sprintf("%s %q must be a valid DNS-1123 label (<= 63 chars)", field, val))
+		}
+	}
+	if certDir := strings.TrimSpace(op.WebhookCertDir); certDir != "" {
+		if !strings.HasPrefix(certDir, "/") || strings.Contains(certDir, "..") {
+			errs = append(errs, fmt.Sprintf("operator.webhookCertDir %q must be an absolute path without '..'", op.WebhookCertDir))
+		}
+	}
+	if op.WebhookPort < 0 || op.WebhookPort > 65535 {
+		errs = append(errs, fmt.Sprintf("operator.webhookPort %d must be within 1..65535", op.WebhookPort))
+	}
+	if op.HealthPort < 0 || op.HealthPort > 65535 {
+		errs = append(errs, fmt.Sprintf("operator.healthPort %d must be within 1..65535", op.HealthPort))
+	}
+	for k := range op.ExtraNamespaceLabels {
+		if strings.HasPrefix(k, "apislice.sh05.dev/") ||
+			strings.HasPrefix(k, "applyset.kubernetes.io/") ||
+			strings.HasPrefix(k, "pod-security.kubernetes.io/") {
+			errs = append(errs, fmt.Sprintf("operator.extraNamespaceLabels key %q uses a reserved prefix", k))
+		}
+	}
+	for k := range op.ExtraPodLabels {
+		if strings.HasPrefix(k, "apislice.sh05.dev/") ||
+			strings.HasPrefix(k, "applyset.kubernetes.io/") {
+			errs = append(errs, fmt.Sprintf("operator.extraPodLabels key %q uses a reserved prefix", k))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 // SecurityConfig enables optional slice-level Pod Security Admission and NetworkPolicy hardening.
@@ -353,6 +408,7 @@ type TargetConfig struct {
 	// Kind holds either the legacy CRD Kind (preview-target.yaml) or contract kind (SliceConfig).
 	Kind                    string                `json:"kind,omitempty"`
 	Name                    string                `json:"name"`
+	DefaultMode             SliceMode             `json:"defaultMode,omitempty"`
 	BaseGroup               string                `json:"baseGroup"`
 	Version                 string                `json:"version,omitempty"`
 	Plural                  string                `json:"plural,omitempty"`
@@ -472,20 +528,13 @@ func (c *TargetConfig) Validate() error {
 			}
 		}
 	}
-	if c.Operator != nil {
-		for field, val := range map[string]string{
-			"operator.serviceAccountName":   c.Operator.ServiceAccountName,
-			"operator.deploymentName":       c.Operator.DeploymentName,
-			"operator.webhookServiceName":   c.Operator.WebhookServiceName,
-			"operator.webhookTLSSecretName": c.Operator.WebhookTLSSecretName,
-		} {
-			if strings.TrimSpace(val) == "" {
-				continue
-			}
-			if len(val) > 63 || !dns1123LabelRegex.MatchString(val) {
-				errs = append(errs, fmt.Sprintf("%s %q must be a valid DNS-1123 label (<= 63 chars)", field, val))
-			}
+	if strings.TrimSpace(string(c.DefaultMode)) != "" {
+		if _, err := ParseSliceMode(string(c.DefaultMode)); err != nil {
+			errs = append(errs, fmt.Sprintf("defaultMode: %v", err))
 		}
+	}
+	if err := ValidateOperatorConfig(c.Operator); err != nil {
+		errs = append(errs, err.Error())
 	}
 	if len(c.GoReferenceFiles) == 0 {
 		errs = append(errs, "goReferenceFiles must not be empty")
@@ -595,12 +644,22 @@ func (c *TargetConfig) KustomizeOverlay() string {
 	return ""
 }
 
+// EffectiveDefaultMode returns the configured default slice mode, defaulting safely to ModeGroup.
+func (c *TargetConfig) EffectiveDefaultMode() SliceMode {
+	if c != nil && strings.TrimSpace(string(c.DefaultMode)) != "" {
+		if m, err := ParseSliceMode(string(c.DefaultMode)); err == nil {
+			return m
+		}
+	}
+	return ModeGroup
+}
+
 // EffectiveControllerGen returns controller-gen settings with sensible defaults.
 func (c *TargetConfig) EffectiveControllerGen() ControllerGenConfig {
 	cfg := ControllerGenConfig{
 		APIPaths:      "./api/...",
 		InternalPaths: "./internal/...",
-		RBACRoleName:  "app-operator-role",
+		RBACRoleName:  "manager-role",
 	}
 	if c.ControllerGen != nil {
 		if strings.TrimSpace(c.ControllerGen.APIPaths) != "" {
@@ -616,13 +675,16 @@ func (c *TargetConfig) EffectiveControllerGen() ControllerGenConfig {
 	return cfg
 }
 
-// EffectiveOperator returns operator resource names with default fallbacks.
+// EffectiveOperator returns operator resource names, ports, args, and labels with default fallbacks.
 func (c *TargetConfig) EffectiveOperator() OperatorConfig {
 	cfg := OperatorConfig{
 		ServiceAccountName:   OperatorServiceAccountName,
 		DeploymentName:       OperatorDeploymentName,
 		WebhookServiceName:   WebhookServiceName,
 		WebhookTLSSecretName: WebhookTLSSecretName,
+		WebhookCertDir:       "/tmp/k8s-webhook-server/serving-certs",
+		WebhookPort:          9443,
+		HealthPort:           8081,
 	}
 	if c != nil && c.Operator != nil {
 		if strings.TrimSpace(c.Operator.ServiceAccountName) != "" {
@@ -636,6 +698,30 @@ func (c *TargetConfig) EffectiveOperator() OperatorConfig {
 		}
 		if strings.TrimSpace(c.Operator.WebhookTLSSecretName) != "" {
 			cfg.WebhookTLSSecretName = strings.TrimSpace(c.Operator.WebhookTLSSecretName)
+		}
+		if strings.TrimSpace(c.Operator.WebhookCertDir) != "" {
+			cfg.WebhookCertDir = strings.TrimSpace(c.Operator.WebhookCertDir)
+		}
+		if c.Operator.WebhookPort > 0 {
+			cfg.WebhookPort = c.Operator.WebhookPort
+		}
+		if c.Operator.HealthPort > 0 {
+			cfg.HealthPort = c.Operator.HealthPort
+		}
+		if len(c.Operator.Args) > 0 {
+			cfg.Args = append([]string(nil), c.Operator.Args...)
+		}
+		if len(c.Operator.ExtraNamespaceLabels) > 0 {
+			cfg.ExtraNamespaceLabels = make(map[string]string, len(c.Operator.ExtraNamespaceLabels))
+			for k, v := range c.Operator.ExtraNamespaceLabels {
+				cfg.ExtraNamespaceLabels[k] = v
+			}
+		}
+		if len(c.Operator.ExtraPodLabels) > 0 {
+			cfg.ExtraPodLabels = make(map[string]string, len(c.Operator.ExtraPodLabels))
+			for k, v := range c.Operator.ExtraPodLabels {
+				cfg.ExtraPodLabels[k] = v
+			}
 		}
 	}
 	return cfg
