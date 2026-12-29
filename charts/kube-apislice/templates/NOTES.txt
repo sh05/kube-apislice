@@ -14,5 +14,5 @@ kube-apislice has been installed into namespace "{{ .Values.namespace }}".
 3. Submit a preview slice via low-privilege CI ServiceAccount (apislice-ci-submitter):
      apislice render --id pr-123 --mode auto --source /path/to/your-operator \
        --enforce-psa-restricted --network-policy --emit-cr --out .tmp/op-render
-     kubectl --namespace {{ .Values.namespace }} apply -f .tmp/op-render/previewslice.yaml
+     kubectl --namespace {{ .Values.namespace }} apply --server-side --force-conflicts -f .tmp/op-render/previewslice.yaml
 {{- end }}

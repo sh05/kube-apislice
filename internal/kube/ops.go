@@ -66,7 +66,8 @@ func ExtendTTL(ctx context.Context, clients *Clients, opts ExtendOptions) (*Exte
 	updatedPS := false
 	patchBytes, err := json.Marshal(map[string]any{
 		"spec": map[string]any{
-			"ttl": ttlStr,
+			"ttl":        ttlStr,
+			"extendedAt": rec.UpdatedAt.UTC().Format(time.RFC3339),
 		},
 	})
 	if err != nil {

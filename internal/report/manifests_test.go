@@ -495,6 +495,8 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		tmplCmd := exec.CommandContext(context.Background(), helmBin, "template", "kube-apislice", chartDir,
 			"--set", "operator.leaderElect=true",
 			"--set", "operator.maxActiveSlices=5",
+			"--set", "operator.maxConcurrentReconciles=6",
+			"--set", "operator.allowedExtraResources[0]=batch:jobs",
 			"--set", "operator.serviceMonitor.enabled=true",
 			"--set", "operator.prometheusRule.enabled=true",
 			"--set", "operator.podDisruptionBudget.enabled=true",
@@ -504,7 +506,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			t.Fatalf("helm template failed: err=%v\n%s", err, string(out))
 		}
 		tmplStr := string(out)
-		for _, want := range []string{"--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`} {
+		for _, want := range []string{"APISLICE_NAMESPACE", "apislice-state-guard", "--max-concurrent-reconciles=6", "--allowed-extra-resources=batch:jobs", "--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`} {
 			if !strings.Contains(tmplStr, want) {
 				t.Fatalf("helm template missing %q", want)
 			}
@@ -523,6 +525,15 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		if !strings.Contains(releaseStr, needle) {
 			t.Fatalf("release.yaml missing %q", needle)
 		}
+	}
+
+	// Validate deploy/staging/platform-namespace.yaml defines all 5 platform VAPs including apislice-state-guard.
+	platRaw, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "staging", "platform-namespace.yaml"))
+	if err != nil {
+		t.Fatalf("read platform-namespace.yaml: %v", err)
+	}
+	if !strings.Contains(string(platRaw), "apislice-state-guard") {
+		t.Fatalf("platform-namespace.yaml missing apislice-state-guard VAP")
 	}
 
 	// Validate docs/threat-model.md covers key security boundaries and non-goals.

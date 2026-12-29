@@ -13,10 +13,13 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/yaml"
 
+	platformv1alpha1 "github.com/sh05/kube-apislice/api/v1alpha1"
 	"github.com/sh05/kube-apislice/internal/build"
 	"github.com/sh05/kube-apislice/internal/certs"
 	"github.com/sh05/kube-apislice/internal/config"
@@ -344,7 +347,7 @@ func cmdRender(ctx context.Context, args []string) error {
 	modeFlag := fs.String("mode", string(config.ModeAuto), "Slice mode: auto, group, or shard")
 	ttl := fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)")
 	certTTL := fs.Duration("cert-ttl", 0, "Optional TLS certificate lifetime (0 auto-sizes from --ttl with 6h buffer, min 24h)")
-	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager issuer (e.g. ClusterIssuer/my-ca or Issuer/ns-ca); omits self-signed TLS Secret")
+	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager ClusterIssuer (e.g. ClusterIssuer/my-ca or my-ca); omits self-signed TLS Secret")
 	enforcePSA := fs.Bool("enforce-psa-restricted", false, "Attach pod-security.kubernetes.io/{enforce,warn,audit}=restricted labels to slice namespaces")
 	networkPolicy := fs.Bool("network-policy", false, "Synthesize apislice-system-isolation NetworkPolicy in as-<id>-system")
 	out := fs.String("out", "", "Output directory for rendered manifests and audit reports")
@@ -457,7 +460,7 @@ func cmdDiff(ctx context.Context, args []string) error {
 	modeFlag := fs.String("mode", string(config.ModeAuto), "Slice mode: auto, group, or shard")
 	ttl := fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)")
 	certTTL := fs.Duration("cert-ttl", 0, "Optional TLS certificate lifetime (0 auto-sizes from --ttl with 6h buffer, min 24h)")
-	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager issuer (e.g. ClusterIssuer/my-ca or Issuer/ns-ca); omits self-signed TLS Secret")
+	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager ClusterIssuer (e.g. ClusterIssuer/my-ca or my-ca); omits self-signed TLS Secret")
 	enforcePSA := fs.Bool("enforce-psa-restricted", false, "Attach pod-security.kubernetes.io/{enforce,warn,audit}=restricted labels to slice namespaces")
 	networkPolicy := fs.Bool("network-policy", false, "Synthesize apislice-system-isolation NetworkPolicy in as-<id>-system")
 	image := fs.String("image", "", "Container image tag for the slice operator")
@@ -565,7 +568,7 @@ func cmdApply(ctx context.Context, args []string) error {
 	modeFlag := fs.String("mode", string(config.ModeAuto), "Slice mode: auto, group, or shard")
 	ttl := fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)")
 	certTTL := fs.Duration("cert-ttl", 0, "Optional TLS certificate lifetime (0 auto-sizes from --ttl with 6h buffer, min 24h)")
-	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager issuer (e.g. ClusterIssuer/my-ca or Issuer/ns-ca); omits self-signed TLS Secret")
+	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager ClusterIssuer (e.g. ClusterIssuer/my-ca or my-ca); omits self-signed TLS Secret")
 	enforcePSA := fs.Bool("enforce-psa-restricted", false, "Attach pod-security.kubernetes.io/{enforce,warn,audit}=restricted labels to slice namespaces")
 	networkPolicy := fs.Bool("network-policy", false, "Synthesize apislice-system-isolation NetworkPolicy in as-<id>-system")
 	image := fs.String("image", "", "Container image tag for the slice operator")
@@ -686,6 +689,7 @@ func cmdDelete(ctx context.Context, args []string) error {
 	id := fs.String("id", "", "Slice ID")
 	timeout := fs.Duration("timeout", 90*time.Second, "Maximum wait duration for CR / runtime namespace / CRD / namespace teardown")
 	keepRecord := fs.Bool("keep-record", false, "Keep PreviewRecord / ApplySet parent ConfigMap after deletion")
+	direct := fs.Bool("direct", false, "Bypass PreviewSlice CR delegation and invoke direct teardown even in operator mode")
 	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path")
 	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
 	jsonOut := fs.Bool("json", false, "Emit result / stall diagnostics as JSON")
@@ -699,6 +703,54 @@ func cmdDelete(ctx context.Context, args []string) error {
 	clients, err := kube.NewClients(*kubeconfig, *kubeContext)
 	if err != nil {
 		return err
+	}
+	if !*direct && !*keepRecord {
+		psGVR := schema.GroupVersionResource{
+			Group:    platformv1alpha1.GroupVersion.Group,
+			Version:  platformv1alpha1.GroupVersion.Version,
+			Resource: "previewslices",
+		}
+		if psObj, getErr := clients.Dynamic.Resource(psGVR).Namespace(config.PlatformNamespace).Get(ctx, *id, metav1.GetOptions{}); getErr == nil {
+			if delErr := clients.Dynamic.Resource(psGVR).Namespace(config.PlatformNamespace).Delete(ctx, *id, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
+				return fmt.Errorf("delete PreviewSlice %s/%s: %w", config.PlatformNamespace, *id, delErr)
+			}
+			deadline := time.Now().Add(*timeout)
+			lastPhase := ""
+			lastReason := ""
+			for {
+				cur, pollErr := clients.Dynamic.Resource(psGVR).Namespace(config.PlatformNamespace).Get(ctx, *id, metav1.GetOptions{})
+				if apierrors.IsNotFound(pollErr) {
+					if *jsonOut {
+						return printJSON(map[string]any{
+							"previewID":             *id,
+							"deleted":               true,
+							"delegatedToOperator":   true,
+						})
+					}
+					mode, _, _ := unstructured.NestedString(psObj.Object, "spec", "mode")
+					fmt.Printf("deleted PreviewSlice %s/%s via apislice-operator (mode=%s)\n", config.PlatformNamespace, *id, mode)
+					return nil
+				}
+				if pollErr != nil {
+					return fmt.Errorf("wait for PreviewSlice %s/%s deletion: %w", config.PlatformNamespace, *id, pollErr)
+				}
+				lastPhase, _, _ = unstructured.NestedString(cur.Object, "status", "phase")
+				lastReason, _, _ = unstructured.NestedString(cur.Object, "status", "stallReason")
+				if time.Now().After(deadline) {
+					if rec, loadErr := state.Load(ctx, clients.Kube, *id); loadErr == nil && *jsonOut {
+						_ = printJSON(rec)
+					}
+					return fmt.Errorf("timed out waiting for PreviewSlice %s/%s deletion (last phase=%q stallReason=%q)", config.PlatformNamespace, *id, lastPhase, lastReason)
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
+		} else if !apierrors.IsNotFound(getErr) && !meta.IsNoMatchError(getErr) {
+			return fmt.Errorf("check PreviewSlice %s/%s: %w", config.PlatformNamespace, *id, getErr)
+		}
 	}
 	rec, delErr := kube.Delete(ctx, clients, kube.DeleteOptions{
 		PreviewID:  *id,
@@ -1044,7 +1096,7 @@ func cmdDoctor(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	source := fs.String("source", "examples/app-operator", "Source operator directory containing apislice.yaml")
 	controllerGen := fs.String("controller-gen", "", "Path to controller-gen binary")
-	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager issuer to verify (e.g. ClusterIssuer/my-ca or Issuer/ns-ca)")
+	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager ClusterIssuer to verify (e.g. ClusterIssuer/my-ca or my-ca)")
 	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path (omit to run offline checks only)")
 	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
 	jsonOut := fs.Bool("json", false, "Emit doctor report as JSON")

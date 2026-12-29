@@ -261,14 +261,7 @@ func TestParseAndValidateCertIssuerFlag(t *testing.T) {
 	if ref.Kind != "ClusterIssuer" || ref.Name != "selfsigned-ca" || ref.Group != "cert-manager.io" || ref.String() != "ClusterIssuer/selfsigned-ca" {
 		t.Fatalf("unexpected bare ClusterIssuer ref: %+v", ref)
 	}
-	ref, err = ParseCertIssuerFlag("issuer/ns-ca")
-	if err != nil {
-		t.Fatalf("ParseCertIssuerFlag issuer/name: %v", err)
-	}
-	if ref.Kind != "Issuer" || ref.Name != "ns-ca" || ref.Group != "cert-manager.io" {
-		t.Fatalf("unexpected Issuer ref: %+v", ref)
-	}
-	for _, bad := range []string{"Secret/foo", "a/b/c", "ClusterIssuer/", "ClusterIssuer/INVALID_NAME", "ClusterIssuer/-bad"} {
+	for _, bad := range []string{"Issuer/ns-ca", "issuer/ns-ca", "Secret/foo", "a/b/c", "ClusterIssuer/", "ClusterIssuer/INVALID_NAME", "ClusterIssuer/-bad"} {
 		if _, err := ParseCertIssuerFlag(bad); err == nil {
 			t.Fatalf("expected error for invalid cert-issuer %q", bad)
 		}
@@ -276,7 +269,28 @@ func TestParseAndValidateCertIssuerFlag(t *testing.T) {
 	if err := ValidateCertIssuerRef(nil); err == nil {
 		t.Fatal("expected error for nil CertIssuerRef")
 	}
+	if err := ValidateCertIssuerRef(&CertIssuerRef{Name: "ok", Kind: "Issuer", Group: "cert-manager.io"}); err == nil {
+		t.Fatal("expected error for namespaced Issuer")
+	}
 	if err := ValidateCertIssuerRef(&CertIssuerRef{Name: "ok", Kind: "ClusterIssuer", Group: "bad group"}); err == nil {
 		t.Fatal("expected error for whitespace in group")
+	}
+}
+
+func TestParseAllowedExtraResourcesFlag(t *testing.T) {
+	if rules, err := ParseAllowedExtraResourcesFlag(""); err != nil || len(rules) != 0 {
+		t.Fatalf("expected empty rules, got rules=%+v err=%v", rules, err)
+	}
+	rules, err := ParseAllowedExtraResourcesFlag("batch:jobs, networking.k8s.io:ingresses, batch:cronjobs, batch:jobs")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(rules) != 2 || rules[0].APIGroup != "batch" || len(rules[0].Resources) != 2 || rules[1].APIGroup != "networking.k8s.io" {
+		t.Fatalf("unexpected parsed rules: %+v", rules)
+	}
+	for _, bad := range []string{"jobs", "batch:", "batch: bad res"} {
+		if _, err := ParseAllowedExtraResourcesFlag(bad); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ var requiredPlatformVAPs = []string{
 	"apislice-namespace-fencing",
 	"apislice-workload-fencing",
 	"apislice-platform-gc-guard",
+	"apislice-state-guard",
 }
 
 const (
@@ -151,7 +153,7 @@ func Run(ctx context.Context, opts Options) Report {
 		return rep
 	}
 
-	// 5. cluster-connectivity
+	// 5. cluster-connectivity & Kubernetes >= 1.30 (ValidatingAdmissionPolicy v1 GA)
 	if sv, err := opts.Clients.Kube.Discovery().ServerVersion(); err != nil {
 		add(Check{
 			Name:        "cluster-connectivity",
@@ -161,11 +163,23 @@ func Run(ctx context.Context, opts Options) Report {
 		})
 		return rep
 	} else {
-		add(Check{
-			Name:    "cluster-connectivity",
-			Status:  StatusPass,
-			Message: fmt.Sprintf("connected to Kubernetes %s", sv.GitVersion),
-		})
+		maj, majErr := strconv.Atoi(strings.TrimSuffix(sv.Major, "+"))
+		minStr := strings.TrimRight(strings.TrimSuffix(sv.Minor, "+"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-+")
+		minVal, minErr := strconv.Atoi(minStr)
+		if majErr == nil && minErr == nil && maj == 1 && minVal < 30 {
+			add(Check{
+				Name:        "cluster-connectivity",
+				Status:      StatusFail,
+				Message:     fmt.Sprintf("connected to Kubernetes %s (< 1.30; ValidatingAdmissionPolicy v1 requires >= 1.30)", sv.GitVersion),
+				Remediation: "Upgrade the shared staging cluster to Kubernetes 1.30+ to support ValidatingAdmissionPolicy v1.",
+			})
+		} else {
+			add(Check{
+				Name:    "cluster-connectivity",
+				Status:  StatusPass,
+				Message: fmt.Sprintf("connected to Kubernetes %s", sv.GitVersion),
+			})
+		}
 	}
 
 	// 6. platform-namespace
@@ -174,7 +188,7 @@ func Run(ctx context.Context, opts Options) Report {
 			Name:        "platform-namespace",
 			Status:      StatusFail,
 			Message:     fmt.Sprintf("Namespace %s not accessible: %v", config.PlatformNamespace, err),
-			Remediation: "Apply deploy/staging (e.g. `kubectl apply -k deploy/staging`).",
+			Remediation: "Install kube-apislice via Helm (`helm upgrade --install kube-apislice ./charts/kube-apislice --namespace " + config.PlatformNamespace + " --create-namespace`).",
 		})
 	} else {
 		add(Check{
@@ -196,7 +210,7 @@ func Run(ctx context.Context, opts Options) Report {
 			Name:        "platform-vaps",
 			Status:      StatusFail,
 			Message:     fmt.Sprintf("missing platform ValidatingAdmissionPolicy(s): %s", strings.Join(missingVAPs, ", ")),
-			Remediation: "Apply deploy/staging/platform-namespace.yaml (or `kubectl apply -k deploy/staging`).",
+			Remediation: "Install or upgrade the Helm chart (`helm upgrade --install kube-apislice ./charts/kube-apislice --namespace " + config.PlatformNamespace + " --create-namespace`).",
 		})
 	} else {
 		add(Check{
@@ -299,34 +313,25 @@ func Run(ctx context.Context, opts Options) Report {
 		})
 	}
 
-	// 11. cert-manager issuer check when --cert-issuer is provided.
+	// 11. cert-manager ClusterIssuer check when --cert-issuer is provided.
 	if opts.CertIssuer != nil {
 		if err := config.ValidateCertIssuerRef(opts.CertIssuer); err != nil {
 			add(Check{
 				Name:        "cert-manager-issuer",
 				Status:      StatusFail,
 				Message:     fmt.Sprintf("invalid --cert-issuer: %v", err),
-				Remediation: "Use --cert-issuer ClusterIssuer/<name> or Issuer/<name>.",
+				Remediation: "Use --cert-issuer ClusterIssuer/<name> (or bare <name>). Namespaced Issuer cannot be referenced across dynamic slice namespaces.",
 			})
 		} else {
 			norm := opts.CertIssuer.Normalized()
-			var (
-				issuerObj *unstructured.Unstructured
-				issuerErr error
-			)
-			if norm.Kind == "ClusterIssuer" {
-				gvr := schema.GroupVersionResource{Group: norm.Group, Version: "v1", Resource: "clusterissuers"}
-				issuerObj, issuerErr = opts.Clients.Dynamic.Resource(gvr).Get(ctx, norm.Name, metav1.GetOptions{})
-			} else {
-				gvr := schema.GroupVersionResource{Group: norm.Group, Version: "v1", Resource: "issuers"}
-				issuerObj, issuerErr = opts.Clients.Dynamic.Resource(gvr).Namespace(config.PlatformNamespace).Get(ctx, norm.Name, metav1.GetOptions{})
-			}
+			gvr := schema.GroupVersionResource{Group: norm.Group, Version: "v1", Resource: "clusterissuers"}
+			issuerObj, issuerErr := opts.Clients.Dynamic.Resource(gvr).Get(ctx, norm.Name, metav1.GetOptions{})
 			if issuerErr != nil {
 				add(Check{
 					Name:        "cert-manager-issuer",
 					Status:      StatusFail,
 					Message:     fmt.Sprintf("%s not accessible: %v", norm.String(), issuerErr),
-					Remediation: fmt.Sprintf("Create %s (for Issuer, inside %s) before applying slices.", norm.String(), config.PlatformNamespace),
+					Remediation: fmt.Sprintf("Create %s before applying slices.", norm.String()),
 				})
 			} else {
 				conds, _, _ := unstructured.NestedSlice(issuerObj.Object, "status", "conditions")

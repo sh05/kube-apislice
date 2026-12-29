@@ -133,12 +133,20 @@ spec:
         - name: operator
           image: {{ include "kube-apislice.operatorImage" . }}
           imagePullPolicy: {{ .Values.operator.image.pullPolicy }}
+          env:
+            - name: APISLICE_NAMESPACE
+              value: {{ .Values.namespace | quote }}
           args:
+            - --namespace={{ .Values.namespace }}
             - --health-probe-bind-address=:8081
             - --metrics-bind-address={{ if .Values.operator.metrics.enabled }}:{{ .Values.operator.metrics.port }}{{ else }}0{{ end }}
             - --delete-timeout={{ .Values.operator.deleteTimeout }}
+            - --max-concurrent-reconciles={{ .Values.operator.maxConcurrentReconciles }}
             {{- if gt (int .Values.operator.maxActiveSlices) 0 }}
             - --max-active-slices={{ .Values.operator.maxActiveSlices }}
+            {{- end }}
+            {{- if .Values.operator.allowedExtraResources }}
+            - --allowed-extra-resources={{ join "," .Values.operator.allowedExtraResources }}
             {{- end }}
             {{- if .Values.operator.leaderElect }}
             - --leader-elect=true

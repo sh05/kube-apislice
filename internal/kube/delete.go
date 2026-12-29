@@ -137,6 +137,20 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 		_ = state.Save(ctx, clients.Kube, rec)
 	}
 
+	// Refuse tampered or inconsistent PreviewRecords before issuing any deletion.
+	if rec.PreviewID != opts.PreviewID {
+		return rec, fmt.Errorf("refusing to delete slice %q: PreviewRecord previewID %q mismatch", opts.PreviewID, rec.PreviewID)
+	}
+	expectedSysNS := config.SystemNamespace(opts.PreviewID)
+	if rec.SystemNamespace != expectedSysNS {
+		return rec, fmt.Errorf("refusing to delete slice %q: PreviewRecord systemNamespace %q must equal %q", opts.PreviewID, rec.SystemNamespace, expectedSysNS)
+	}
+	if rec.EffectiveMode() == config.ModeGroup {
+		if rec.TargetGroup == rec.BaseGroup || !strings.HasPrefix(rec.TargetGroup, opts.PreviewID+".") {
+			return rec, fmt.Errorf("refusing to delete slice %q: invalid group-mode targetGroup %q (baseGroup=%q)", opts.PreviewID, rec.TargetGroup, rec.BaseGroup)
+		}
+	}
+
 	crds := rec.EffectiveCRDs()
 	listOpts := crListOptionsForRecord(rec)
 
@@ -147,11 +161,20 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 		if crdName == "" {
 			crdName = config.PreviewCRDName(crdRec.Plural, rec.TargetGroup)
 		}
-		exists, err := existsCRD(ctx, clients, crdName)
-		if err != nil {
-			return rec, err
+		crdObj, getErr := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, crdName, metav1.GetOptions{})
+		if apierrors.IsNotFound(getErr) {
+			existingCRDs[crdName] = false
+			continue
 		}
-		existingCRDs[crdName] = exists
+		if getErr != nil {
+			return rec, getErr
+		}
+		if rec.EffectiveMode() == config.ModeGroup {
+			if err := verifyOwnedLabels("CustomResourceDefinition", crdName, crdObj.Labels, opts.PreviewID, rec.ApplySetID); err != nil {
+				return rec, err
+			}
+		}
+		existingCRDs[crdName] = true
 	}
 
 	if len(crds) > 0 {
@@ -175,6 +198,12 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 			}
 			if list != nil {
 				for _, item := range list.Items {
+					if rec.EffectiveMode() == config.ModeShard {
+						if item.GetLabels()[config.LabelPreviewID] != opts.PreviewID ||
+							!strings.HasPrefix(item.GetNamespace(), config.NamespacePrefix(opts.PreviewID)) {
+							continue
+						}
+					}
 					err := clients.Dynamic.Resource(gvr).Namespace(item.GetNamespace()).Delete(ctx, item.GetName(), metav1.DeleteOptions{})
 					if err != nil && !apierrors.IsNotFound(err) {
 						return rec, fmt.Errorf("delete CR %s %s/%s: %w", crdRec.Plural, item.GetNamespace(), item.GetName(), err)
@@ -208,6 +237,16 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 			}
 			if rem != nil {
 				for _, item := range rem.Items {
+					if rec.EffectiveMode() == config.ModeShard {
+						if item.GetLabels()[config.LabelPreviewID] != opts.PreviewID ||
+							!strings.HasPrefix(item.GetNamespace(), config.NamespacePrefix(opts.PreviewID)) {
+							continue
+						}
+					}
+					// Re-issue delete for CRs created during finalization so teardown converges.
+					if item.GetDeletionTimestamp() == nil {
+						_ = clients.Dynamic.Resource(gvr).Namespace(item.GetNamespace()).Delete(ctx, item.GetName(), metav1.DeleteOptions{})
+					}
 					remItems = append(remItems, remainingCRWithCRD{CRD: crdName, Item: item})
 				}
 			}
@@ -249,28 +288,40 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 		}
 	}
 
-	// Stage 4: Delete Controller Deployment, Service, Secret, RBAC, ServiceAccount.
+	// Stage 4: Delete Controller Deployment, Service, NetworkPolicy, Secret, Certificate, RBAC, ServiceAccount.
 	recordPhase(state.PhaseDeletingWorkload)
-	if err := ignoreNotFound(clients.Kube.AppsV1().Deployments(rec.SystemNamespace).Delete(ctx, rec.OwnedResources.Deployment, metav1.DeleteOptions{})); err != nil {
-		return rec, fmt.Errorf("delete Deployment: %w", err)
-	}
-	if err := ignoreNotFound(clients.Kube.CoreV1().Services(rec.SystemNamespace).Delete(ctx, rec.OwnedResources.Service, metav1.DeleteOptions{})); err != nil {
-		return rec, fmt.Errorf("delete Service: %w", err)
-	}
-	if rec.OwnedResources.NetworkPolicy != "" {
-		if err := ignoreNotFound(clients.Kube.NetworkingV1().NetworkPolicies(rec.SystemNamespace).Delete(ctx, rec.OwnedResources.NetworkPolicy, metav1.DeleteOptions{})); err != nil {
-			return rec, fmt.Errorf("delete NetworkPolicy: %w", err)
+	if rec.OwnedResources.Deployment != "" {
+		if err := deleteOwnedDeployment(ctx, clients, expectedSysNS, rec.OwnedResources.Deployment, opts.PreviewID, rec.ApplySetID); err != nil {
+			return rec, err
 		}
 	}
-	if err := ignoreNotFound(clients.Kube.CoreV1().Secrets(rec.SystemNamespace).Delete(ctx, rec.OwnedResources.TLSSecret, metav1.DeleteOptions{})); err != nil {
-		return rec, fmt.Errorf("delete Secret: %w", err)
+	if rec.OwnedResources.Service != "" {
+		if err := deleteOwnedService(ctx, clients, expectedSysNS, rec.OwnedResources.Service, opts.PreviewID, rec.ApplySetID); err != nil {
+			return rec, err
+		}
+	}
+	if rec.OwnedResources.NetworkPolicy != "" {
+		if err := deleteOwnedNetworkPolicy(ctx, clients, expectedSysNS, rec.OwnedResources.NetworkPolicy, opts.PreviewID, rec.ApplySetID); err != nil {
+			return rec, err
+		}
+	}
+	if rec.OwnedResources.TLSSecret != "" {
+		if rec.CertIssuerRef == nil {
+			if err := deleteOwnedSecret(ctx, clients, expectedSysNS, rec.OwnedResources.TLSSecret, opts.PreviewID, rec.ApplySetID); err != nil {
+				return rec, err
+			}
+		} else {
+			if err := ignoreNotFound(clients.Kube.CoreV1().Secrets(expectedSysNS).Delete(ctx, rec.OwnedResources.TLSSecret, metav1.DeleteOptions{})); err != nil {
+				return rec, fmt.Errorf("delete Secret: %w", err)
+			}
+		}
 	}
 	if rec.OwnedResources.TLSCertificate != "" || rec.CertIssuerRef != nil {
 		certName := rec.OwnedResources.TLSCertificate
 		if certName == "" {
 			certName = rec.OwnedResources.TLSSecret
 		}
-		if err := clients.Dynamic.Resource(certificateGVR).Namespace(rec.SystemNamespace).Delete(ctx, certName, metav1.DeleteOptions{}); err != nil &&
+		if err := clients.Dynamic.Resource(certificateGVR).Namespace(expectedSysNS).Delete(ctx, certName, metav1.DeleteOptions{}); err != nil &&
 			!apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
 			return rec, fmt.Errorf("delete cert-manager Certificate: %w", err)
 		}
@@ -281,8 +332,10 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 	if err := deleteOwnedClusterRole(ctx, clients, rec.OwnedResources.ClusterRole, opts.PreviewID, rec.ApplySetID); err != nil {
 		return rec, err
 	}
-	if err := ignoreNotFound(clients.Kube.CoreV1().ServiceAccounts(rec.SystemNamespace).Delete(ctx, rec.OwnedResources.ServiceAccount, metav1.DeleteOptions{})); err != nil {
-		return rec, fmt.Errorf("delete ServiceAccount: %w", err)
+	if rec.OwnedResources.ServiceAccount != "" {
+		if err := deleteOwnedServiceAccount(ctx, clients, expectedSysNS, rec.OwnedResources.ServiceAccount, opts.PreviewID, rec.ApplySetID); err != nil {
+			return rec, err
+		}
 	}
 
 	// Stage 5: Delete owned CRDs and wait for NotFound (group mode only; NEVER delete shared CRDs in shard mode).
@@ -290,6 +343,7 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 		ownedCRDs := rec.OwnedResources.EffectiveCRDs()
 		if len(ownedCRDs) > 0 {
 			recordPhase(state.PhaseDeletingCRD)
+			crdDeadline := time.Now().Add(opts.Timeout)
 			for _, crdName := range ownedCRDs {
 				if err := deleteOwnedCRD(ctx, clients, crdName, opts.PreviewID, rec.ApplySetID); err != nil {
 					return rec, err
@@ -297,7 +351,7 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 			}
 			for _, crdName := range ownedCRDs {
 				name := crdName
-				if err := pollUntil(ctx, time.Now().Add(opts.Timeout), 500*time.Millisecond, func(ctx context.Context) (bool, string, error) {
+				if err := pollUntil(ctx, crdDeadline, 500*time.Millisecond, func(ctx context.Context) (bool, string, error) {
 					exists, err := existsCRD(ctx, clients, name)
 					if err != nil {
 						return false, "", err
@@ -312,9 +366,10 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 
 	// Stage 6: Delete ApplySet Tenant Namespaces + System Namespace and wait for NotFound.
 	recordPhase(state.PhaseDeletingNamespace)
+	nsDeadline := time.Now().Add(opts.Timeout)
 	allSliceNS := append([]string(nil), rec.TenantNamespaces...)
-	if rec.SystemNamespace != "" {
-		allSliceNS = append(allSliceNS, rec.SystemNamespace)
+	if expectedSysNS != "" {
+		allSliceNS = append(allSliceNS, expectedSysNS)
 	}
 	for _, nsName := range allSliceNS {
 		if err := deleteOwnedNamespace(ctx, clients, nsName, opts.PreviewID, rec.ApplySetID); err != nil {
@@ -322,7 +377,7 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 		}
 	}
 	for _, nsName := range allSliceNS {
-		if err := pollUntil(ctx, time.Now().Add(opts.Timeout), 500*time.Millisecond, func(ctx context.Context) (bool, string, error) {
+		if err := pollUntil(ctx, nsDeadline, 500*time.Millisecond, func(ctx context.Context) (bool, string, error) {
 			_, err := clients.Kube.CoreV1().Namespaces().Get(ctx, nsName, metav1.GetOptions{})
 			if apierrors.IsNotFound(err) {
 				return true, "", nil
@@ -350,6 +405,8 @@ type remainingCRWithCRD struct {
 	Item unstructured.Unstructured
 }
 
+const maxStallDiagnosticCRs = 50
+
 func buildStallDiagnostics(ctx context.Context, clients *Clients, rec *state.PreviewRecord, remaining []remainingCRWithCRD, remainingNS []string) *state.StallDiagnostics {
 	var convProtected []string
 	for _, c := range rec.EffectiveCRDs() {
@@ -364,7 +421,10 @@ func buildStallDiagnostics(ctx context.Context, clients *Clients, rec *state.Pre
 		RemainingManagedNamespaces: remainingNS,
 		ConversionProtectedCRDs:    convProtected,
 	}
-	for _, rc := range remaining {
+	for i, rc := range remaining {
+		if i >= maxStallDiagnosticCRs {
+			break
+		}
 		item := rc.Item
 		delTS := ""
 		if ts := item.GetDeletionTimestamp(); ts != nil {
@@ -505,6 +565,76 @@ func deleteOwnedCRD(ctx context.Context, c *Clients, name, previewID, applySetID
 		return err
 	}
 	return ignoreNotFound(c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Delete(ctx, name, metav1.DeleteOptions{}))
+}
+
+func deleteOwnedDeployment(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {
+	obj, err := c.Kube.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := verifyOwnedLabels("Deployment", namespace+"/"+name, obj.Labels, previewID, applySetID); err != nil {
+		return err
+	}
+	return ignoreNotFound(c.Kube.AppsV1().Deployments(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+}
+
+func deleteOwnedService(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {
+	obj, err := c.Kube.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := verifyOwnedLabels("Service", namespace+"/"+name, obj.Labels, previewID, applySetID); err != nil {
+		return err
+	}
+	return ignoreNotFound(c.Kube.CoreV1().Services(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+}
+
+func deleteOwnedNetworkPolicy(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {
+	obj, err := c.Kube.NetworkingV1().NetworkPolicies(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := verifyOwnedLabels("NetworkPolicy", namespace+"/"+name, obj.Labels, previewID, applySetID); err != nil {
+		return err
+	}
+	return ignoreNotFound(c.Kube.NetworkingV1().NetworkPolicies(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+}
+
+func deleteOwnedSecret(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {
+	obj, err := c.Kube.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := verifyOwnedLabels("Secret", namespace+"/"+name, obj.Labels, previewID, applySetID); err != nil {
+		return err
+	}
+	return ignoreNotFound(c.Kube.CoreV1().Secrets(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+}
+
+func deleteOwnedServiceAccount(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {
+	obj, err := c.Kube.CoreV1().ServiceAccounts(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := verifyOwnedLabels("ServiceAccount", namespace+"/"+name, obj.Labels, previewID, applySetID); err != nil {
+		return err
+	}
+	return ignoreNotFound(c.Kube.CoreV1().ServiceAccounts(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
 }
 
 func deleteOwnedNamespace(ctx context.Context, c *Clients, name, previewID, applySetID string) error {

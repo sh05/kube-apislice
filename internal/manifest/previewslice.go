@@ -2,8 +2,10 @@ package manifest
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -16,9 +18,85 @@ import (
 	"github.com/sh05/kube-apislice/internal/state"
 )
 
+const maxDecompressedBundleDocBytes = 8 * 1024 * 1024
+
 // BundleConfigMapName returns the ConfigMap name storing a PreviewSlice's submitted manifest templates.
 func BundleConfigMapName(previewID string) string {
 	return "apislice-bundle-" + previewID
+}
+
+// EncodeBundleConfigMapDocs gzip-compresses each YAML document into "<name>.gz" for ConfigMap.BinaryData.
+func EncodeBundleConfigMapDocs(docs map[string][]byte) (map[string][]byte, error) {
+	out := make(map[string][]byte, len(docs))
+	for k, v := range docs {
+		key := k
+		if !strings.HasSuffix(key, ".gz") {
+			key += ".gz"
+		}
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write(v); err != nil {
+			_ = zw.Close()
+			return nil, fmt.Errorf("gzip bundle doc %s: %w", k, err)
+		}
+		if err := zw.Close(); err != nil {
+			return nil, fmt.Errorf("finalize gzip bundle doc %s: %w", k, err)
+		}
+		out[key] = buf.Bytes()
+	}
+	return out, nil
+}
+
+// DecodeBundleConfigMap extracts YAML documents from both legacy Data entries and gzip-compressed BinaryData entries.
+func DecodeBundleConfigMap(cm *corev1.ConfigMap) (map[string][]byte, error) {
+	if cm == nil {
+		return nil, fmt.Errorf("bundle ConfigMap is nil")
+	}
+	docs := make(map[string][]byte, len(cm.Data)+len(cm.BinaryData))
+	for k, v := range cm.Data {
+		docs[k] = []byte(v)
+	}
+	for k, raw := range cm.BinaryData {
+		if !strings.HasSuffix(k, ".gz") {
+			docs[k] = append([]byte(nil), raw...)
+			continue
+		}
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, fmt.Errorf("open gzip bundle doc %s: %w", k, err)
+		}
+		data, readErr := io.ReadAll(io.LimitReader(zr, maxDecompressedBundleDocBytes+1))
+		closeErr := zr.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("decompress bundle doc %s: %w", k, readErr)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("close gzip bundle doc %s: %w", k, closeErr)
+		}
+		if len(data) > maxDecompressedBundleDocBytes {
+			return nil, fmt.Errorf("bundle doc %s exceeds max decompressed size (%d bytes)", k, maxDecompressedBundleDocBytes)
+		}
+		docs[strings.TrimSuffix(k, ".gz")] = data
+	}
+	return docs, nil
+}
+
+// SetBundleConfigMapDoc gzip-compresses content into cm.BinaryData under "<docName>.gz" and clears any legacy Data key.
+func SetBundleConfigMapDoc(cm *corev1.ConfigMap, docName string, content []byte) error {
+	encoded, err := EncodeBundleConfigMapDocs(map[string][]byte{docName: content})
+	if err != nil {
+		return err
+	}
+	if cm.BinaryData == nil {
+		cm.BinaryData = map[string][]byte{}
+	}
+	for k, v := range encoded {
+		cm.BinaryData[k] = v
+	}
+	if cm.Data != nil {
+		delete(cm.Data, docName)
+	}
+	return nil
 }
 
 // BuildPreviewSliceSubmission packages a rendered Bundle (excluding TLS Secrets) into a BundleConfigMap
@@ -33,7 +111,7 @@ func BuildPreviewSliceSubmission(
 		return nil, nil, fmt.Errorf("bundle, record, and target are required")
 	}
 
-	data := map[string]string{}
+	rawDocs := map[string][]byte{}
 	if len(bundle.CRDs) > 0 {
 		var buf bytes.Buffer
 		for i, crd := range bundle.CRDs {
@@ -46,35 +124,40 @@ func BuildPreviewSliceSubmission(
 			}
 			buf.Write(b)
 		}
-		data["crds.yaml"] = buf.String()
+		rawDocs["crds.yaml"] = buf.Bytes()
 	}
 	if bundle.ClusterRole != nil {
 		b, err := yaml.Marshal(bundle.ClusterRole)
 		if err != nil {
 			return nil, nil, err
 		}
-		data["clusterrole.yaml"] = string(b)
+		rawDocs["clusterrole.yaml"] = b
 	}
 	if bundle.Deployment != nil {
 		b, err := yaml.Marshal(bundle.Deployment)
 		if err != nil {
 			return nil, nil, err
 		}
-		data["deployment.yaml"] = string(b)
+		rawDocs["deployment.yaml"] = b
 	}
 	if bundle.ValidatingWebhook != nil {
 		b, err := yaml.Marshal(bundle.ValidatingWebhook)
 		if err != nil {
 			return nil, nil, err
 		}
-		data["validatingwebhook.yaml"] = string(b)
+		rawDocs["validatingwebhook.yaml"] = b
 	}
 	if bundle.MutatingWebhook != nil {
 		b, err := yaml.Marshal(bundle.MutatingWebhook)
 		if err != nil {
 			return nil, nil, err
 		}
-		data["mutatingwebhook.yaml"] = string(b)
+		rawDocs["mutatingwebhook.yaml"] = b
+	}
+
+	binaryData, err := EncodeBundleConfigMapDocs(rawDocs)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	cmName := BundleConfigMapName(bundle.PreviewID)
@@ -88,7 +171,7 @@ func BuildPreviewSliceSubmission(
 				config.LabelManagedBy: config.LabelManagedByValue,
 			},
 		},
-		Data: data,
+		BinaryData: binaryData,
 	}
 
 	// Store logical tenant names (strip as-<id>- prefix).

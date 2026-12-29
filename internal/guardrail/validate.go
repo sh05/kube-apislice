@@ -23,7 +23,33 @@ var forbiddenRBACGroups = map[string]bool{
 	"admissionregistration.k8s.io": true,
 	"rbac.authorization.k8s.io":    true,
 	"certificates.k8s.io":          true,
+	"apiregistration.k8s.io":       true,
+	"authentication.k8s.io":        true,
+	"authorization.k8s.io":         true,
+	"flowcontrol.apiserver.k8s.io": true,
+	"node.k8s.io":                  true,
+	"scheduling.k8s.io":            true,
+	"storage.k8s.io":               true,
 	"*":                            true,
+}
+
+func isForbiddenResource(apiGroup, resource string) bool {
+	r := strings.ToLower(strings.TrimSpace(resource))
+	if r == "*" || strings.Contains(r, "*") || r == "secrets" {
+		return true
+	}
+	for _, suffix := range []string{"/token", "/exec", "/attach", "/portforward", "/proxy", "/finalize"} {
+		if strings.HasSuffix(r, suffix) {
+			return true
+		}
+	}
+	if apiGroup == "" {
+		switch r {
+		case "serviceaccounts", "nodes", "nodes/status", "persistentvolumes":
+			return true
+		}
+	}
+	return false
 }
 
 // ValidationError collects all guardrail violations found in an apislice bundle.
@@ -258,6 +284,13 @@ func validateWorkloadResources(
 		if v.Secret != nil && v.Secret.SecretName != tlsSecretName {
 			add("%s volumes[%d] (%s): secret volume %q is forbidden (only %q is allowed)", owner, i, v.Name, v.Secret.SecretName, tlsSecretName)
 		}
+		if v.Projected != nil {
+			for j, src := range v.Projected.Sources {
+				if src.Secret != nil {
+					add("%s volumes[%d].sources[%d] (%s): secret projection in projected volume is forbidden", owner, i, j, v.Name)
+				}
+			}
+		}
 	}
 
 	if opts.NetworkPolicyEnabled && bundle.NetworkPolicy == nil {
@@ -333,8 +366,8 @@ func validateTLS(bundle *manifest.Bundle, opts ValidateOptions, systemNS, webhoo
 	if strings.TrimSpace(issuerName) == "" {
 		add("Certificate/%s spec.issuerRef.name must not be empty", cert.GetName())
 	}
-	if issuerKind != "ClusterIssuer" && issuerKind != "Issuer" {
-		add("Certificate/%s spec.issuerRef.kind %q must be ClusterIssuer or Issuer", cert.GetName(), issuerKind)
+	if issuerKind != "ClusterIssuer" {
+		add("Certificate/%s spec.issuerRef.kind %q must be ClusterIssuer", cert.GetName(), issuerKind)
 	}
 }
 
@@ -494,7 +527,7 @@ func validateRBAC(
 			"deployments": true,
 		},
 	}
-	// Merge declared extra allowed resources while refusing forbidden groups/secrets/wildcards.
+	// Merge declared extra allowed resources while refusing forbidden groups/resources/wildcards.
 	for _, extra := range opts.ExtraAllowedResources {
 		if forbiddenRBACGroups[extra.APIGroup] || (mode == config.ModeGroup && extra.APIGroup == opts.BaseGroup) {
 			continue
@@ -503,16 +536,25 @@ func validateRBAC(
 			allowedResources[extra.APIGroup] = map[string]bool{}
 		}
 		for _, r := range extra.Resources {
-			if r == "*" || r == "secrets" {
+			if isForbiddenResource(extra.APIGroup, r) {
 				continue
 			}
 			allowedResources[extra.APIGroup][r] = true
 		}
 	}
 
+	opSA := opts.ServiceAccountName
+	if opSA == "" {
+		opSA = config.OperatorServiceAccountName
+	}
+	expectedCRName := config.PreviewClusterRoleName(opts.PreviewID)
+
 	if cr == nil {
 		add("ClusterRole is missing")
 	} else {
+		if cr.Name != expectedCRName {
+			add("ClusterRole name %q must equal %q", cr.Name, expectedCRName)
+		}
 		owner := "ClusterRole/" + cr.Name
 		for i, rule := range cr.Rules {
 			if len(rule.APIGroups) == 0 {
@@ -535,8 +577,8 @@ func validateRBAC(
 				for _, res := range rule.Resources {
 					if res == "*" {
 						add("%s rules[%d]: wildcard resource \"*\" is forbidden", owner, i)
-					} else if res == "secrets" {
-						add("%s rules[%d]: resource \"secrets\" is forbidden", owner, i)
+					} else if isForbiddenResource(g, res) {
+						add("%s rules[%d]: resource %q in apiGroup %q is forbidden", owner, i, res, g)
 					} else if !allowedRes[res] {
 						add("%s rules[%d]: resource %q in apiGroup %q is not in preview allowlist", owner, i, res, g)
 					}
@@ -554,12 +596,18 @@ func validateRBAC(
 		add("ClusterRoleBinding is missing")
 	} else {
 		owner := "ClusterRoleBinding/" + crb.Name
+		if crb.Name != expectedCRName {
+			add("ClusterRoleBinding name %q must equal %q", crb.Name, expectedCRName)
+		}
+		if crb.RoleRef.APIGroup != "rbac.authorization.k8s.io" || crb.RoleRef.Kind != "ClusterRole" || crb.RoleRef.Name != expectedCRName {
+			add("%s roleRef must bind rbac.authorization.k8s.io ClusterRole/%s (got %s %s/%s)", owner, expectedCRName, crb.RoleRef.APIGroup, crb.RoleRef.Kind, crb.RoleRef.Name)
+		}
 		if len(crb.Subjects) == 0 {
 			add("%s: must bind at least one ServiceAccount subject in %q", owner, systemNS)
 		}
 		for i, s := range crb.Subjects {
-			if s.Kind != "ServiceAccount" || s.Namespace != systemNS {
-				add("%s subjects[%d]: only ServiceAccount in namespace %q is allowed (got %s in %q)", owner, i, systemNS, s.Kind, s.Namespace)
+			if s.Kind != "ServiceAccount" || s.Namespace != systemNS || s.Name != opSA {
+				add("%s subjects[%d]: only ServiceAccount %s/%s is allowed (got %s %s/%s)", owner, i, systemNS, opSA, s.Kind, s.Namespace, s.Name)
 			}
 		}
 	}

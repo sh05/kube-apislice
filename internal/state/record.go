@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/sh05/kube-apislice/internal/applyset"
 	"github.com/sh05/kube-apislice/internal/config"
@@ -307,72 +308,73 @@ func NewOwnedResourcesWithOperator(previewID string, mode config.SliceMode, op c
 
 // Save writes or updates the PreviewRecord / KEP-3659 ApplySet parent ConfigMap in config.PlatformNamespace.
 func Save(ctx context.Context, kube kubernetes.Interface, rec *PreviewRecord) error {
-	now := time.Now().UTC()
 	cmName := config.PreviewRecordName(rec.PreviewID)
-
-	existing, err := kube.CoreV1().ConfigMaps(config.PlatformNamespace).Get(ctx, cmName, metav1.GetOptions{})
-	getNotFound := apierrors.IsNotFound(err)
-	if err != nil && !getNotFound {
-		return err
-	}
-	if err == nil && rec.CreatedAt.IsZero() {
-		if raw, ok := existing.Data[RecordDataKey]; ok {
-			var prev PreviewRecord
-			if jsonErr := json.Unmarshal([]byte(raw), &prev); jsonErr == nil && !prev.CreatedAt.IsZero() {
-				rec.CreatedAt = prev.CreatedAt
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		now := time.Now().UTC()
+		existing, err := kube.CoreV1().ConfigMaps(config.PlatformNamespace).Get(ctx, cmName, metav1.GetOptions{})
+		getNotFound := apierrors.IsNotFound(err)
+		if err != nil && !getNotFound {
+			return err
+		}
+		if err == nil && rec.CreatedAt.IsZero() {
+			if raw, ok := existing.Data[RecordDataKey]; ok {
+				var prev PreviewRecord
+				if jsonErr := json.Unmarshal([]byte(raw), &prev); jsonErr == nil && !prev.CreatedAt.IsZero() {
+					rec.CreatedAt = prev.CreatedAt
+				}
 			}
 		}
-	}
-	if rec.CreatedAt.IsZero() {
-		rec.CreatedAt = now
-	}
-	rec.UpdatedAt = now
-
-	data, err := json.MarshalIndent(rec, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal PreviewRecord: %w", err)
-	}
-	allNS := make([]string, 0, 1+len(rec.TenantNamespaces))
-	if rec.SystemNamespace != "" {
-		allNS = append(allNS, rec.SystemNamespace)
-	}
-	allNS = append(allNS, rec.TenantNamespaces...)
-
-	parentLabels := applyset.ParentLabels(rec.ApplySetID, rec.PreviewID)
-	parentLabels[config.LabelShardMode] = string(rec.EffectiveMode())
-	parentAnnotations := applyset.ParentAnnotations(rec.Members, allNS)
-
-	if getNotFound {
-		cm := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:        cmName,
-				Namespace:   config.PlatformNamespace,
-				Labels:      parentLabels,
-				Annotations: parentAnnotations,
-			},
-			Data: map[string]string{RecordDataKey: string(data)},
+		if rec.CreatedAt.IsZero() {
+			rec.CreatedAt = now
 		}
-		_, err = kube.CoreV1().ConfigMaps(config.PlatformNamespace).Create(ctx, cm, metav1.CreateOptions{})
+		rec.UpdatedAt = now
+
+		data, err := json.MarshalIndent(rec, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshal PreviewRecord: %w", err)
+		}
+		allNS := make([]string, 0, 1+len(rec.TenantNamespaces))
+		if rec.SystemNamespace != "" {
+			allNS = append(allNS, rec.SystemNamespace)
+		}
+		allNS = append(allNS, rec.TenantNamespaces...)
+
+		parentLabels := applyset.ParentLabels(rec.ApplySetID, rec.PreviewID)
+		parentLabels[config.LabelShardMode] = string(rec.EffectiveMode())
+		parentAnnotations := applyset.ParentAnnotations(rec.Members, allNS)
+
+		if getNotFound {
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        cmName,
+					Namespace:   config.PlatformNamespace,
+					Labels:      parentLabels,
+					Annotations: parentAnnotations,
+				},
+				Data: map[string]string{RecordDataKey: string(data)},
+			}
+			_, err = kube.CoreV1().ConfigMaps(config.PlatformNamespace).Create(ctx, cm, metav1.CreateOptions{})
+			return err
+		}
+		if existing.Labels == nil {
+			existing.Labels = map[string]string{}
+		}
+		for k, v := range parentLabels {
+			existing.Labels[k] = v
+		}
+		if existing.Annotations == nil {
+			existing.Annotations = map[string]string{}
+		}
+		for k, v := range parentAnnotations {
+			existing.Annotations[k] = v
+		}
+		if existing.Data == nil {
+			existing.Data = map[string]string{}
+		}
+		existing.Data[RecordDataKey] = string(data)
+		_, err = kube.CoreV1().ConfigMaps(config.PlatformNamespace).Update(ctx, existing, metav1.UpdateOptions{})
 		return err
-	}
-	if existing.Labels == nil {
-		existing.Labels = map[string]string{}
-	}
-	for k, v := range parentLabels {
-		existing.Labels[k] = v
-	}
-	if existing.Annotations == nil {
-		existing.Annotations = map[string]string{}
-	}
-	for k, v := range parentAnnotations {
-		existing.Annotations[k] = v
-	}
-	if existing.Data == nil {
-		existing.Data = map[string]string{}
-	}
-	existing.Data[RecordDataKey] = string(data)
-	_, err = kube.CoreV1().ConfigMaps(config.PlatformNamespace).Update(ctx, existing, metav1.UpdateOptions{})
-	return err
+	})
 }
 
 // Load retrieves the PreviewRecord ConfigMap for previewID from config.PlatformNamespace.

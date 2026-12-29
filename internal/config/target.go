@@ -18,8 +18,8 @@ const (
 	// LegacyTargetConfigFileName is the deprecated v0 target contract filename kept for backward compatibility.
 	LegacyTargetConfigFileName = "preview-target.yaml"
 
-	// PlatformNamespace stores PreviewRecord / ApplySet parent ConfigMaps for lifecycle tracking.
-	PlatformNamespace = "apislice-system"
+	// DefaultPlatformNamespace is the default namespace storing PreviewRecord / ApplySet parent ConfigMaps.
+	DefaultPlatformNamespace = "apislice-system"
 
 	// LabelPreviewID identifies which slice owns a resource or tenant/runtime namespace.
 	LabelPreviewID = "apislice.sh05.dev/preview-id"
@@ -88,7 +88,61 @@ const (
 	SystemNetworkPolicyName = "apislice-system-isolation"
 )
 
-// CertIssuerRef identifies a cert-manager Issuer or ClusterIssuer for webhook TLS provisioning.
+// PlatformNamespace stores PreviewRecord / ApplySet parent ConfigMaps for lifecycle tracking.
+// Override via APISLICE_NAMESPACE (or apislice-operator --namespace).
+var PlatformNamespace = envOrDefault("APISLICE_NAMESPACE", DefaultPlatformNamespace)
+
+func envOrDefault(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+// ParseAllowedExtraResourcesFlag parses comma-separated "<group>:<resource>" entries
+// (e.g. "batch:jobs,networking.k8s.io:ingresses") for platform-approved extra RBAC permissions.
+func ParseAllowedExtraResourcesFlag(raw string) ([]AllowedResourceRule, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	byGroup := map[string][]string{}
+	seen := map[string]map[string]bool{}
+	var order []string
+	for _, entry := range strings.Split(trimmed, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, ":", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("invalid allowed-extra-resources entry %q (expected <group>:<resource>)", entry)
+		}
+		group := strings.TrimSpace(parts[0])
+		res := strings.TrimSpace(parts[1])
+		if res == "" {
+			return nil, fmt.Errorf("invalid allowed-extra-resources entry %q: resource name is required", entry)
+		}
+		if strings.ContainsAny(group, " \t\r\n") || strings.ContainsAny(res, " \t\r\n") {
+			return nil, fmt.Errorf("invalid allowed-extra-resources entry %q: whitespace is forbidden", entry)
+		}
+		if seen[group] == nil {
+			seen[group] = map[string]bool{}
+			order = append(order, group)
+		}
+		if !seen[group][res] {
+			seen[group][res] = true
+			byGroup[group] = append(byGroup[group], res)
+		}
+	}
+	out := make([]AllowedResourceRule, 0, len(order))
+	for _, g := range order {
+		out = append(out, AllowedResourceRule{APIGroup: g, Resources: byGroup[g]})
+	}
+	return out, nil
+}
+
+// CertIssuerRef identifies a cert-manager ClusterIssuer for webhook TLS provisioning.
 type CertIssuerRef struct {
 	Name  string `json:"name"`
 	Kind  string `json:"kind,omitempty"`
@@ -106,8 +160,6 @@ func (r CertIssuerRef) Normalized() CertIssuerRef {
 		out.Kind = "ClusterIssuer"
 	} else if strings.EqualFold(out.Kind, "clusterissuer") {
 		out.Kind = "ClusterIssuer"
-	} else if strings.EqualFold(out.Kind, "issuer") {
-		out.Kind = "Issuer"
 	}
 	if out.Group == "" {
 		out.Group = "cert-manager.io"
@@ -123,7 +175,8 @@ func (r CertIssuerRef) String() string {
 
 var dns1123SubdomainRegex = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
 
-// ParseCertIssuerFlag parses --cert-issuer values ("name", "ClusterIssuer/name", or "Issuer/name").
+// ParseCertIssuerFlag parses --cert-issuer values ("name" or "ClusterIssuer/name").
+// Namespaced Issuer is rejected because slice Certificates live in dynamic as-<id>-system namespaces.
 func ParseCertIssuerFlag(raw string) (*CertIssuerRef, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -140,21 +193,16 @@ func ParseCertIssuerFlag(raw string) (*CertIssuerRef, error) {
 		}
 	case 2:
 		kind := strings.TrimSpace(parts[0])
-		switch strings.ToLower(kind) {
-		case "clusterissuer":
-			kind = "ClusterIssuer"
-		case "issuer":
-			kind = "Issuer"
-		default:
-			return nil, fmt.Errorf("invalid cert-issuer kind %q (must be ClusterIssuer or Issuer)", kind)
+		if !strings.EqualFold(kind, "clusterissuer") {
+			return nil, fmt.Errorf("invalid cert-issuer kind %q (only ClusterIssuer is supported because slice Certificates reside in dynamic as-<id>-system namespaces)", kind)
 		}
 		ref = CertIssuerRef{
 			Name:  strings.TrimSpace(parts[1]),
-			Kind:  kind,
+			Kind:  "ClusterIssuer",
 			Group: "cert-manager.io",
 		}
 	default:
-		return nil, fmt.Errorf("invalid --cert-issuer %q (expected <name> or <Issuer|ClusterIssuer>/<name>)", raw)
+		return nil, fmt.Errorf("invalid --cert-issuer %q (expected <name> or ClusterIssuer/<name>)", raw)
 	}
 	if err := ValidateCertIssuerRef(&ref); err != nil {
 		return nil, err
@@ -163,7 +211,7 @@ func ParseCertIssuerFlag(raw string) (*CertIssuerRef, error) {
 	return &norm, nil
 }
 
-// ValidateCertIssuerRef validates a cert-manager Issuer/ClusterIssuer reference.
+// ValidateCertIssuerRef validates a cert-manager ClusterIssuer reference.
 func ValidateCertIssuerRef(ref *CertIssuerRef) error {
 	if ref == nil {
 		return fmt.Errorf("cert-issuer reference is nil")
@@ -176,8 +224,8 @@ func ValidateCertIssuerRef(ref *CertIssuerRef) error {
 		return fmt.Errorf("cert-issuer name %q must be a valid DNS-1123 subdomain", name)
 	}
 	kind := strings.TrimSpace(ref.Kind)
-	if kind != "" && kind != "ClusterIssuer" && kind != "Issuer" {
-		return fmt.Errorf("cert-issuer kind %q must be ClusterIssuer or Issuer", kind)
+	if kind != "" && kind != "ClusterIssuer" {
+		return fmt.Errorf("cert-issuer kind %q is unsupported (only ClusterIssuer is supported because slice Certificates reside in dynamic as-<id>-system namespaces)", kind)
 	}
 	group := strings.TrimSpace(ref.Group)
 	if strings.ContainsAny(group, " \t\r\n") {
@@ -389,6 +437,8 @@ func (c *TargetConfig) Validate() error {
 	}
 	if strings.TrimSpace(c.BaseGroup) == "" {
 		errs = append(errs, "baseGroup is required")
+	} else if len(c.BaseGroup) > 200 || !dns1123SubdomainRegex.MatchString(c.BaseGroup) {
+		errs = append(errs, fmt.Sprintf("baseGroup %q must be a valid DNS-1123 subdomain (<= 200 chars)", c.BaseGroup))
 	}
 	if len(c.CRDs) == 0 {
 		errs = append(errs, "crds must not be empty (or specify legacy version/kind/plural)")
@@ -401,6 +451,8 @@ func (c *TargetConfig) Validate() error {
 		}
 		if strings.TrimSpace(crd.Plural) == "" {
 			errs = append(errs, prefix+".plural is required")
+		} else if len(crd.Plural) > 63 || !dns1123LabelRegex.MatchString(crd.Plural) {
+			errs = append(errs, fmt.Sprintf("%s.plural %q must be a valid DNS-1123 label (<= 63 chars)", prefix, crd.Plural))
 		} else if seenPlurals[crd.Plural] {
 			errs = append(errs, fmt.Sprintf("%s.plural %q is duplicated", prefix, crd.Plural))
 		} else {
@@ -417,6 +469,21 @@ func (c *TargetConfig) Validate() error {
 			sv := crd.EffectiveStorageVersion()
 			if !slices.Contains(crd.Versions, sv) {
 				errs = append(errs, fmt.Sprintf("%s.storageVersion %q must be listed in versions %v", prefix, sv, crd.Versions))
+			}
+		}
+	}
+	if c.Operator != nil {
+		for field, val := range map[string]string{
+			"operator.serviceAccountName":   c.Operator.ServiceAccountName,
+			"operator.deploymentName":       c.Operator.DeploymentName,
+			"operator.webhookServiceName":   c.Operator.WebhookServiceName,
+			"operator.webhookTLSSecretName": c.Operator.WebhookTLSSecretName,
+		} {
+			if strings.TrimSpace(val) == "" {
+				continue
+			}
+			if len(val) > 63 || !dns1123LabelRegex.MatchString(val) {
+				errs = append(errs, fmt.Sprintf("%s %q must be a valid DNS-1123 label (<= 63 chars)", field, val))
 			}
 		}
 	}

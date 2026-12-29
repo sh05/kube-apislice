@@ -31,13 +31,13 @@ type PreviewSliceAllowedResource struct {
 
 // PreviewSliceCertIssuerRef optionally delegates webhook TLS issuance to cert-manager.
 type PreviewSliceCertIssuerRef struct {
-	// Name is the cert-manager Issuer or ClusterIssuer name.
+	// Name is the cert-manager ClusterIssuer name.
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
 
-	// Kind is either ClusterIssuer (default) or Issuer.
+	// Kind must be ClusterIssuer (namespaced Issuers cannot be referenced across dynamic slice namespaces).
 	// +kubebuilder:default="ClusterIssuer"
-	// +kubebuilder:validation:Enum=ClusterIssuer;Issuer
+	// +kubebuilder:validation:Enum=ClusterIssuer
 	Kind string `json:"kind,omitempty"`
 
 	// Group defaults to cert-manager.io.
@@ -50,15 +50,18 @@ type PreviewSliceSpec struct {
 	// PreviewID is the unique slice identifier (DNS-1123 label, 1..20 chars).
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=20
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="previewID is immutable"
 	PreviewID string `json:"previewID"`
 
 	// Mode selects between API group isolation ("group") and shared-CRD label sharding ("shard").
 	// +kubebuilder:default="group"
 	// +kubebuilder:validation:Enum=group;shard
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="mode is immutable"
 	Mode string `json:"mode,omitempty"`
 
 	// BaseGroup is the operator's original API group.
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="baseGroup is immutable"
 	BaseGroup string `json:"baseGroup"`
 
 	// TargetGroup is the effective API group (<id>.<baseGroup> for group mode, <baseGroup> for shard mode).
@@ -74,6 +77,9 @@ type PreviewSliceSpec struct {
 
 	// TTL optionally limits the lifetime of the slice (Go duration string, e.g. "24h").
 	TTL string `json:"ttl,omitempty"`
+
+	// ExtendedAt optionally resets the TTL origin timestamp when extending an existing slice via `apislice extend`.
+	ExtendedAt *metav1.Time `json:"extendedAt,omitempty"`
 
 	// CertTTL optionally overrides the self-signed webhook TLS certificate lifetime (or cert-manager Certificate duration).
 	CertTTL string `json:"certTTL,omitempty"`
