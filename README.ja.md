@@ -178,7 +178,7 @@ flowchart LR
 | [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Contributor Covenant v2.1 行動規範 |
 | [`SECURITY.md`](SECURITY.md) | OSS 向けセキュリティポリシー（Private Vulnerability Reporting・サポート範囲・リリース検証手順） |
 | [`examples/app-operator/`](examples/app-operator/) | 固定検証ターゲット（CRD 2 種: `AppWorkload` / `AppRoute`、Webhook 2 種、Kustomize overlay `config/apislice`、`apislice.yaml`） |
-| [`e2e/e2e_test.go`](e2e/e2e_test.go) | 分離 `kind` クラスタ上で Proof #1〜#8（複数 CRD・Kustomize・ApplySet prune・VAP impersonation・自動 sharding・conversion webhook & 削除時 backend 維持・GC CronJob & Markdown・`PreviewSlice` CRD & `apislice-operator`）を自動検証する E2E テスト |
+| [`e2e/e2e_test.go`](e2e/e2e_test.go) | 分離 `kind` クラスタ上で Proof #1〜#9（複数 CRD・Kustomize・ApplySet prune・VAP impersonation・自動 sharding・conversion webhook & 削除時 backend 維持・GC CronJob & Markdown・`PreviewSlice` CRD & `apislice-operator`・Helm Chart 実 API Server SSA dry-run 検証）を自動検証する E2E テスト |
 | [`e2e/fixtures/`](e2e/fixtures/) | `demo-app`（最小 HTTP サーバ）および `pr-a.patch` / `pr-b.patch` / `pr-shard.patch` / `pr-conv.patch` |
 
 ---
@@ -503,7 +503,7 @@ make kind-down
 
 ## CI パイプライン連携例
 
-再利用可能ワークフロー [`.github/workflows/apislice-preview.yaml`](.github/workflows/apislice-preview.yaml)（`workflow_call`）を同梱しています。外部リポジトリからの呼び出し（`apislice-version` 指定時の SHA-256 検証付きリリース取得 / ローカルビルド / `go install`）、`apply` / `wait` / `status --markdown`（`include-events` で `--events` 付与）の `$GITHUB_STEP_SUMMARY` 出力＋ sticky PR コメント（`<!-- apislice-status:<id> -->`）の upsert、`use-operator`（`PreviewSlice` CR モード）・`cert-issuer`・`enforce-psa-restricted`・`network-policy` 指定、および PR クローズ時の `delete` までを分離 kubeconfig で実行します。
+再利用可能ワークフロー [`.github/workflows/apislice-preview.yaml`](.github/workflows/apislice-preview.yaml)（`workflow_call`）を同梱しています。外部リポジトリからの呼び出し（`apislice-version` 指定時の SHA-256 検証付きリリース取得 / ローカルビルド）、`apply` / `wait` / `status --markdown`（`include-events` で `--events` 付与）の `$GITHUB_STEP_SUMMARY` 出力＋ sticky PR コメント（`<!-- apislice-status:<id> -->`）の upsert、`use-operator`（`PreviewSlice` CR モード）・`cert-issuer`・`enforce-psa-restricted`・`network-policy` 指定、および PR クローズ時の `delete` までを分離 kubeconfig で実行します。
 
 ```yaml
 jobs:
@@ -560,7 +560,7 @@ kubectl -n apislice-system apply -f .tmp/op-render/previewslice.yaml
 - `make test` は **`go test -race`** で競合検査を含め、`internal/state`（`Save`/`Load`/`List`/`Delete`・ApplySet 親メタデータ・`StallDiagnostics`）および `cmd/apislice`（`version`・`render --emit-cr`・`doctor`・`extend` / `logs`・フラグ検証）までカバーしています。
 - 既存 Operator プロジェクトへの導入手順は [docs/onboarding.md](docs/onboarding.md)、脅威モデルと 11 シナリオの多層防御マトリクスは [docs/threat-model.md](docs/threat-model.md) を参照してください。
 - CLI 配布テンプレート: Krew プラグイン（[`packaging/krew/apislice.yaml`](packaging/krew/apislice.yaml)） / Homebrew Formula（[`packaging/homebrew/apislice.rb`](packaging/homebrew/apislice.rb)）。リリース時に実ハッシュ入りの `apislice.krew.yaml` / `apislice.rb` を自動生成します。
-- 監視アセット: Helm `operator.prometheusRule.enabled=true`（`PrometheusRule` 4 アラート）＋ [`deploy/monitoring/grafana-dashboard.json`](deploy/monitoring/grafana-dashboard.json)。
+- 監視アセット: Helm `operator.prometheusRule.enabled=true`（`PrometheusRule` 5 アラート）＋ [`deploy/monitoring/grafana-dashboard.json`](deploy/monitoring/grafana-dashboard.json)。
 
 ### 脆弱性対応・依存管理（OSS セキュリティ運用）
 

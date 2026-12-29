@@ -405,8 +405,9 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		}
 	}
 
-	// Validate community documentation and PR template exist and are non-empty.
+	// Validate community documentation, CODEOWNERS, and PR template exist and are non-empty.
 	for _, rel := range []string{
+		filepath.Join(".github", "CODEOWNERS"),
 		filepath.Join(".github", "PULL_REQUEST_TEMPLATE.md"),
 		"CONTRIBUTING.md",
 		"CODE_OF_CONDUCT.md",
@@ -582,6 +583,9 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 	}
 	if strings.Contains(previewStr, "make tools build") {
 		t.Fatalf("apislice-preview.yaml must not rely on caller repo Makefile (make tools build)")
+	}
+	if strings.Contains(previewStr, "@latest") {
+		t.Fatalf("apislice-preview.yaml must not reference unpinned @latest dependencies (Scorecard PinnedDependenciesID)")
 	}
 
 	// Validate production Dockerfiles use digest-pinned distroless nonroot (bundles root CA certs).
