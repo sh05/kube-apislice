@@ -154,14 +154,14 @@ For the full trust-boundary analysis and 10-scenario attack matrix, see [**docs/
 ## CI, Releases & Supply-Chain Security
 
 - **CI ([`.github/workflows/ci.yaml`](.github/workflows/ci.yaml))**: Least-privilege `permissions: {}`, checksum-verified `kustomize` install (no `curl | bash`), `go vet`, `golangci-lint` v2, `make test` (`-race`), `make build`, and isolated `kind` E2E.
-- **Reusable PR Preview Workflow ([`.github/workflows/apislice-preview.yaml`](.github/workflows/apislice-preview.yaml))**: `workflow_call` supporting external callers (`apislice-version` checksum-verified download / local build / `go install`), `apply` / `delete`, optional `use-operator`, `cert-issuer`, `enforce-psa-restricted`, `network-policy`, `include-events`, isolated kubeconfig, `$GITHUB_STEP_SUMMARY`, and sticky PR comment upsert.
+- **Reusable PR Preview Workflow ([`.github/workflows/apislice-preview.yaml`](.github/workflows/apislice-preview.yaml))**: `workflow_call` supporting external callers (`apislice-version` checksum-verified download or local in-repo build), `apply` / `delete`, optional `use-operator`, `cert-issuer`, `enforce-psa-restricted`, `network-policy`, `include-events`, isolated kubeconfig, `$GITHUB_STEP_SUMMARY`, and sticky PR comment upsert.
 - **Security Scanning ([`.github/workflows/security.yaml`](.github/workflows/security.yaml))**: `govulncheck` (both modules), Trivy (`vuln,secret,misconfig` with tightly scoped [`.trivyignore.yaml`](.trivyignore.yaml) for VAP-fenced platform RBAC), CodeQL (`go`, `actions`), and OpenSSF Scorecard.
 - **Releases ([`.github/workflows/release.yaml`](.github/workflows/release.yaml) + [`.github/release.yml`](.github/release.yml))**: Static `-trimpath` binaries (`linux/{amd64,arm64}` and `darwin/{amd64,arm64}`), `checksums.txt`, pre-push Trivy image scan, multi-arch GHCR images (`linux/amd64,linux/arm64`) with SBOM/provenance, auto-generated release notes, and SLSA attestations (`actions/attest@v4`).
 - **Renovate ([`.github/renovate.json`](.github/renovate.json))**: Groups `k8s.io/*` + `controller-runtime`, runs `gomodTidy`, sets `minimumReleaseAge: "3 days"` with immediate `osvVulnerabilityAlerts`, and tracks `controller-gen` in `Makefile` + `KUSTOMIZE_VERSION` in `ci.yaml`.
 
 ---
 
-## Verified E2E Suite (`make e2e` — Proofs #1–#8)
+## Verified E2E Suite (`make e2e` — Proofs #1–#9)
 
 1. **Multi-CRD + Kustomize overlay + ApplySet prune + RBAC & 4 VAPs**
 2. **Concurrent `AppWorkload` + `AppRoute` CRs & 22-case schema/webhook matrix**
@@ -171,6 +171,7 @@ For the full trust-boundary analysis and 10-scenario attack matrix, see [**docs/
 6. **Multi-version CRD (`v1alpha1` ↔ `v1beta1`) conversion webhook & backend survival during `DeleteStalled`**
 7. **`status --markdown`, `list`, `apislice gc`, Prometheus `--metrics-file`, and in-cluster GC CronJob**
 8. **`PreviewSlice` CRD & `apislice-operator` (Helm Chart `upgrade --install`, `apislice doctor`, low-privilege CI submitter, zero-trust `secrets` rejection, live `/metrics` proxy verification, and `DeleteStalled` automatic requeue)**
+9. **Helm Chart live API-server Server-Side Apply dry-run validation (OpenAPI schemas & VAP CEL expressions)**
 
 ---
 

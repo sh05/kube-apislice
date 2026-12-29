@@ -82,7 +82,7 @@ on:
         type: string
         default: "1.27"
       apislice-version:
-        description: "Optional kube-apislice release tag (e.g. v0.1.0) downloaded with SHA-256 verification; empty builds local ./cmd/apislice or runs go install @latest"
+        description: "kube-apislice release tag (e.g. v0.1.0) downloaded with SHA-256 verification; required for external repository callers (omit only for in-repo ./cmd/apislice builds)"
         required: false
         type: string
         default: ""
@@ -179,7 +179,8 @@ jobs:
           elif [ -f "./cmd/apislice/main.go" ]; then
             go build -o "${BIN_DIR}/apislice" ./cmd/apislice
           else
-            GOBIN="${BIN_DIR}" go install github.com/sh05/kube-apislice/cmd/apislice@latest
+            echo "apislice-version is required when calling apislice-preview.yaml from an external repository (e.g. apislice-version: v0.1.0)." >&2
+            exit 1
           fi
 
       - name: Write isolated kubeconfig
