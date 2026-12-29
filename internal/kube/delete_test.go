@@ -329,3 +329,47 @@ func TestDeleteStallDiagnosticsCustomDeploymentName(t *testing.T) {
 		t.Fatalf("expected custom operator pod in StallDiagnostics.ControllerPods, got %+v", stallErr.Diagnostics.ControllerPods)
 	}
 }
+
+func TestDeleteRejectsTamperedRecord(t *testing.T) {
+	ctx := context.Background()
+	kubeCS := kubefake.NewClientset()
+	clients := &Clients{
+		Kube:    kubeCS,
+		APIExt:  apiextfake.NewSimpleClientset(),
+		Dynamic: dynfake.NewSimpleDynamicClient(runtime.NewScheme()),
+	}
+
+	t.Run("systemNamespace outside as-<id>-system rejected", func(t *testing.T) {
+		rec := &state.PreviewRecord{
+			PreviewID:       "pr-bad",
+			Mode:            config.ModeGroup,
+			BaseGroup:       "workloads.example.io",
+			TargetGroup:     "pr-bad.workloads.example.io",
+			SystemNamespace: "kube-system",
+		}
+		if err := state.Save(ctx, kubeCS, rec); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Delete(ctx, clients, DeleteOptions{PreviewID: "pr-bad", Timeout: 500 * time.Millisecond})
+		if err == nil || !strings.Contains(err.Error(), "systemNamespace") {
+			t.Fatalf("expected systemNamespace rejection, got: %v", err)
+		}
+	})
+
+	t.Run("group mode targetGroup equal to baseGroup rejected", func(t *testing.T) {
+		rec := &state.PreviewRecord{
+			PreviewID:       "pr-bad2",
+			Mode:            config.ModeGroup,
+			BaseGroup:       "workloads.example.io",
+			TargetGroup:     "workloads.example.io",
+			SystemNamespace: config.SystemNamespace("pr-bad2"),
+		}
+		if err := state.Save(ctx, kubeCS, rec); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Delete(ctx, clients, DeleteOptions{PreviewID: "pr-bad2", Timeout: 500 * time.Millisecond})
+		if err == nil || !strings.Contains(err.Error(), "targetGroup") {
+			t.Fatalf("expected targetGroup rejection, got: %v", err)
+		}
+	})
+}

@@ -13,6 +13,8 @@ operator:
   leaderElect: false
   deleteTimeout: 10s
   maxActiveSlices: 0
+  maxConcurrentReconciles: 4
+  allowedExtraResources: []
   image:
     repository: ghcr.io/sh05/kube-apislice-operator
     tag: ""

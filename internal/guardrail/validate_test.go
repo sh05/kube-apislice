@@ -588,6 +588,76 @@ func TestValidateBundleWorkloadRejections(t *testing.T) {
 		assertViolation(t, err, "serviceAccountName")
 	})
 
+	t.Run("ClusterRole dangerous subresources, apiregistration, and ClusterRoleBinding roleRef rejected", func(t *testing.T) {
+		b := *base
+		cr := base.ClusterRole.DeepCopy()
+		cr.Rules = append(cr.Rules,
+			rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"pods/exec", "serviceaccounts/token"}, Verbs: []string{"create"}},
+			rbacv1.PolicyRule{APIGroups: []string{"apiregistration.k8s.io"}, Resources: []string{"apiservices"}, Verbs: []string{"create"}},
+		)
+		crb := base.ClusterRoleBinding.DeepCopy()
+		crb.RoleRef.Name = "cluster-admin"
+		b.ClusterRole = cr
+		b.ClusterRoleBinding = crb
+		extraOpts := opts
+		extraOpts.ExtraAllowedResources = []config.AllowedResourceRule{
+			{APIGroup: "", Resources: []string{"pods/exec", "serviceaccounts/token"}},
+			{APIGroup: "apiregistration.k8s.io", Resources: []string{"apiservices"}},
+		}
+		err := ValidateBundle(&b, extraOpts)
+		assertViolation(t, err, "pods/exec")
+		assertViolation(t, err, "serviceaccounts/token")
+		assertViolation(t, err, "apiregistration.k8s.io")
+		assertViolation(t, err, "roleRef must bind")
+	})
+
+	t.Run("Deployment Projected Secret volume rejected", func(t *testing.T) {
+		b := *base
+		dep := base.Deployment.DeepCopy()
+		dep.Spec.Template.Spec.Volumes = append(dep.Spec.Template.Spec.Volumes, corev1.Volume{
+			Name: "proj-sec",
+			VolumeSource: corev1.VolumeSource{
+				Projected: &corev1.ProjectedVolumeSource{
+					Sources: []corev1.VolumeProjection{
+						{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "other-secret"}}},
+					},
+				},
+			},
+		})
+		b.Deployment = dep
+		assertViolation(t, ValidateBundle(&b, opts), "secret projection in projected volume is forbidden")
+	})
+
+	t.Run("Certificate namespaced Issuer rejected", func(t *testing.T) {
+		b := *base
+		b.Secret = nil
+		b.Certificate = &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "cert-manager.io/v1",
+				"kind":       "Certificate",
+				"metadata": map[string]any{
+					"name":      config.WebhookTLSSecretName,
+					"namespace": config.SystemNamespace("pr-a"),
+					"labels": map[string]any{
+						config.LabelPreviewID: "pr-a",
+						"applyset.kubernetes.io/part-of": base.ApplySetID,
+					},
+				},
+				"spec": map[string]any{
+					"secretName": config.WebhookTLSSecretName,
+					"dnsNames": []any{
+						config.WebhookServiceName + "." + config.SystemNamespace("pr-a") + ".svc",
+						config.WebhookServiceName + "." + config.SystemNamespace("pr-a") + ".svc.cluster.local",
+					},
+					"issuerRef": map[string]any{"name": "ns-ca", "kind": "Issuer"},
+				},
+			},
+		}
+		cmOpts := opts
+		cmOpts.CertManagerEnabled = true
+		assertViolation(t, ValidateBundle(&b, cmOpts), "must be ClusterIssuer")
+	})
+
 	t.Run("PSA restricted and NetworkPolicy enforcement", func(t *testing.T) {
 		sourceDir := filepath.Join("..", "..", "examples", "app-operator")
 		target, err := config.LoadTargetConfig(sourceDir)

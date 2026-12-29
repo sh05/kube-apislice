@@ -248,7 +248,7 @@ jobs:
               "${IMG_ARGS[@]}" \
               "${CERT_ARGS[@]}" \
               "${SEC_ARGS[@]}"
-            kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system apply -f "${RUNNER_TEMP}/apislice-render/previewslice.yaml"
+            kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system apply --server-side --force-conflicts -f "${RUNNER_TEMP}/apislice-render/previewslice.yaml"
             DEADLINE_SEC=$(python3 - <<'PY'
           import os, re, time
           raw = os.environ.get("WAIT_TIMEOUT", "").strip()

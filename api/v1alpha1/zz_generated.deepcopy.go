@@ -153,6 +153,10 @@ func (in *PreviewSliceSpec) DeepCopyInto(out *PreviewSliceSpec) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.ExtendedAt != nil {
+		in, out := &in.ExtendedAt, &out.ExtendedAt
+		*out = (*in).DeepCopy()
+	}
 	if in.CertIssuerRef != nil {
 		in, out := &in.CertIssuerRef, &out.CertIssuerRef
 		*out = new(PreviewSliceCertIssuerRef)

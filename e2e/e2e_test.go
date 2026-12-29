@@ -953,9 +953,9 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		}
 	}
 
-	// Submit valid pr-op via impersonated low-privilege CI submitter SA.
+	// Submit valid pr-op via impersonated low-privilege CI submitter SA using Server-Side Apply (handles gzip BinaryData Bundles cleanly).
 	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
-		"--as="+ciSA, "apply", "-f", filepath.Join(opRenderDir, "previewslice.yaml"))
+		"--as="+ciSA, "apply", "--server-side", "--force-conflicts", "-f", filepath.Join(opRenderDir, "previewslice.yaml"))
 
 	psGVR := schema.GroupVersionResource{
 		Group:    platformv1alpha1.GroupVersion.Group,
@@ -1020,7 +1020,52 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	if gotTTL, _, _ := unstructured.NestedString(psAfterExt.Object, "spec", "ttl"); gotTTL != "12h0m0s" {
 		t.Fatalf("expected pr-op PreviewSlice.spec.ttl=12h0m0s, got %q", gotTTL)
 	}
+	if gotExtAt, _, _ := unstructured.NestedString(psAfterExt.Object, "spec", "extendedAt"); gotExtAt == "" {
+		t.Fatal("expected pr-op PreviewSlice.spec.extendedAt to be populated after extend")
+	}
 	waitPreviewSlicePhase(t, ctx, clients, psGVR, "pr-op", "Ready", 90*time.Second)
+
+	// Verify apislice-state-guard VAP denies CI submitter from tampering PreviewRecord ConfigMap (apislice-pr-op).
+	stateTamperCmd := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"--as="+ciSA, "-n", config.PlatformNamespace, "patch", "configmap", config.PreviewRecordName("pr-op"),
+		"--type=merge", "-p", `{"data":{"tampered":"true"}}`, "--dry-run=server")
+	stateTamperCmd.Dir = repoRoot
+	if out, err := stateTamperCmd.CombinedOutput(); err == nil || !strings.Contains(strings.ToLower(string(out)), "apislice-state-guard") {
+		t.Fatalf("expected apislice-state-guard denial for ci-submitter patching PreviewRecord, err=%v out=%s", err, string(out))
+	}
+
+	// Verify apislice-workload-fencing VAP denies slice SA from patching its own Deployment or mutating prefix-colliding namespace (as-pr-op-foo-*).
+	sliceSA := "system:serviceaccount:as-pr-op-system:app-operator"
+	selfPatchCmd := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"--as="+sliceSA, "-n", "as-pr-op-system", "patch", "deployment", "app-operator",
+		"--type=merge", "-p", `{"metadata":{"annotations":{"evil":"true"}}}`, "--dry-run=server")
+	selfPatchCmd.Dir = repoRoot
+	if out, err := selfPatchCmd.CombinedOutput(); err == nil || !strings.Contains(strings.ToLower(string(out)), "apislice-workload-fencing") {
+		t.Fatalf("expected apislice-workload-fencing denial for slice SA patching own Deployment, err=%v out=%s", err, string(out))
+	}
+
+	collideNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "as-pr-op-foo-test",
+			Labels: map[string]string{config.LabelPreviewID: "pr-op-foo"},
+		},
+	}
+	if _, err := clients.Kube.CoreV1().Namespaces().Create(ctx, collideNS, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create prefix-colliding namespace: %v", err)
+	}
+	defer func() {
+		_ = clients.Kube.CoreV1().Namespaces().Delete(context.Background(), "as-pr-op-foo-test", metav1.DeleteOptions{})
+	}()
+	collideCMPath := filepath.Join(tmp, "collide-cm.yaml")
+	if err := os.WriteFile(collideCMPath, []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: spoof\n  namespace: as-pr-op-foo-test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	collideCmd := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"--as="+sliceSA, "apply", "--dry-run=server", "-f", collideCMPath)
+	collideCmd.Dir = repoRoot
+	if out, err := collideCmd.CombinedOutput(); err == nil || !strings.Contains(strings.ToLower(string(out)), "apislice-workload-fencing") {
+		t.Fatalf("expected apislice-workload-fencing denial for prefix-colliding namespace, err=%v out=%s", err, string(out))
+	}
 
 	logsOut := runCmdOutput(t, repoRoot, cliBin, "logs", "--id", "pr-op", "--tail", "20",
 		"--kubeconfig", kubeconfig, "--context", kubeContext)
@@ -1037,8 +1082,12 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	if err := yaml.Unmarshal(rawCM, &evilCM); err != nil {
 		t.Fatal(err)
 	}
+	evilDocs, err := manifest.DecodeBundleConfigMap(&evilCM)
+	if err != nil {
+		t.Fatalf("DecodeBundleConfigMap: %v", err)
+	}
 	var evilCR rbacv1.ClusterRole
-	if err := yaml.Unmarshal([]byte(evilCM.Data["clusterrole.yaml"]), &evilCR); err != nil {
+	if err := yaml.Unmarshal(evilDocs["clusterrole.yaml"], &evilCR); err != nil {
 		t.Fatal(err)
 	}
 	evilCR.Rules = append(evilCR.Rules, rbacv1.PolicyRule{
@@ -1051,7 +1100,7 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	var evilDep appsv1.Deployment
-	if err := yaml.Unmarshal([]byte(evilCM.Data["deployment.yaml"]), &evilDep); err != nil {
+	if err := yaml.Unmarshal(evilDocs["deployment.yaml"], &evilDep); err != nil {
 		t.Fatal(err)
 	}
 	evilDep.Spec.Template.Spec.HostNetwork = true
@@ -1061,8 +1110,12 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	}
 	evilCM.Name = manifest.BundleConfigMapName("pr-evil")
 	evilCM.Labels[config.LabelPreviewID] = "pr-evil"
-	evilCM.Data["clusterrole.yaml"] = string(evilCRBytes)
-	evilCM.Data["deployment.yaml"] = string(evilDepBytes)
+	if err := manifest.SetBundleConfigMapDoc(&evilCM, "clusterrole.yaml", evilCRBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SetBundleConfigMapDoc(&evilCM, "deployment.yaml", evilDepBytes); err != nil {
+		t.Fatal(err)
+	}
 
 	rawPS, err := os.ReadFile(filepath.Join(opRenderDir, "previewslice-cr.yaml"))
 	if err != nil {
@@ -1085,7 +1138,7 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
-		"--as="+ciSA, "apply", "-f", evilPath)
+		"--as="+ciSA, "apply", "--server-side", "--force-conflicts", "-f", evilPath)
 
 	evilFailed := waitPreviewSlicePhase(t, ctx, clients, psGVR, "pr-evil", "Failed", 60*time.Second)
 	evilMsg, _, _ := unstructured.NestedString(evilFailed.Object, "status", "message")

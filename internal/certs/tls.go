@@ -1,6 +1,7 @@
 package certs
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -13,6 +14,9 @@ import (
 )
 
 const (
+	// maxCommonNameLen enforces RFC 5280 ub-common-name (64 bytes).
+	maxCommonNameLen = 64
+
 	// DefaultCertTTL is the default lifetime for slice-local self-signed TLS certificates.
 	DefaultCertTTL = 24 * time.Hour
 
@@ -69,7 +73,7 @@ func GenerateWebhookTLSWithTTL(serviceName, namespace string, ttl time.Duration)
 	caTmpl := &x509.Certificate{
 		SerialNumber: caSerial,
 		Subject: pkix.Name{
-			CommonName: fmt.Sprintf("pr-preview-ca-%s-%s", namespace, serviceName),
+			CommonName: truncateCN(fmt.Sprintf("pr-preview-ca-%s-%s", namespace, serviceName), maxCommonNameLen),
 		},
 		NotBefore:             now.Add(-5 * time.Minute),
 		NotAfter:              notAfter,
@@ -101,7 +105,7 @@ func GenerateWebhookTLSWithTTL(serviceName, namespace string, ttl time.Duration)
 	srvTmpl := &x509.Certificate{
 		SerialNumber: srvSerial,
 		Subject: pkix.Name{
-			CommonName: dnsNames[0],
+			CommonName: truncateCN(dnsNames[0], maxCommonNameLen),
 		},
 		DNSNames:              dnsNames,
 		NotBefore:             now.Add(-5 * time.Minute),
@@ -138,6 +142,34 @@ func ParseLeafNotAfter(certPEM []byte) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("parse certificate: %w", err)
 	}
 	return cert.NotAfter.UTC(), nil
+}
+
+func truncateCN(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
+}
+
+// MergeCABundles concatenates newCA and prevCA for zero-downtime CA rotation overlap.
+func MergeCABundles(prevCA, newCA []byte) []byte {
+	prev := bytes.TrimSpace(prevCA)
+	cur := bytes.TrimSpace(newCA)
+	if len(prev) == 0 {
+		return append([]byte(nil), newCA...)
+	}
+	if len(cur) == 0 {
+		return append([]byte(nil), prevCA...)
+	}
+	if bytes.Equal(prev, cur) || bytes.Contains(cur, prev) {
+		return append([]byte(nil), newCA...)
+	}
+	var out bytes.Buffer
+	out.Write(cur)
+	out.WriteByte('\n')
+	out.Write(prev)
+	out.WriteByte('\n')
+	return out.Bytes()
 }
 
 func randomSerial() (*big.Int, error) {

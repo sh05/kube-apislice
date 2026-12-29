@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/sh05/kube-apislice/internal/applyset"
 	"github.com/sh05/kube-apislice/internal/config"
@@ -38,7 +39,10 @@ func Apply(ctx context.Context, clients *Clients, bundle *manifest.Bundle, rec *
 		return fmt.Errorf("ensure platform namespace %s: %w", config.PlatformNamespace, err)
 	}
 
-	var prevMembers []applyset.MemberRef
+	var (
+		prevMembers   []applyset.MemberRef
+		mergedMembers []applyset.MemberRef
+	)
 	if rec != nil {
 		if prev, err := state.Load(ctx, clients.Kube, rec.PreviewID); err == nil {
 			prevMembers = prev.Members
@@ -47,9 +51,11 @@ func Apply(ctx context.Context, clients *Clients, bundle *manifest.Bundle, rec *
 		}
 		rec.Phase = state.PhaseApplying
 		savedMembers := rec.Members
+		mergedMembers = savedMembers
 		if len(prevMembers) > 0 {
-			rec.Members = unionMembers(prevMembers, rec.Members)
+			mergedMembers = unionMembers(prevMembers, rec.Members)
 		}
+		rec.Members = mergedMembers
 		if err := state.Save(ctx, clients.Kube, rec); err != nil {
 			return fmt.Errorf("save initial PreviewRecord: %w", err)
 		}
@@ -59,6 +65,9 @@ func Apply(ctx context.Context, clients *Clients, bundle *manifest.Bundle, rec *
 	fail := func(step string, err error) error {
 		if rec != nil {
 			rec.Phase = state.PhaseFailed
+			if len(mergedMembers) > 0 {
+				rec.Members = mergedMembers
+			}
 			_ = state.Save(ctx, clients.Kube, rec)
 		}
 		return fmt.Errorf("%s: %w", step, err)
@@ -489,26 +498,28 @@ func ensureCertificate(ctx context.Context, c *Clients, desired *unstructured.Un
 }
 
 func ensureCRD(ctx context.Context, c *Clients, desired *apiextensionsv1.CustomResourceDefinition) error {
-	existing, err := c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, desired.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Create(ctx, desired, metav1.CreateOptions{})
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		existing, err := c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, desired.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			_, err = c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Create(ctx, desired, metav1.CreateOptions{})
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		updated := desired.DeepCopy()
+		updated.ResourceVersion = existing.ResourceVersion
+		updated.Status = existing.Status
+		if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" &&
+			updated.Spec.Conversion != nil && updated.Spec.Conversion.Webhook != nil && updated.Spec.Conversion.Webhook.ClientConfig != nil &&
+			len(updated.Spec.Conversion.Webhook.ClientConfig.CABundle) == 0 &&
+			existing.Spec.Conversion != nil && existing.Spec.Conversion.Webhook != nil && existing.Spec.Conversion.Webhook.ClientConfig != nil &&
+			len(existing.Spec.Conversion.Webhook.ClientConfig.CABundle) > 0 {
+			updated.Spec.Conversion.Webhook.ClientConfig.CABundle = append([]byte(nil), existing.Spec.Conversion.Webhook.ClientConfig.CABundle...)
+		}
+		_, err = c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Update(ctx, updated, metav1.UpdateOptions{})
 		return err
-	}
-	if err != nil {
-		return err
-	}
-	updated := desired.DeepCopy()
-	updated.ResourceVersion = existing.ResourceVersion
-	updated.Status = existing.Status
-	if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" &&
-		updated.Spec.Conversion != nil && updated.Spec.Conversion.Webhook != nil && updated.Spec.Conversion.Webhook.ClientConfig != nil &&
-		len(updated.Spec.Conversion.Webhook.ClientConfig.CABundle) == 0 &&
-		existing.Spec.Conversion != nil && existing.Spec.Conversion.Webhook != nil && existing.Spec.Conversion.Webhook.ClientConfig != nil &&
-		len(existing.Spec.Conversion.Webhook.ClientConfig.CABundle) > 0 {
-		updated.Spec.Conversion.Webhook.ClientConfig.CABundle = append([]byte(nil), existing.Spec.Conversion.Webhook.ClientConfig.CABundle...)
-	}
-	_, err = c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Update(ctx, updated, metav1.UpdateOptions{})
-	return err
+	})
 }
 
 func ensureServiceAccount(ctx context.Context, c *Clients, desired *corev1.ServiceAccount) error {
@@ -606,61 +617,65 @@ func ensureNetworkPolicy(ctx context.Context, c *Clients, desired *networkingv1.
 }
 
 func ensureValidatingWebhook(ctx context.Context, c *Clients, desired *admissionregistrationv1.ValidatingWebhookConfiguration) error {
-	existing, err := c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, desired.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Create(ctx, desired, metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	updated := desired.DeepCopy()
-	updated.ResourceVersion = existing.ResourceVersion
-	if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" {
-		existingCA := map[string][]byte{}
-		for _, wh := range existing.Webhooks {
-			if len(wh.ClientConfig.CABundle) > 0 {
-				existingCA[wh.Name] = wh.ClientConfig.CABundle
-			}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		existing, err := c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, desired.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			_, err = c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Create(ctx, desired, metav1.CreateOptions{})
+			return err
 		}
-		for i := range updated.Webhooks {
-			if len(updated.Webhooks[i].ClientConfig.CABundle) == 0 {
-				if ca, ok := existingCA[updated.Webhooks[i].Name]; ok {
-					updated.Webhooks[i].ClientConfig.CABundle = append([]byte(nil), ca...)
+		if err != nil {
+			return err
+		}
+		updated := desired.DeepCopy()
+		updated.ResourceVersion = existing.ResourceVersion
+		if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" {
+			existingCA := map[string][]byte{}
+			for _, wh := range existing.Webhooks {
+				if len(wh.ClientConfig.CABundle) > 0 {
+					existingCA[wh.Name] = wh.ClientConfig.CABundle
+				}
+			}
+			for i := range updated.Webhooks {
+				if len(updated.Webhooks[i].ClientConfig.CABundle) == 0 {
+					if ca, ok := existingCA[updated.Webhooks[i].Name]; ok {
+						updated.Webhooks[i].ClientConfig.CABundle = append([]byte(nil), ca...)
+					}
 				}
 			}
 		}
-	}
-	_, err = c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Update(ctx, updated, metav1.UpdateOptions{})
-	return err
+		_, err = c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Update(ctx, updated, metav1.UpdateOptions{})
+		return err
+	})
 }
 
 func ensureMutatingWebhook(ctx context.Context, c *Clients, desired *admissionregistrationv1.MutatingWebhookConfiguration) error {
-	existing, err := c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, desired.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Create(ctx, desired, metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	updated := desired.DeepCopy()
-	updated.ResourceVersion = existing.ResourceVersion
-	if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" {
-		existingCA := map[string][]byte{}
-		for _, wh := range existing.Webhooks {
-			if len(wh.ClientConfig.CABundle) > 0 {
-				existingCA[wh.Name] = wh.ClientConfig.CABundle
-			}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		existing, err := c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, desired.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			_, err = c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Create(ctx, desired, metav1.CreateOptions{})
+			return err
 		}
-		for i := range updated.Webhooks {
-			if len(updated.Webhooks[i].ClientConfig.CABundle) == 0 {
-				if ca, ok := existingCA[updated.Webhooks[i].Name]; ok {
-					updated.Webhooks[i].ClientConfig.CABundle = append([]byte(nil), ca...)
+		if err != nil {
+			return err
+		}
+		updated := desired.DeepCopy()
+		updated.ResourceVersion = existing.ResourceVersion
+		if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" {
+			existingCA := map[string][]byte{}
+			for _, wh := range existing.Webhooks {
+				if len(wh.ClientConfig.CABundle) > 0 {
+					existingCA[wh.Name] = wh.ClientConfig.CABundle
+				}
+			}
+			for i := range updated.Webhooks {
+				if len(updated.Webhooks[i].ClientConfig.CABundle) == 0 {
+					if ca, ok := existingCA[updated.Webhooks[i].Name]; ok {
+						updated.Webhooks[i].ClientConfig.CABundle = append([]byte(nil), ca...)
+					}
 				}
 			}
 		}
-	}
-	_, err = c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Update(ctx, updated, metav1.UpdateOptions{})
-	return err
+		_, err = c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Update(ctx, updated, metav1.UpdateOptions{})
+		return err
+	})
 }

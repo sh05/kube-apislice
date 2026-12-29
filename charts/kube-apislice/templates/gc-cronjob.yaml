@@ -109,6 +109,9 @@ spec:
             - name: apislice-gc
               image: {{ include "kube-apislice.cliImage" . }}
               imagePullPolicy: {{ .Values.gcCronJob.image.pullPolicy }}
+              env:
+                - name: APISLICE_NAMESPACE
+                  value: {{ .Values.namespace | quote }}
               args:
                 - gc
                 - --ttl={{ .Values.gcCronJob.ttl }}

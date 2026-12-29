@@ -51,6 +51,17 @@
           "type": "integer",
           "minimum": 0
         },
+        "maxConcurrentReconciles": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "allowedExtraResources": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 2
+          }
+        },
         "image": {
           "type": "object",
           "additionalProperties": false,

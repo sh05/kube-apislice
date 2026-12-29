@@ -256,8 +256,12 @@ func TestReconcileTamperedClusterRoleRejected(t *testing.T) {
 	scheme := newTestScheme(t)
 	cm, ps := newTestSubmission(t, "pr-evil")
 
+	docs, err := manifest.DecodeBundleConfigMap(cm)
+	if err != nil {
+		t.Fatalf("DecodeBundleConfigMap: %v", err)
+	}
 	var cr rbacv1.ClusterRole
-	if err := yaml.Unmarshal([]byte(cm.Data["clusterrole.yaml"]), &cr); err != nil {
+	if err := yaml.Unmarshal(docs["clusterrole.yaml"], &cr); err != nil {
 		t.Fatalf("unmarshal clusterrole.yaml: %v", err)
 	}
 	cr.Rules = append(cr.Rules, rbacv1.PolicyRule{
@@ -269,7 +273,9 @@ func TestReconcileTamperedClusterRoleRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cm.Data["clusterrole.yaml"] = string(rawCR)
+	if err := manifest.SetBundleConfigMapDoc(cm, "clusterrole.yaml", rawCR); err != nil {
+		t.Fatal(err)
+	}
 
 	cl := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -611,8 +617,12 @@ func TestReconcileTamperedDeploymentRejected(t *testing.T) {
 	scheme := newTestScheme(t)
 	cm, ps := newTestSubmission(t, "pr-dep-evil")
 
+	docs, err := manifest.DecodeBundleConfigMap(cm)
+	if err != nil {
+		t.Fatalf("DecodeBundleConfigMap: %v", err)
+	}
 	var dep appsv1.Deployment
-	if err := yaml.Unmarshal([]byte(cm.Data["deployment.yaml"]), &dep); err != nil {
+	if err := yaml.Unmarshal(docs["deployment.yaml"], &dep); err != nil {
 		t.Fatalf("unmarshal deployment.yaml: %v", err)
 	}
 	dep.Spec.Template.Spec.HostNetwork = true
@@ -621,7 +631,9 @@ func TestReconcileTamperedDeploymentRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cm.Data["deployment.yaml"] = string(rawDep)
+	if err := manifest.SetBundleConfigMapDoc(cm, "deployment.yaml", rawDep); err != nil {
+		t.Fatal(err)
+	}
 
 	cl := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -673,7 +685,9 @@ func TestReconcileTamperedDeploymentRejected(t *testing.T) {
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: config.PlatformNamespace, Name: cm.Name}, &curCM); err != nil {
 		t.Fatal(err)
 	}
-	curCM.Data["deployment.yaml"] = string(fixedDep)
+	if err := manifest.SetBundleConfigMapDoc(&curCM, "deployment.yaml", fixedDep); err != nil {
+		t.Fatal(err)
+	}
 	if err := cl.Update(ctx, &curCM); err != nil {
 		t.Fatal(err)
 	}
@@ -787,7 +801,13 @@ func TestReconcileSteadyStateIdempotencyAndEvents(t *testing.T) {
 	if err := cl.Get(ctx, types.NamespacedName{Namespace: config.PlatformNamespace, Name: cm.Name}, &curCM); err != nil {
 		t.Fatal(err)
 	}
-	curCM.Data["deployment.yaml"] += "\n# digest bump\n"
+	curDocs, err := manifest.DecodeBundleConfigMap(&curCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.SetBundleConfigMapDoc(&curCM, "deployment.yaml", append(curDocs["deployment.yaml"], []byte("\n# digest bump\n")...)); err != nil {
+		t.Fatal(err)
+	}
 	if err := cl.Update(ctx, &curCM); err != nil {
 		t.Fatal(err)
 	}
@@ -982,4 +1002,84 @@ func TestReconcilePSARestrictedAndNetworkPolicy(t *testing.T) {
 	if _, err := kubeCS.NetworkingV1().NetworkPolicies("as-pr-hard-system").Get(ctx, config.SystemNetworkPolicyName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected NetworkPolicy deleted on teardown, got err=%v", err)
 	}
+}
+
+func TestReconcilePhaseASecurityAndExtendedTTL(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+
+	t.Run("PreviewSlice name != spec.previewID rejected", func(t *testing.T) {
+		cm, ps := newTestSubmission(t, "pr-real")
+		ps.Name = "pr-impostor"
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).WithObjects(cm, ps).Build()
+		kc, _, _ := newFakeKubeClients("pr-real")
+		r := &PreviewSliceReconciler{Client: cl, Scheme: scheme, KubeClients: kc}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-impostor"}}
+		_, _ = r.Reconcile(ctx, req) // finalizer
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		var got platformv1alpha1.PreviewSlice
+		if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != PhaseFailed || !strings.Contains(got.Status.Message, "must equal spec.previewID") {
+			t.Fatalf("expected PreviewIDMismatch failure, got phase=%q msg=%q", got.Status.Phase, got.Status.Message)
+		}
+	})
+
+	t.Run("unapproved extraAllowedResources rejected by platform policy", func(t *testing.T) {
+		cm, ps := newTestSubmission(t, "pr-ext")
+		ps.Spec.ExtraAllowedResources = []platformv1alpha1.PreviewSliceAllowedResource{
+			{APIGroup: "batch", Resources: []string{"jobs"}},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).WithObjects(cm, ps).Build()
+		kc, _, _ := newFakeKubeClients("pr-ext")
+		r := &PreviewSliceReconciler{Client: cl, Scheme: scheme, KubeClients: kc} // AllowedExtraResources empty
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-ext"}}
+		_, _ = r.Reconcile(ctx, req)
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		var got platformv1alpha1.PreviewSlice
+		if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != PhaseFailed || !strings.Contains(got.Status.Message, "unapproved spec.extraAllowedResources") {
+			t.Fatalf("expected unapproved extraAllowedResources failure, got phase=%q msg=%q", got.Status.Phase, got.Status.Message)
+		}
+	})
+
+	t.Run("spec.extendedAt resets TTL origin", func(t *testing.T) {
+		now := time.Now().UTC()
+		cm, ps := newTestSubmission(t, "pr-ttl")
+		ps.CreationTimestamp = metav1.NewTime(now.Add(-20 * time.Hour))
+		extAt := metav1.NewTime(now.Add(-1 * time.Hour))
+		ps.Spec.TTL = "12h"
+		ps.Spec.ExtendedAt = &extAt
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).WithObjects(cm, ps).Build()
+		kc, _, _ := newFakeKubeClients("pr-ttl")
+		r := &PreviewSliceReconciler{
+			Client:      cl,
+			Scheme:      scheme,
+			KubeClients: kc,
+			Now:         func() time.Time { return now },
+		}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-ttl"}}
+		_, _ = r.Reconcile(ctx, req)
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		var got platformv1alpha1.PreviewSlice
+		if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !got.DeletionTimestamp.IsZero() {
+			t.Fatalf("expected extended slice NOT to expire immediately, deletionTimestamp=%v", got.DeletionTimestamp)
+		}
+		wantExp := extAt.Add(12 * time.Hour).UTC().Truncate(time.Second)
+		if got.Status.ExpiresAt == nil || !got.Status.ExpiresAt.Time.UTC().Truncate(time.Second).Equal(wantExp) {
+			t.Fatalf("expected expiresAt=%v, got=%v", wantExp, got.Status.ExpiresAt)
+		}
+	})
 }

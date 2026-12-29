@@ -1,6 +1,7 @@
 package certs
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/pem"
 	"testing"
@@ -62,5 +63,48 @@ func TestGenerateWebhookTLSWithTTLAndEffectiveCertTTL(t *testing.T) {
 	rem := time.Until(parsedNotAfter)
 	if rem < 71*time.Hour || rem > 73*time.Hour {
 		t.Fatalf("expected ~72h remaining validity, got %s", rem)
+	}
+}
+
+func TestGenerateWebhookTLSLongCNAndMergeCABundles(t *testing.T) {
+	// 20-char previewID => 30-char namespace "as-a123456789012345678-system" + long service name.
+	ns := "as-a123456789012345678-system"
+	svc := "very-long-operator-webhook-service-name-123456"
+	b1, err := GenerateWebhookTLSWithTTL(svc, ns, 2*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateWebhookTLSWithTTL #1: %v", err)
+	}
+	caBlock, _ := pem.Decode(b1.CABundle)
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	if len(caCert.Subject.CommonName) > 64 {
+		t.Fatalf("CA CN exceeds 64 bytes (%d): %q", len(caCert.Subject.CommonName), caCert.Subject.CommonName)
+	}
+	srvBlock, _ := pem.Decode(b1.ServerCert)
+	srvCert, err := x509.ParseCertificate(srvBlock.Bytes)
+	if err != nil {
+		t.Fatalf("parse server cert: %v", err)
+	}
+	if len(srvCert.Subject.CommonName) > 64 {
+		t.Fatalf("server CN exceeds 64 bytes (%d): %q", len(srvCert.Subject.CommonName), srvCert.Subject.CommonName)
+	}
+	wantDNS := svc + "." + ns + ".svc.cluster.local"
+	if len(srvCert.DNSNames) != 2 || srvCert.DNSNames[1] != wantDNS {
+		t.Fatalf("expected full SAN DNSNames preserved, got %v", srvCert.DNSNames)
+	}
+
+	b2, err := GenerateWebhookTLSWithTTL(svc, ns, 2*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateWebhookTLSWithTTL #2: %v", err)
+	}
+	merged := MergeCABundles(b1.CABundle, b2.CABundle)
+	if !bytes.Contains(merged, bytes.TrimSpace(b1.CABundle)) || !bytes.Contains(merged, bytes.TrimSpace(b2.CABundle)) {
+		t.Fatalf("merged CA bundle missing old or new CA")
+	}
+	dedup := MergeCABundles(b2.CABundle, b2.CABundle)
+	if !bytes.Equal(bytes.TrimSpace(dedup), bytes.TrimSpace(b2.CABundle)) {
+		t.Fatalf("expected identical CA merge to stay deduplicated")
 	}
 }

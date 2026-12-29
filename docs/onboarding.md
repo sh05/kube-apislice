@@ -186,7 +186,7 @@ Submit slices from CI using a low-privilege ServiceAccount (`apislice-ci-submitt
 
 ```bash
 apislice render --id pr-123 --mode auto --source . --emit-cr --out .tmp/op-render
-kubectl -n apislice-system apply -f .tmp/op-render/previewslice.yaml
+kubectl -n apislice-system apply --server-side --force-conflicts -f .tmp/op-render/previewslice.yaml
 ```
 
 The operator re-validates guardrails in-cluster before creating any resources, mints and rotates TLS secrets internally (or delegates issuance/CA injection to `cert-manager` when `--cert-issuer` / `spec.certIssuerRef` is set), enforces TTL expiration, and automatically retries `DeleteStalled` teardown until all CRs and runtime namespaces are gone.
