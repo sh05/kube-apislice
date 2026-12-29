@@ -86,6 +86,21 @@ const (
 
 	// SystemNetworkPolicyName is the default NetworkPolicy isolating a slice's system controller pod.
 	SystemNetworkPolicyName = "apislice-system-isolation"
+
+	// ProxySidecarName is the container name of the injected apiproxy native sidecar.
+	ProxySidecarName = "apislice-apiproxy"
+
+	// ProxyTLSSecretName is the Secret name holding localhost TLS material for apiproxy.
+	ProxyTLSSecretName = "apislice-apiproxy-tls"
+
+	// ProxyCAConfigMapName is the ConfigMap name holding the apiproxy CA certificate mounted into manager.
+	ProxyCAConfigMapName = "apislice-proxy-ca"
+
+	// DefaultProxyPort is the default loopback HTTPS port listened on by apiproxy.
+	DefaultProxyPort int32 = 16443
+
+	// DefaultProxyImage is the default container image providing the `apislice apiproxy` subcommand.
+	DefaultProxyImage = "ghcr.io/sh05/kube-apislice:latest"
 )
 
 // PlatformNamespace stores PreviewRecord / ApplySet parent ConfigMaps for lifecycle tracking.
@@ -395,6 +410,28 @@ type SecurityConfig struct {
 	NetworkPolicy        bool `json:"networkPolicy,omitempty"`
 }
 
+// APIProxyConfig configures the optional apislice-apiproxy native sidecar for zero-code-change sharding.
+type APIProxyConfig struct {
+	Enabled           bool   `json:"enabled,omitempty"`
+	Image             string `json:"image,omitempty"`
+	Port              int32  `json:"port,omitempty"`
+	RewriteNamespaces bool   `json:"rewriteNamespaces,omitempty"`
+}
+
+// ValidateAPIProxyConfig validates apiProxy port and image settings.
+func ValidateAPIProxyConfig(p *APIProxyConfig) error {
+	if p == nil {
+		return nil
+	}
+	if p.Port != 0 && (p.Port < 1024 || p.Port > 65534) {
+		return fmt.Errorf("apiProxy.port %d must be within 1024..65534 (so health port port+1 stays <= 65535)", p.Port)
+	}
+	if strings.ContainsAny(p.Image, " \t\r\n") {
+		return fmt.Errorf("apiProxy.image %q must not contain whitespace", p.Image)
+	}
+	return nil
+}
+
 // AllowedResourceRule declares extra non-forbidden RBAC resources allowed for a target operator.
 type AllowedResourceRule struct {
 	APIGroup  string   `json:"apiGroup"`
@@ -417,6 +454,7 @@ type TargetConfig struct {
 	ControllerGen           *ControllerGenConfig  `json:"controllerGen,omitempty"`
 	Operator                *OperatorConfig       `json:"operator,omitempty"`
 	Security                *SecurityConfig       `json:"security,omitempty"`
+	APIProxy                *APIProxyConfig       `json:"apiProxy,omitempty"`
 	ExtraAllowedResources   []AllowedResourceRule `json:"extraAllowedResources,omitempty"`
 	GoReferenceFiles        []string              `json:"goReferenceFiles"`
 	ManifestDirs            []string              `json:"manifestDirs"`
@@ -534,6 +572,9 @@ func (c *TargetConfig) Validate() error {
 		}
 	}
 	if err := ValidateOperatorConfig(c.Operator); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if err := ValidateAPIProxyConfig(c.APIProxy); err != nil {
 		errs = append(errs, err.Error())
 	}
 	if len(c.GoReferenceFiles) == 0 {
@@ -735,6 +776,25 @@ func (c *TargetConfig) EnforcePSARestricted() bool {
 // NetworkPolicyEnabled reports whether apislice should synthesize a NetworkPolicy in as-<id>-system.
 func (c *TargetConfig) NetworkPolicyEnabled() bool {
 	return c != nil && c.Security != nil && c.Security.NetworkPolicy
+}
+
+// EffectiveAPIProxy returns apiProxy settings with defaults filled in.
+func (c *TargetConfig) EffectiveAPIProxy() APIProxyConfig {
+	cfg := APIProxyConfig{
+		Image: envOrDefault("APISLICE_PROXY_IMAGE", DefaultProxyImage),
+		Port:  DefaultProxyPort,
+	}
+	if c != nil && c.APIProxy != nil {
+		cfg.Enabled = c.APIProxy.Enabled
+		cfg.RewriteNamespaces = c.APIProxy.RewriteNamespaces
+		if strings.TrimSpace(c.APIProxy.Image) != "" {
+			cfg.Image = strings.TrimSpace(c.APIProxy.Image)
+		}
+		if c.APIProxy.Port > 0 {
+			cfg.Port = c.APIProxy.Port
+		}
+	}
+	return cfg
 }
 
 // EffectiveAPIDiffPaths returns the paths checked by --mode=auto to detect API/CRD changes.

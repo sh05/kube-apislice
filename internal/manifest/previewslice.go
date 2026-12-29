@@ -258,6 +258,17 @@ func BuildPreviewSliceSubmission(
 		}
 	}
 
+	var apiProxySpec *platformv1alpha1.PreviewSliceAPIProxy
+	if bundle.ProxyCAConfigMap != nil || (target.APIProxy != nil && target.APIProxy.Enabled) {
+		eff := target.EffectiveAPIProxy()
+		apiProxySpec = &platformv1alpha1.PreviewSliceAPIProxy{
+			Enabled:           true,
+			Image:             eff.Image,
+			Port:              eff.Port,
+			RewriteNamespaces: eff.RewriteNamespaces,
+		}
+	}
+
 	ps := &platformv1alpha1.PreviewSlice{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: platformv1alpha1.GroupVersion.String(),
@@ -288,6 +299,7 @@ func BuildPreviewSliceSubmission(
 			ExtraAllowedResources: extra,
 			EnforcePSARestricted:  bundle.SystemNamespace != nil && bundle.SystemNamespace.Labels[config.LabelPSAEnforce] == "restricted",
 			NetworkPolicy:         bundle.NetworkPolicy != nil,
+			APIProxy:              apiProxySpec,
 		},
 	}
 	return cm, ps, nil

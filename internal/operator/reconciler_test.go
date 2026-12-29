@@ -1083,3 +1083,66 @@ func TestReconcilePhaseASecurityAndExtendedTTL(t *testing.T) {
 		}
 	})
 }
+
+func TestReconcileShardAPIProxyLifecycle(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+	cm, ps := newTestSubmission(t, "pr-px-op")
+	ps.Spec.Mode = string(config.ModeShard)
+	ps.Spec.TargetGroup = ps.Spec.BaseGroup
+	ps.Spec.APIProxy = &platformv1alpha1.PreviewSliceAPIProxy{
+		Enabled: true,
+		Image:   "example.local/apislice:e2e",
+		Port:    16443,
+	}
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).
+		WithObjects(cm, ps).
+		Build()
+	kc, kubeCS, _ := newFakeKubeClients("pr-px-op")
+	r := &PreviewSliceReconciler{
+		Client:        cl,
+		Scheme:        scheme,
+		KubeClients:   kc,
+		DeleteTimeout: 200 * time.Millisecond,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-px-op"}}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("apiproxy apply reconcile failed: %v", err)
+	}
+	if _, err := kubeCS.CoreV1().Secrets("as-pr-px-op-system").Get(ctx, config.ProxyTLSSecretName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected proxy TLS Secret created: %v", err)
+	}
+	if _, err := kubeCS.CoreV1().ConfigMaps("as-pr-px-op-system").Get(ctx, config.ProxyCAConfigMapName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected proxy CA ConfigMap created: %v", err)
+	}
+	dep, err := kubeCS.AppsV1().Deployments("as-pr-px-op-system").Get(ctx, config.OperatorDeploymentName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dep.Spec.Template.Spec.InitContainers) != 1 || dep.Spec.Template.Spec.InitContainers[0].Name != config.ProxySidecarName {
+		t.Fatalf("expected apiproxy initContainer, got %+v", dep.Spec.Template.Spec.InitContainers)
+	}
+
+	var cur platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req.NamespacedName, &cur); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Delete(ctx, &cur); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("apiproxy delete reconcile failed: %v", err)
+	}
+	if _, err := kubeCS.CoreV1().Secrets("as-pr-px-op-system").Get(ctx, config.ProxyTLSSecretName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected proxy TLS Secret deleted on teardown, got err=%v", err)
+	}
+	if _, err := kubeCS.CoreV1().ConfigMaps("as-pr-px-op-system").Get(ctx, config.ProxyCAConfigMapName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected proxy CA ConfigMap deleted on teardown, got err=%v", err)
+	}
+}

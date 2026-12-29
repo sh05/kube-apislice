@@ -1258,6 +1258,258 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
 			"apply", "--server-side", "--dry-run=server", "--force-conflicts", "-f", tmpFile)
 	}
+
+	// =========================================================================
+	// PROOF #10: Zero-production-code-change examples/vanilla-operator in BOTH group & shard modes (via apislice apiproxy)
+	// =========================================================================
+	t.Log("=== PROOF #10: Unmodified vanilla-operator (group + shard via apislice apiproxy) ===")
+	vanillaDir := filepath.Join(repoRoot, "examples", "vanilla-operator")
+	if err := filepath.WalkDir(vanillaDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".go") {
+			return err
+		}
+		data, readErr := os.ReadFile(p)
+		if readErr != nil {
+			return readErr
+		}
+		if strings.Contains(strings.ToLower(string(data)), "apislice") {
+			t.Fatalf("vanilla-operator Go file %s must contain zero apislice references", p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("scan vanilla-operator go files: %v", err)
+	}
+
+	const (
+		vanillaGroup = "widgets.example.io"
+		vanillaMain  = "example.local/vanilla-operator:main"
+		vanillaNS    = "vanilla-system"
+	)
+	if err := build.BuildAndLoad(ctx, build.ImageOptions{
+		WorkDir:     vanillaDir,
+		Image:       vanillaMain,
+		KindCluster: kindCluster,
+	}); err != nil {
+		t.Fatalf("build vanilla-operator main image: %v", err)
+	}
+
+	// Deploy unmodified vanilla-operator main into vanilla-system with staging-only apislice inject-proxy.
+	if _, err := clients.Kube.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: vanillaNS},
+	}, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("create %s namespace: %v", vanillaNS, err)
+	}
+	vanillaRBACRaw, err := os.ReadFile(filepath.Join(vanillaDir, "config", "rbac", "role.yaml"))
+	if err != nil {
+		t.Fatalf("read vanilla role.yaml: %v", err)
+	}
+	vanillaCRYAML := strings.Replace(string(vanillaRBACRaw), "name: manager-role", "name: vanilla-operator-main", 1)
+	vanillaCRBYAML := fmt.Sprintf(`
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vanilla-operator-main
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vanilla-operator-main
+subjects:
+  - kind: ServiceAccount
+    name: vanilla-operator
+    namespace: %s
+`, vanillaNS)
+	vanillaRBACPath := filepath.Join(tmp, "vanilla-main-rbac.yaml")
+	if err := os.WriteFile(vanillaRBACPath, []byte(vanillaCRYAML+vanillaCRBYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"apply", "-f", filepath.Join(vanillaDir, "config", "crd", "bases", "widgets.example.io_widgets.yaml"))
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"apply", "-f", vanillaRBACPath)
+
+	vanillaMainInjected := filepath.Join(tmp, "vanilla-main-injected.yaml")
+	runCmd(t, repoRoot, cliBin, "inject-proxy",
+		"--input", filepath.Join(vanillaDir, "config", "manager", "manager.yaml"),
+		"--namespace", vanillaNS,
+		"--group", vanillaGroup,
+		"--proxy-image", apisliceImg,
+		"--output", vanillaMainInjected)
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"apply", "-f", vanillaMainInjected)
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+		"-n", vanillaNS, "rollout", "status", "deployment/vanilla-operator", "--timeout=120s")
+
+	mainVanillaPod := singlePodName(t, ctx, clients, vanillaNS, "app.kubernetes.io/name=vanilla-operator")
+	origWidgetRV, origWidgetSpec := snapshotCRD(t, ctx, clients, "widgets."+vanillaGroup)
+
+	createWidgetCR(t, ctx, clients, vanillaGroup, mainAlpha, "main-w", "hello-main", nil)
+	waitWidgetReady(t, ctx, clients, vanillaGroup, mainAlpha, "main-w", mainVanillaPod, 60*time.Second)
+
+	// Proof #10a: --mode=group (0 prod code changes, 0 sidecar overhead).
+	runCmd(t, repoRoot, cliBin, "apply",
+		"--id", "pr-van-g", "--mode", "group",
+		"--source", vanillaDir,
+		"--image", "example.local/vanilla-operator:pr-van-g",
+		"--kind-cluster", kindCluster,
+		"--controller-gen", cgBin,
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	runCmd(t, repoRoot, cliBin, "wait", "--id", "pr-van-g", "--timeout", "120s",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+
+	grpDep, err := clients.Kube.AppsV1().Deployments("as-pr-van-g-system").Get(ctx, "vanilla-operator", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get pr-van-g deployment: %v", err)
+	}
+	if len(grpDep.Spec.Template.Spec.InitContainers) != 0 {
+		t.Fatalf("expected zero initContainers/sidecars in group mode, got %+v", grpDep.Spec.Template.Spec.InitContainers)
+	}
+	grpPod := singlePodName(t, ctx, clients, "as-pr-van-g-system", "app.kubernetes.io/name=vanilla-operator")
+	createWidgetCR(t, ctx, clients, "pr-van-g."+vanillaGroup, "as-pr-van-g-team-alpha", "grp-w", "hello-group", nil)
+	waitWidgetReady(t, ctx, clients, "pr-van-g."+vanillaGroup, "as-pr-van-g-team-alpha", "grp-w", grpPod, 60*time.Second)
+	assertCRDUnchanged(t, ctx, clients, "widgets."+vanillaGroup, origWidgetRV, origWidgetSpec)
+
+	runCmd(t, repoRoot, cliBin, "delete", "--id", "pr-van-g", "--timeout", "120s",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	assertNotFound("pr-van-g CRD", func() error {
+		_, e := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, "widgets.pr-van-g."+vanillaGroup, metav1.GetOptions{})
+		return e
+	}, t)
+	assertCRDUnchanged(t, ctx, clients, "widgets."+vanillaGroup, origWidgetRV, origWidgetSpec)
+
+	// Proof #10b: --mode=shard + apislice-apiproxy native sidecar (0 prod code changes).
+	runCmd(t, repoRoot, cliBin, "apply",
+		"--id", "pr-van-s", "--mode", "shard",
+		"--api-proxy", "--proxy-image", apisliceImg,
+		"--source", vanillaDir,
+		"--image", vanillaMain,
+		"--skip-build",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	runCmd(t, repoRoot, cliBin, "wait", "--id", "pr-van-s", "--timeout", "120s",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+
+	shardDep, err := clients.Kube.AppsV1().Deployments("as-pr-van-s-system").Get(ctx, "vanilla-operator", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get pr-van-s deployment: %v", err)
+	}
+	if len(shardDep.Spec.Template.Spec.InitContainers) != 1 || shardDep.Spec.Template.Spec.InitContainers[0].Name != config.ProxySidecarName {
+		t.Fatalf("expected apislice-apiproxy native sidecar in shard mode, got %+v", shardDep.Spec.Template.Spec.InitContainers)
+	}
+	if _, err := clients.Kube.CoreV1().Secrets("as-pr-van-s-system").Get(ctx, config.ProxyTLSSecretName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected proxy TLS Secret in as-pr-van-s-system: %v", err)
+	}
+	if _, err := clients.Kube.CoreV1().ConfigMaps("as-pr-van-s-system").Get(ctx, config.ProxyCAConfigMapName, metav1.GetOptions{}); err != nil {
+		t.Fatalf("expected proxy CA ConfigMap in as-pr-van-s-system: %v", err)
+	}
+
+	shardPod := singlePodName(t, ctx, clients, "as-pr-van-s-system", "app.kubernetes.io/name=vanilla-operator")
+	shardLabels := map[string]string{config.LabelPreviewID: "pr-van-s"}
+	createWidgetCR(t, ctx, clients, vanillaGroup, "as-pr-van-s-team-alpha", "shard-w", "hello-shard", shardLabels)
+	waitWidgetReady(t, ctx, clients, vanillaGroup, "as-pr-van-s-team-alpha", "shard-w", shardPod, 60*time.Second)
+
+	// Main must ignore preview-labeled Widget inside team-alpha via its apiproxy --mode=main sidecar.
+	createWidgetCR(t, ctx, clients, vanillaGroup, mainAlpha, "labeled-in-main", "should-ignore", shardLabels)
+	time.Sleep(3 * time.Second)
+	widgetGVR := schema.GroupVersionResource{Group: vanillaGroup, Version: "v1alpha1", Resource: "widgets"}
+	ignoredWidget, err := clients.Dynamic.Resource(widgetGVR).Namespace(mainAlpha).Get(ctx, "labeled-in-main", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get labeled-in-main: %v", err)
+	}
+	if ph, _, _ := unstructured.NestedString(ignoredWidget.Object, "status", "phase"); ph != "" {
+		t.Fatalf("expected main to ignore preview-labeled Widget, got status.phase=%q", ph)
+	}
+	assertNotFound("ConfigMap widget-labeled-in-main", func() error {
+		_, e := clients.Kube.CoreV1().ConfigMaps(mainAlpha).Get(ctx, "widget-labeled-in-main", metav1.GetOptions{})
+		return e
+	}, t)
+
+	// Main must continue reconciling unlabeled Widgets normally.
+	createWidgetCR(t, ctx, clients, vanillaGroup, mainAlpha, "main-w2", "hello-main-2", nil)
+	waitWidgetReady(t, ctx, clients, vanillaGroup, mainAlpha, "main-w2", mainVanillaPod, 60*time.Second)
+
+	// Deleting shard slice must remove its namespaces/proxy Secret/CA ConfigMap while preserving main CRD and CRs.
+	runCmd(t, repoRoot, cliBin, "delete", "--id", "pr-van-s", "--timeout", "120s",
+		"--kubeconfig", kubeconfig, "--context", kubeContext)
+	for _, ns := range []string{"as-pr-van-s-system", "as-pr-van-s-team-alpha"} {
+		assertNotFound("pr-van-s namespace "+ns, func() error {
+			_, e := clients.Kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+			return e
+		}, t)
+	}
+	assertCRDUnchanged(t, ctx, clients, "widgets."+vanillaGroup, origWidgetRV, origWidgetSpec)
+	for _, mainW := range []string{"main-w", "main-w2"} {
+		if _, err := clients.Dynamic.Resource(widgetGVR).Namespace(mainAlpha).Get(ctx, mainW, metav1.GetOptions{}); err != nil {
+			t.Fatalf("expected main Widget %s intact after shard delete: %v", mainW, err)
+		}
+	}
+	_ = clients.Dynamic.Resource(widgetGVR).Namespace(mainAlpha).Delete(ctx, "labeled-in-main", metav1.DeleteOptions{})
+}
+
+func singlePodName(t *testing.T, ctx context.Context, clients *kube.Clients, ns, selector string) string {
+	t.Helper()
+	pods, err := clients.Kube.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: selector})
+	if err != nil {
+		t.Fatalf("list pods in %s: %v", ns, err)
+	}
+	for _, p := range pods.Items {
+		if p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning {
+			return p.Name
+		}
+	}
+	t.Fatalf("no Running pod found in %s with selector %s (count=%d)", ns, selector, len(pods.Items))
+	return ""
+}
+
+func createWidgetCR(t *testing.T, ctx context.Context, clients *kube.Clients, group, ns, name, msg string, labels map[string]string) {
+	t.Helper()
+	obj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": group + "/v1alpha1",
+			"kind":       "Widget",
+			"metadata": map[string]any{
+				"name":      name,
+				"namespace": ns,
+			},
+			"spec": map[string]any{
+				"message":  msg,
+				"replicas": int64(1),
+			},
+		},
+	}
+	if labels != nil {
+		obj.SetLabels(labels)
+	}
+	gvr := schema.GroupVersionResource{Group: group, Version: "v1alpha1", Resource: "widgets"}
+	if _, err := clients.Dynamic.Resource(gvr).Namespace(ns).Create(ctx, obj, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create Widget %s/%s (%s): %v", ns, name, group, err)
+	}
+}
+
+func waitWidgetReady(t *testing.T, ctx context.Context, clients *kube.Clients, group, ns, name, wantPod string, timeout time.Duration) {
+	t.Helper()
+	gvr := schema.GroupVersionResource{Group: group, Version: "v1alpha1", Resource: "widgets"}
+	deadline := time.Now().Add(timeout)
+	var last string
+	for {
+		obj, err := clients.Dynamic.Resource(gvr).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+		if err == nil {
+			phase, _, _ := unstructured.NestedString(obj.Object, "status", "phase")
+			reconciledBy, _, _ := unstructured.NestedString(obj.Object, "status", "reconciledBy")
+			cmName, _, _ := unstructured.NestedString(obj.Object, "status", "configMapName")
+			last = fmt.Sprintf("phase=%q reconciledBy=%q cm=%q", phase, reconciledBy, cmName)
+			if phase == "Ready" && reconciledBy == wantPod && cmName == "widget-"+name {
+				if cm, cmErr := clients.Kube.CoreV1().ConfigMaps(ns).Get(ctx, cmName, metav1.GetOptions{}); cmErr == nil && cm.Data["reconciledBy"] == wantPod {
+					return
+				}
+			}
+		} else {
+			last = err.Error()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for Widget %s/%s (%s) Ready by %s; last=%s", ns, name, group, wantPod, last)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
 }
 
 func waitPreviewSlicePhase(t *testing.T, ctx context.Context, clients *kube.Clients, gvr schema.GroupVersionResource, name, wantPhase string, timeout time.Duration) *unstructured.Unstructured {

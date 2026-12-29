@@ -1,0 +1,7 @@
+apiVersion: widgets.example.io/v1alpha1
+kind: Widget
+metadata:
+  name: sample-widget
+spec:
+  message: hello-vanilla
+  replicas: 1

@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	platformv1alpha1 "github.com/sh05/kube-apislice/api/v1alpha1"
+	"github.com/sh05/kube-apislice/internal/config"
 	"github.com/sh05/kube-apislice/internal/doctor"
 	"github.com/sh05/kube-apislice/internal/report"
 	"github.com/sh05/kube-apislice/internal/version"
@@ -289,5 +290,111 @@ func TestCmdRenderGroupModePassesResidualAudit(t *testing.T) {
 	}
 	if !strings.Contains(depStr, "APISLICE_TARGET_GROUP") {
 		t.Fatalf("40-deployment.yaml missing APISLICE_TARGET_GROUP:\n%s", depStr)
+	}
+}
+
+func TestCmdInjectProxyAndCompletion(t *testing.T) {
+	inFile := filepath.Join(t.TempDir(), "main.yaml")
+	outFile := filepath.Join(t.TempDir(), "injected.yaml")
+	input := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vanilla-operator
+  namespace: vanilla-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: manager
+          image: example.local/vanilla:main
+`
+	if err := os.WriteFile(inFile, []byte(input), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdInjectProxy([]string{
+		"--input", inFile,
+		"--output", outFile,
+		"--namespace", "vanilla-system",
+		"--group", "widgets.example.io",
+		"--proxy-image", "example.local/apislice:e2e",
+	}); err != nil {
+		t.Fatalf("cmdInjectProxy failed: %v", err)
+	}
+	outBytes, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(outBytes), config.ProxySidecarName) || !strings.Contains(string(outBytes), "--mode=main") {
+		t.Fatalf("unexpected inject-proxy output:\n%s", outBytes)
+	}
+	zshScript, err := captureStdout(t, func() error { return cmdCompletion([]string{"zsh"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"apiproxy", "inject-proxy", "--api-proxy", "--proxy-image"} {
+		if !strings.Contains(zshScript, want) {
+			t.Fatalf("zsh completion missing %q", want)
+		}
+	}
+}
+
+func TestCmdRenderVanillaOperatorGroupAndShard(t *testing.T) {
+	srcDir, err := filepath.Abs(filepath.Join("..", "..", "examples", "vanilla-operator"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgPath, err := filepath.Abs(filepath.Join("..", "..", "bin", "controller-gen"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	groupOut := t.TempDir()
+	_, err = captureStdout(t, func() error {
+		return cmdRender(context.Background(), []string{
+			"--id", "pr-vang",
+			"--mode", "group",
+			"--source", srcDir,
+			"--controller-gen", cgPath,
+			"--out", groupOut,
+		})
+	})
+	if err != nil {
+		t.Fatalf("cmdRender vanilla group failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(groupOut, "manifests", "21-secret-apiproxy-tls.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("expected no proxy TLS Secret in group mode, stat err=%v", err)
+	}
+	grpDep, err := os.ReadFile(filepath.Join(groupOut, "manifests", "40-deployment.yaml"))
+	if err != nil {
+		t.Fatalf("read group 40-deployment.yaml: %v", err)
+	}
+	if strings.Contains(string(grpDep), config.ProxySidecarName) {
+		t.Fatalf("expected zero %s sidecar overhead in group mode:\n%s", config.ProxySidecarName, grpDep)
+	}
+
+	shardOut := t.TempDir()
+	_, err = captureStdout(t, func() error {
+		return cmdRender(context.Background(), []string{
+			"--id", "pr-vans",
+			"--mode", "shard",
+			"--source", srcDir,
+			"--proxy-image", "example.local/apislice:e2e",
+			"--out", shardOut,
+		})
+	})
+	if err != nil {
+		t.Fatalf("cmdRender vanilla shard failed: %v", err)
+	}
+	for _, f := range []string{"21-secret-apiproxy-tls.yaml", "22-configmap-apiproxy-ca.yaml"} {
+		if _, err := os.Stat(filepath.Join(shardOut, "manifests", f)); err != nil {
+			t.Fatalf("expected %s in shard mode: %v", f, err)
+		}
+	}
+	shardDep, err := os.ReadFile(filepath.Join(shardOut, "manifests", "40-deployment.yaml"))
+	if err != nil {
+		t.Fatalf("read shard 40-deployment.yaml: %v", err)
+	}
+	if !strings.Contains(string(shardDep), config.ProxySidecarName) || !strings.Contains(string(shardDep), "--mode=shard") {
+		t.Fatalf("expected %s native sidecar in shard mode 40-deployment.yaml:\n%s", config.ProxySidecarName, shardDep)
 	}
 }

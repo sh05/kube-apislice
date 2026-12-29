@@ -78,6 +78,8 @@ type OwnedResources struct {
 	NetworkPolicy      string   `json:"networkPolicy,omitempty"`
 	TLSSecret          string   `json:"tlsSecret"`
 	TLSCertificate     string   `json:"tlsCertificate,omitempty"`
+	ProxyTLSSecret     string   `json:"proxyTLSSecret,omitempty"`
+	ProxyCAConfigMap   string   `json:"proxyCAConfigMap,omitempty"`
 }
 
 // EffectiveCRDs returns all owned CRD names, falling back to legacy single CRD field.

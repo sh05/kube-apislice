@@ -326,6 +326,16 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 			return rec, fmt.Errorf("delete cert-manager Certificate: %w", err)
 		}
 	}
+	if rec.OwnedResources.ProxyTLSSecret != "" {
+		if err := deleteOwnedSecret(ctx, clients, expectedSysNS, rec.OwnedResources.ProxyTLSSecret, opts.PreviewID, rec.ApplySetID); err != nil {
+			return rec, err
+		}
+	}
+	if rec.OwnedResources.ProxyCAConfigMap != "" {
+		if err := deleteOwnedConfigMap(ctx, clients, expectedSysNS, rec.OwnedResources.ProxyCAConfigMap, opts.PreviewID, rec.ApplySetID); err != nil {
+			return rec, err
+		}
+	}
 	if err := deleteOwnedClusterRoleBinding(ctx, clients, rec.OwnedResources.ClusterRoleBinding, opts.PreviewID, rec.ApplySetID); err != nil {
 		return rec, err
 	}
@@ -621,6 +631,20 @@ func deleteOwnedSecret(ctx context.Context, c *Clients, namespace, name, preview
 		return err
 	}
 	return ignoreNotFound(c.Kube.CoreV1().Secrets(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+}
+
+func deleteOwnedConfigMap(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {
+	obj, err := c.Kube.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := verifyOwnedLabels("ConfigMap", namespace+"/"+name, obj.Labels, previewID, applySetID); err != nil {
+		return err
+	}
+	return ignoreNotFound(c.Kube.CoreV1().ConfigMaps(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
 }
 
 func deleteOwnedServiceAccount(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {

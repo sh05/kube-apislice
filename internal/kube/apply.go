@@ -93,6 +93,16 @@ func Apply(ctx context.Context, clients *Clients, bundle *manifest.Bundle, rec *
 			return fail("apply cert-manager Certificate", err)
 		}
 	}
+	if bundle.ProxyTLSSecret != nil {
+		if err := ensureSecret(ctx, clients, bundle.ProxyTLSSecret); err != nil {
+			return fail("apply apiproxy TLS secret", err)
+		}
+	}
+	if bundle.ProxyCAConfigMap != nil {
+		if err := ensureConfigMap(ctx, clients, bundle.ProxyCAConfigMap); err != nil {
+			return fail("apply apiproxy CA ConfigMap", err)
+		}
+	}
 	for _, crd := range bundle.CRDs {
 		if err := ensureCRD(ctx, clients, crd); err != nil {
 			return fail("apply CRD "+crd.Name, err)
@@ -462,6 +472,21 @@ func ensureSecret(ctx context.Context, c *Clients, desired *corev1.Secret) error
 	updated := desired.DeepCopy()
 	updated.ResourceVersion = existing.ResourceVersion
 	_, err = c.Kube.CoreV1().Secrets(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
+func ensureConfigMap(ctx context.Context, c *Clients, desired *corev1.ConfigMap) error {
+	existing, err := c.Kube.CoreV1().ConfigMaps(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = c.Kube.CoreV1().ConfigMaps(desired.Namespace).Create(ctx, desired, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := desired.DeepCopy()
+	updated.ResourceVersion = existing.ResourceVersion
+	_, err = c.Kube.CoreV1().ConfigMaps(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
 	return err
 }
 

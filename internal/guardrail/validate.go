@@ -76,6 +76,7 @@ type ValidateOptions struct {
 	CertManagerEnabled    bool
 	EnforcePSARestricted  bool
 	NetworkPolicyEnabled  bool
+	APIProxyEnabled       bool
 	ExtraAllowedResources []config.AllowedResourceRule
 }
 
@@ -250,8 +251,66 @@ func validateWorkloadResources(
 	if podSpec.ShareProcessNamespace != nil && *podSpec.ShareProcessNamespace {
 		add("%s pod spec shareProcessNamespace is forbidden", owner)
 	}
-	if len(podSpec.InitContainers) > 0 {
-		add("%s pod spec initContainers are forbidden (found %d)", owner, len(podSpec.InitContainers))
+	if opts.APIProxyEnabled {
+		if bundle.ProxyTLSSecret == nil {
+			add("ProxyTLSSecret is missing when APIProxyEnabled is true")
+		} else {
+			ps := bundle.ProxyTLSSecret
+			if ps.Namespace != systemNS {
+				add("ProxyTLSSecret/%s namespace %q must equal %q", ps.Name, ps.Namespace, systemNS)
+			}
+			if ps.Name != config.ProxyTLSSecretName {
+				add("ProxyTLSSecret name %q must equal %q", ps.Name, config.ProxyTLSSecretName)
+			}
+			if ps.Labels[config.LabelPreviewID] != opts.PreviewID {
+				add("ProxyTLSSecret/%s missing label %s=%q", ps.Name, config.LabelPreviewID, opts.PreviewID)
+			}
+			if ps.Labels[applyset.LabelPartOf] != bundle.ApplySetID {
+				add("ProxyTLSSecret/%s missing label %s=%q", ps.Name, applyset.LabelPartOf, bundle.ApplySetID)
+			}
+		}
+		if bundle.ProxyCAConfigMap == nil {
+			add("ProxyCAConfigMap is missing when APIProxyEnabled is true")
+		} else {
+			pc := bundle.ProxyCAConfigMap
+			if pc.Namespace != systemNS {
+				add("ProxyCAConfigMap/%s namespace %q must equal %q", pc.Name, pc.Namespace, systemNS)
+			}
+			if pc.Name != config.ProxyCAConfigMapName {
+				add("ProxyCAConfigMap name %q must equal %q", pc.Name, config.ProxyCAConfigMapName)
+			}
+			if pc.Labels[config.LabelPreviewID] != opts.PreviewID {
+				add("ProxyCAConfigMap/%s missing label %s=%q", pc.Name, config.LabelPreviewID, opts.PreviewID)
+			}
+			if pc.Labels[applyset.LabelPartOf] != bundle.ApplySetID {
+				add("ProxyCAConfigMap/%s missing label %s=%q", pc.Name, applyset.LabelPartOf, bundle.ApplySetID)
+			}
+		}
+		if len(podSpec.InitContainers) != 1 {
+			add("%s pod spec must define exactly 1 native sidecar initContainer (%s) when APIProxyEnabled is true (got %d)", owner, config.ProxySidecarName, len(podSpec.InitContainers))
+		} else {
+			ic := podSpec.InitContainers[0]
+			if ic.Name != config.ProxySidecarName {
+				add("%s initContainers[0] name %q must equal %q", owner, ic.Name, config.ProxySidecarName)
+			}
+			if ic.RestartPolicy == nil || *ic.RestartPolicy != corev1.ContainerRestartPolicyAlways {
+				add("%s initContainer %q must set restartPolicy=Always", owner, ic.Name)
+			}
+			if len(ic.Args) == 0 || ic.Args[0] != "apiproxy" {
+				add("%s initContainer %q args[0] must be \"apiproxy\" (got %v)", owner, ic.Name, ic.Args)
+			}
+			validateContainerSecurityContext(owner+" initContainer", ic, add)
+		}
+	} else {
+		if bundle.ProxyTLSSecret != nil {
+			add("unexpected ProxyTLSSecret when APIProxyEnabled is false")
+		}
+		if bundle.ProxyCAConfigMap != nil {
+			add("unexpected ProxyCAConfigMap when APIProxyEnabled is false")
+		}
+		if len(podSpec.InitContainers) > 0 {
+			add("%s pod spec initContainers are forbidden (found %d)", owner, len(podSpec.InitContainers))
+		}
 	}
 	if len(podSpec.EphemeralContainers) > 0 {
 		add("%s pod spec ephemeralContainers are forbidden (found %d)", owner, len(podSpec.EphemeralContainers))
@@ -270,37 +329,15 @@ func validateWorkloadResources(
 	if len(podSpec.Containers) != 1 {
 		add("%s pod spec must define exactly 1 container (got %d)", owner, len(podSpec.Containers))
 	} else {
-		c := podSpec.Containers[0]
-		if c.SecurityContext == nil {
-			add("%s container %q securityContext is required", owner, c.Name)
-		} else {
-			sc := c.SecurityContext
-			if sc.Privileged != nil && *sc.Privileged {
-				add("%s container %q privileged=true is forbidden", owner, c.Name)
-			}
-			if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
-				add("%s container %q securityContext.runAsNonRoot must be true", owner, c.Name)
-			}
-			if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
-				add("%s container %q securityContext.allowPrivilegeEscalation must be false", owner, c.Name)
-			}
-			if sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
-				add("%s container %q securityContext.readOnlyRootFilesystem must be true", owner, c.Name)
-			}
-			if sc.Capabilities == nil || !slices.Contains(sc.Capabilities.Drop, corev1.Capability("ALL")) {
-				add("%s container %q securityContext.capabilities.drop must contain \"ALL\"", owner, c.Name)
-			}
-			if sc.Capabilities != nil && len(sc.Capabilities.Add) > 0 {
-				add("%s container %q securityContext.capabilities.add is forbidden (got %v)", owner, c.Name, sc.Capabilities.Add)
-			}
-		}
+		validateContainerSecurityContext(owner+" container", podSpec.Containers[0], add)
 	}
 
 	for i, v := range podSpec.Volumes {
 		if v.HostPath != nil {
 			add("%s volumes[%d] (%s): hostPath is forbidden", owner, i, v.Name)
 		}
-		if v.Secret != nil && v.Secret.SecretName != tlsSecretName {
+		if v.Secret != nil && v.Secret.SecretName != tlsSecretName &&
+			(!opts.APIProxyEnabled || v.Secret.SecretName != config.ProxyTLSSecretName) {
 			add("%s volumes[%d] (%s): secret volume %q is forbidden (only %q is allowed)", owner, i, v.Name, v.Secret.SecretName, tlsSecretName)
 		}
 		if v.Projected != nil {
@@ -334,6 +371,32 @@ func validateWorkloadResources(
 		if !slices.Contains(np.Spec.PolicyTypes, networkingv1.PolicyTypeIngress) || !slices.Contains(np.Spec.PolicyTypes, networkingv1.PolicyTypeEgress) {
 			add("NetworkPolicy/%s spec.policyTypes must include both Ingress and Egress (got %v)", np.Name, np.Spec.PolicyTypes)
 		}
+	}
+}
+
+func validateContainerSecurityContext(ownerPrefix string, c corev1.Container, add func(string, ...any)) {
+	if c.SecurityContext == nil {
+		add("%s %q securityContext is required", ownerPrefix, c.Name)
+		return
+	}
+	sc := c.SecurityContext
+	if sc.Privileged != nil && *sc.Privileged {
+		add("%s %q privileged=true is forbidden", ownerPrefix, c.Name)
+	}
+	if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
+		add("%s %q securityContext.runAsNonRoot must be true", ownerPrefix, c.Name)
+	}
+	if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		add("%s %q securityContext.allowPrivilegeEscalation must be false", ownerPrefix, c.Name)
+	}
+	if sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
+		add("%s %q securityContext.readOnlyRootFilesystem must be true", ownerPrefix, c.Name)
+	}
+	if sc.Capabilities == nil || !slices.Contains(sc.Capabilities.Drop, corev1.Capability("ALL")) {
+		add("%s %q securityContext.capabilities.drop must contain \"ALL\"", ownerPrefix, c.Name)
+	}
+	if sc.Capabilities != nil && len(sc.Capabilities.Add) > 0 {
+		add("%s %q securityContext.capabilities.add is forbidden (got %v)", ownerPrefix, c.Name, sc.Capabilities.Add)
 	}
 }
 

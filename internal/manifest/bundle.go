@@ -19,6 +19,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -45,6 +46,8 @@ type Bundle struct {
 	Image              string
 	Secret             *corev1.Secret
 	Certificate        *unstructured.Unstructured
+	ProxyTLSSecret     *corev1.Secret
+	ProxyCAConfigMap   *corev1.ConfigMap
 	CRDs               []*apiextensionsv1.CustomResourceDefinition
 	ServiceAccount     *corev1.ServiceAccount
 	ClusterRole        *rbacv1.ClusterRole
@@ -64,12 +67,17 @@ type BuildOptions struct {
 	OutputDir            string
 	Target               *config.TargetConfig
 	Image                string
-	TLS                  *certs.Bundle
-	CertIssuer           *config.CertIssuerRef
-	CertTTL              time.Duration
-	TenantNamespaces     []string
-	EnforcePSARestricted bool
-	NetworkPolicyEnabled bool
+	TLS                       *certs.Bundle
+	ProxyTLS                  *certs.Bundle
+	CertIssuer                *config.CertIssuerRef
+	CertTTL                   time.Duration
+	TenantNamespaces          []string
+	EnforcePSARestricted      bool
+	NetworkPolicyEnabled      bool
+	APIProxyEnabled           bool
+	APIProxyImage             string
+	APIProxyPort              int32
+	APIProxyRewriteNamespaces bool
 }
 
 type loadedArtifacts struct {
@@ -283,6 +291,66 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		}
 	}
 
+	var (
+		proxyTLSSecret   *corev1.Secret
+		proxyCAConfigMap *corev1.ConfigMap
+		proxyOpts        proxySidecarOpts
+	)
+	if opts.APIProxyEnabled && (mode == config.ModeShard || opts.APIProxyRewriteNamespaces) {
+		if opts.ProxyTLS == nil || len(opts.ProxyTLS.CABundle) == 0 {
+			return nil, fmt.Errorf("ProxyTLS bundle is required when apiProxy sidecar injection is enabled")
+		}
+		proxyPort := opts.APIProxyPort
+		if proxyPort <= 0 {
+			proxyPort = config.DefaultProxyPort
+		}
+		proxyImage := strings.TrimSpace(opts.APIProxyImage)
+		if proxyImage == "" {
+			proxyImage = config.DefaultProxyImage
+		}
+		proxyTLSSecret = &corev1.Secret{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      config.ProxyTLSSecretName,
+				Namespace: systemNSName,
+				Labels:    memberLabels,
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{
+				"ca.crt":  opts.ProxyTLS.CABundle,
+				"tls.crt": opts.ProxyTLS.ServerCert,
+				"tls.key": opts.ProxyTLS.ServerKey,
+			},
+		}
+		proxyCAConfigMap = &corev1.ConfigMap{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      config.ProxyCAConfigMapName,
+				Namespace: systemNSName,
+				Labels:    memberLabels,
+			},
+			Data: map[string]string{
+				"ca.crt": string(opts.ProxyTLS.CABundle),
+			},
+		}
+		proxyGroup := ""
+		if mode == config.ModeShard {
+			proxyGroup = opts.Target.BaseGroup
+		}
+		proxyOpts = proxySidecarOpts{
+			Enabled:           true,
+			Image:             proxyImage,
+			Port:              proxyPort,
+			HealthPort:        proxyPort + 1,
+			Mode:              string(mode),
+			Group:             proxyGroup,
+			PreviewID:         opts.PreviewID,
+			ManagedPrefix:     prefix,
+			RewriteNamespaces: opts.APIProxyRewriteNamespaces,
+			CertPEM:           opts.ProxyTLS.ServerCert,
+		}
+	}
+
 	var crds []*apiextensionsv1.CustomResourceDefinition
 	if mode == config.ModeGroup {
 		for _, crd := range art.CRDs {
@@ -351,6 +419,7 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		memberLabels,
 		tlsCertPEM,
 		certIssuerAnno,
+		proxyOpts,
 	)
 	var svc *corev1.Service
 	if needsWebhookTLS {
@@ -358,7 +427,7 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 	}
 	var netpol *networkingv1.NetworkPolicy
 	if opts.NetworkPolicyEnabled {
-		netpol = buildSystemNetworkPolicy(op, systemNSName, opts.PreviewID, needsWebhookTLS, memberLabels)
+		netpol = buildSystemNetworkPolicy(op, systemNSName, opts.PreviewID, needsWebhookTLS, proxyOpts.HealthPort, memberLabels)
 	}
 
 	nsSelector := &metav1.LabelSelector{
@@ -437,6 +506,8 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		Image:              opts.Image,
 		Secret:             secret,
 		Certificate:        certObj,
+		ProxyTLSSecret:     proxyTLSSecret,
+		ProxyCAConfigMap:   proxyCAConfigMap,
 		CRDs:               crds,
 		ServiceAccount:     sa,
 		ClusterRole:        clusterRole,
@@ -476,6 +547,16 @@ func (b *Bundle) MemberRefs() []applyset.MemberRef {
 	if b.Certificate != nil {
 		refs = append(refs, applyset.MemberRef{
 			Group: "cert-manager.io", Version: "v1", Kind: "Certificate", Resource: "certificates", Namespace: b.Certificate.GetNamespace(), Name: b.Certificate.GetName(),
+		})
+	}
+	if b.ProxyTLSSecret != nil {
+		refs = append(refs, applyset.MemberRef{
+			Group: "", Version: "v1", Kind: "Secret", Resource: "secrets", Namespace: b.ProxyTLSSecret.Namespace, Name: b.ProxyTLSSecret.Name,
+		})
+	}
+	if b.ProxyCAConfigMap != nil {
+		refs = append(refs, applyset.MemberRef{
+			Group: "", Version: "v1", Kind: "ConfigMap", Resource: "configmaps", Namespace: b.ProxyCAConfigMap.Namespace, Name: b.ProxyCAConfigMap.Name,
 		})
 	}
 	if b.ServiceAccount != nil {
@@ -602,7 +683,7 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 			},
 		}
 	}
-	dep := normalizeOperatorDeployment(art.Deployment, op, operatorNS, "main", "", "main", target.BaseGroup, target.BaseGroup, "", false, needsWebhookTLS, image, labels, serverCertBytes, "")
+	dep := normalizeOperatorDeployment(art.Deployment, op, operatorNS, "main", "", "main", target.BaseGroup, target.BaseGroup, "", false, needsWebhookTLS, image, labels, serverCertBytes, "", proxySidecarOpts{})
 	var svc *corev1.Service
 	if needsWebhookTLS {
 		svc = buildWebhookService(op, operatorNS, "main", labels)
@@ -687,6 +768,16 @@ func (b *Bundle) RenderYAMLFiles() (map[string][]byte, error) {
 	}
 	if b.Certificate != nil {
 		if err := add("20-certificate-tls.yaml", b.Certificate.Object); err != nil {
+			return nil, err
+		}
+	}
+	if b.ProxyTLSSecret != nil {
+		if err := add("21-secret-apiproxy-tls.yaml", b.ProxyTLSSecret); err != nil {
+			return nil, err
+		}
+	}
+	if b.ProxyCAConfigMap != nil {
+		if err := add("22-configmap-apiproxy-ca.yaml", b.ProxyCAConfigMap); err != nil {
 			return nil, err
 		}
 	}
@@ -1000,6 +1091,269 @@ func wireCRDConversion(crd *apiextensionsv1.CustomResourceDefinition, crdCfg *co
 	}
 }
 
+type proxySidecarOpts struct {
+	Enabled           bool
+	Image             string
+	Port              int32
+	HealthPort        int32
+	Mode              string
+	Group             string
+	PreviewID         string
+	ManagedPrefix     string
+	RewriteNamespaces bool
+	CertPEM           []byte
+}
+
+func injectProxySidecar(dep *appsv1.Deployment, proxy proxySidecarOpts) {
+	if dep == nil || len(dep.Spec.Template.Spec.Containers) == 0 {
+		return
+	}
+	const (
+		volProxyTLS    = "apislice-proxy-tls"
+		volUpstreamSA  = "apislice-proxy-upstream-sa"
+		volClientSA    = "apislice-proxy-client-sa"
+		saMountPath    = "/var/run/secrets/kubernetes.io/serviceaccount"
+		proxyTLSMount  = "/etc/apislice/proxy-tls"
+	)
+
+	// Strip prior proxy resources first so repeated normalization stays idempotent.
+	var keptInits []corev1.Container
+	for _, ic := range dep.Spec.Template.Spec.InitContainers {
+		if ic.Name == config.ProxySidecarName {
+			continue
+		}
+		keptInits = append(keptInits, ic)
+	}
+	dep.Spec.Template.Spec.InitContainers = keptInits
+
+	var keptVols []corev1.Volume
+	for _, v := range dep.Spec.Template.Spec.Volumes {
+		if v.Name == volProxyTLS || v.Name == volUpstreamSA || v.Name == volClientSA {
+			continue
+		}
+		keptVols = append(keptVols, v)
+	}
+	dep.Spec.Template.Spec.Volumes = keptVols
+
+	c := &dep.Spec.Template.Spec.Containers[0]
+	var keptMounts []corev1.VolumeMount
+	for _, m := range c.VolumeMounts {
+		if m.Name == volProxyTLS || m.Name == volUpstreamSA || m.Name == volClientSA {
+			continue
+		}
+		keptMounts = append(keptMounts, m)
+	}
+	c.VolumeMounts = keptMounts
+
+	var keptEnv []corev1.EnvVar
+	for _, e := range c.Env {
+		if e.Name == "KUBERNETES_SERVICE_HOST" || e.Name == "KUBERNETES_SERVICE_PORT" {
+			continue
+		}
+		keptEnv = append(keptEnv, e)
+	}
+	c.Env = keptEnv
+
+	if !proxy.Enabled {
+		return
+	}
+
+	port := proxy.Port
+	if port <= 0 {
+		port = config.DefaultProxyPort
+	}
+	healthPort := proxy.HealthPort
+	if healthPort <= 0 {
+		healthPort = port + 1
+	}
+	img := strings.TrimSpace(proxy.Image)
+	if img == "" {
+		img = config.DefaultProxyImage
+	}
+
+	falseVal := false
+	trueVal := true
+	runAsUser := int64(65532)
+	alwaysPolicy := corev1.ContainerRestartPolicyAlways
+	expSeconds := int64(3600)
+
+	dep.Spec.Template.Spec.AutomountServiceAccountToken = &falseVal
+	if len(proxy.CertPEM) > 0 {
+		dep.Spec.Template.Annotations = mergeMaps(dep.Spec.Template.Annotations, map[string]string{
+			"apislice.sh05.dev/proxy-tls-sha256": fmt.Sprintf("%x", sha256.Sum256(proxy.CertPEM)),
+		})
+	}
+
+	c.Env = upsertEnv(c.Env, "KUBERNETES_SERVICE_HOST", "127.0.0.1")
+	c.Env = upsertEnv(c.Env, "KUBERNETES_SERVICE_PORT", fmt.Sprintf("%d", port))
+	c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{
+		Name:      volClientSA,
+		MountPath: saMountPath,
+		ReadOnly:  true,
+	})
+
+	args := []string{
+		"apiproxy",
+		"--mode=" + proxy.Mode,
+		fmt.Sprintf("--listen=127.0.0.1:%d", port),
+		fmt.Sprintf("--health-addr=:%d", healthPort),
+		"--tls-cert=" + proxyTLSMount + "/tls.crt",
+		"--tls-key=" + proxyTLSMount + "/tls.key",
+	}
+	// Never pass --group in group mode so rendered manifests retain zero baseGroup strings.
+	if (proxy.Mode == "shard" || proxy.Mode == "main") && proxy.Group != "" {
+		args = append(args, "--group="+proxy.Group)
+	}
+	if proxy.PreviewID != "" {
+		args = append(args, "--preview-id="+proxy.PreviewID)
+	}
+	if proxy.ManagedPrefix != "" {
+		args = append(args, "--managed-namespace-prefix="+proxy.ManagedPrefix)
+	}
+	if proxy.RewriteNamespaces {
+		args = append(args, "--rewrite-namespaces=true")
+	}
+
+	sidecar := corev1.Container{
+		Name:            config.ProxySidecarName,
+		Image:           img,
+		ImagePullPolicy: corev1.PullIfNotPresent,
+		RestartPolicy:   &alwaysPolicy,
+		Args:            args,
+		Ports: []corev1.ContainerPort{
+			{
+				Name:          "proxy-health",
+				ContainerPort: healthPort,
+				Protocol:      corev1.ProtocolTCP,
+			},
+		},
+		SecurityContext: &corev1.SecurityContext{
+			RunAsNonRoot:             &trueVal,
+			RunAsUser:                &runAsUser,
+			AllowPrivilegeEscalation: &falseVal,
+			ReadOnlyRootFilesystem:   &trueVal,
+			Capabilities: &corev1.Capabilities{
+				Drop: []corev1.Capability{"ALL"},
+			},
+		},
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("10m"),
+				corev1.ResourceMemory: resource.MustParse("24Mi"),
+			},
+			Limits: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("100m"),
+				corev1.ResourceMemory: resource.MustParse("64Mi"),
+			},
+		},
+		StartupProbe: &corev1.Probe{
+			ProbeHandler: corev1.ProbeHandler{
+				HTTPGet: &corev1.HTTPGetAction{
+					Path: "/healthz",
+					Port: intstr.FromInt32(healthPort),
+				},
+			},
+			PeriodSeconds:    1,
+			FailureThreshold: 30,
+		},
+		ReadinessProbe: &corev1.Probe{
+			ProbeHandler: corev1.ProbeHandler{
+				HTTPGet: &corev1.HTTPGetAction{
+					Path: "/healthz",
+					Port: intstr.FromInt32(healthPort),
+				},
+			},
+			PeriodSeconds: 3,
+		},
+		VolumeMounts: []corev1.VolumeMount{
+			{
+				Name:      volUpstreamSA,
+				MountPath: saMountPath,
+				ReadOnly:  true,
+			},
+			{
+				Name:      volProxyTLS,
+				MountPath: proxyTLSMount,
+				ReadOnly:  true,
+			},
+		},
+	}
+
+	dep.Spec.Template.Spec.InitContainers = append([]corev1.Container{sidecar}, dep.Spec.Template.Spec.InitContainers...)
+	dep.Spec.Template.Spec.Volumes = append(dep.Spec.Template.Spec.Volumes,
+		corev1.Volume{
+			Name: volProxyTLS,
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: config.ProxyTLSSecretName,
+				},
+			},
+		},
+		corev1.Volume{
+			Name: volUpstreamSA,
+			VolumeSource: corev1.VolumeSource{
+				Projected: &corev1.ProjectedVolumeSource{
+					Sources: []corev1.VolumeProjection{
+						{
+							ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+								Path:              "token",
+								ExpirationSeconds: &expSeconds,
+							},
+						},
+						{
+							ConfigMap: &corev1.ConfigMapProjection{
+								LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+								Items:                []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+							},
+						},
+						{
+							DownwardAPI: &corev1.DownwardAPIProjection{
+								Items: []corev1.DownwardAPIVolumeFile{
+									{
+										Path:     "namespace",
+										FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		corev1.Volume{
+			Name: volClientSA,
+			VolumeSource: corev1.VolumeSource{
+				Projected: &corev1.ProjectedVolumeSource{
+					Sources: []corev1.VolumeProjection{
+						{
+							ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+								Path:              "token",
+								ExpirationSeconds: &expSeconds,
+							},
+						},
+						{
+							ConfigMap: &corev1.ConfigMapProjection{
+								LocalObjectReference: corev1.LocalObjectReference{Name: config.ProxyCAConfigMapName},
+								Items:                []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+							},
+						},
+						{
+							DownwardAPI: &corev1.DownwardAPIProjection{
+								Items: []corev1.DownwardAPIVolumeFile{
+									{
+										Path:     "namespace",
+										FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	)
+}
+
 func normalizeOperatorDeployment(
 	base *appsv1.Deployment,
 	op config.OperatorConfig,
@@ -1009,6 +1363,7 @@ func normalizeOperatorDeployment(
 	extraLabels map[string]string,
 	tlsCertPEM []byte,
 	certIssuerAnno string,
+	proxyOpts proxySidecarOpts,
 ) *appsv1.Deployment {
 	replicas := int32(1)
 	runAsNonRoot := true
@@ -1215,6 +1570,7 @@ func normalizeOperatorDeployment(
 		})
 	}
 	dep.Spec.Template.Spec.Volumes = vols
+	injectProxySidecar(dep, proxyOpts)
 	return dep
 }
 
@@ -1290,7 +1646,7 @@ func psaRestrictedLabels() map[string]string {
 	}
 }
 
-func buildSystemNetworkPolicy(op config.OperatorConfig, nsName, instance string, includeWebhook bool, extraLabels map[string]string) *networkingv1.NetworkPolicy {
+func buildSystemNetworkPolicy(op config.OperatorConfig, nsName, instance string, includeWebhook bool, proxyHealthPort int32, extraLabels map[string]string) *networkingv1.NetworkPolicy {
 	tcp := corev1.ProtocolTCP
 	udp := corev1.ProtocolUDP
 	webhookPortNum := op.WebhookPort
@@ -1312,6 +1668,10 @@ func buildSystemNetworkPolicy(op config.OperatorConfig, nsName, instance string,
 		ingressPorts = append(ingressPorts, networkingv1.NetworkPolicyPort{Protocol: &tcp, Port: &portWebhook})
 	}
 	ingressPorts = append(ingressPorts, networkingv1.NetworkPolicyPort{Protocol: &tcp, Port: &portHealth})
+	if proxyHealthPort > 0 {
+		portProxyHealth := intstr.FromInt32(proxyHealthPort)
+		ingressPorts = append(ingressPorts, networkingv1.NetworkPolicyPort{Protocol: &tcp, Port: &portProxyHealth})
+	}
 
 	return &networkingv1.NetworkPolicy{
 		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},

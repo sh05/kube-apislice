@@ -108,3 +108,43 @@ func TestGenerateWebhookTLSLongCNAndMergeCABundles(t *testing.T) {
 		t.Fatalf("expected identical CA merge to stay deduplicated")
 	}
 }
+
+func TestGenerateLocalhostTLSWithTTL(t *testing.T) {
+	ns := "as-a123456789012345678-system"
+	b, err := GenerateLocalhostTLSWithTTL(ns, 6*time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateLocalhostTLSWithTTL: %v", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(b.CABundle) {
+		t.Fatal("failed to parse proxy CA bundle")
+	}
+	caBlock, _ := pem.Decode(b.CABundle)
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil {
+		t.Fatalf("parse proxy CA cert: %v", err)
+	}
+	if len(caCert.Subject.CommonName) > 64 {
+		t.Fatalf("proxy CA CN exceeds 64 bytes (%d): %q", len(caCert.Subject.CommonName), caCert.Subject.CommonName)
+	}
+	srvBlock, _ := pem.Decode(b.ServerCert)
+	if srvBlock == nil {
+		t.Fatal("failed to decode proxy server cert PEM")
+	}
+	srvCert, err := x509.ParseCertificate(srvBlock.Bytes)
+	if err != nil {
+		t.Fatalf("parse proxy server cert: %v", err)
+	}
+	if len(srvCert.Subject.CommonName) > 64 {
+		t.Fatalf("proxy server CN exceeds 64 bytes (%d): %q", len(srvCert.Subject.CommonName), srvCert.Subject.CommonName)
+	}
+	for _, host := range []string{"127.0.0.1", "localhost"} {
+		if _, err := srvCert.Verify(x509.VerifyOptions{DNSName: host, Roots: roots}); err != nil {
+			t.Errorf("proxy server cert failed verify for %s: %v", host, err)
+		}
+	}
+	rem := time.Until(b.NotAfter)
+	if rem < 5*time.Hour || rem > 7*time.Hour {
+		t.Fatalf("expected ~6h remaining validity, got %s", rem)
+	}
+}
