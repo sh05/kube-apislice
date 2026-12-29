@@ -255,3 +255,39 @@ func TestStatusFromPreviewSlice(t *testing.T) {
 		t.Fatalf("unexpected markdown from PreviewSlice status:\n%s", md)
 	}
 }
+
+func TestCmdRenderGroupModePassesResidualAudit(t *testing.T) {
+	srcDir, err := filepath.Abs(filepath.Join("..", "..", "examples", "app-operator"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgPath, err := filepath.Abs(filepath.Join("..", "..", "bin", "controller-gen"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outDir := t.TempDir()
+	_, err = captureStdout(t, func() error {
+		return cmdRender(context.Background(), []string{
+			"--id", "pr-grp",
+			"--mode", "group",
+			"--source", srcDir,
+			"--controller-gen", cgPath,
+			"--emit-cr",
+			"--out", outDir,
+		})
+	})
+	if err != nil {
+		t.Fatalf("cmdRender --mode group failed (expected ResidualAudit to pass): %v", err)
+	}
+	depBytes, err := os.ReadFile(filepath.Join(outDir, "manifests", "40-deployment.yaml"))
+	if err != nil {
+		t.Fatalf("read rendered 40-deployment.yaml: %v", err)
+	}
+	depStr := string(depBytes)
+	if strings.Contains(depStr, "APISLICE_BASE_GROUP") {
+		t.Fatalf("40-deployment.yaml must not inject APISLICE_BASE_GROUP:\n%s", depStr)
+	}
+	if !strings.Contains(depStr, "APISLICE_TARGET_GROUP") {
+		t.Fatalf("40-deployment.yaml missing APISLICE_TARGET_GROUP:\n%s", depStr)
+	}
+}

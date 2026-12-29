@@ -1091,12 +1091,12 @@ func normalizeOperatorDeployment(
 	}
 
 	// Inject standard APISLICE_* environment variables while preserving existing env vars.
+	// APISLICE_BASE_GROUP is intentionally omitted so group-mode rendered manifests contain zero baseGroup strings.
 	c.Env = upsertEnv(c.Env, "APISLICE_PREVIEW_ID", previewID)
 	c.Env = upsertEnv(c.Env, "APISLICE_MODE", modeStr)
 	c.Env = upsertEnv(c.Env, "APISLICE_MANAGED_NAMESPACE_PREFIX", managedPrefix)
 	c.Env = upsertEnv(c.Env, "APISLICE_SYSTEM_NAMESPACE", nsName)
 	c.Env = upsertEnv(c.Env, "APISLICE_TARGET_GROUP", targetGroup)
-	c.Env = upsertEnv(c.Env, "APISLICE_BASE_GROUP", baseGroup)
 
 	// Expand and upsert opt-in operator.args only; never force proprietary CLI flags.
 	replacer := strings.NewReplacer(
