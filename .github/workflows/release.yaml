@@ -21,6 +21,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Compute lowercase repository name
+        id: meta
+        run: echo "repo_lower=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
@@ -70,34 +74,7 @@ jobs:
           helm lint charts/kube-apislice
           helm package charts/kube-apislice --version "${CHART_VER}" --app-version "${CHART_VER}" -d dist
           (cd dist && sha256sum apislice-* kube-apislice-*.tgz > checksums.txt)
-          python3 - "${GITHUB_REF_NAME}" "${CHART_VER}" <<'PY'
-          import pathlib, re, sys
-          tag, ver = sys.argv[1], sys.argv[2]
-          sums = {}
-          for line in pathlib.Path("dist/checksums.txt").read_text().splitlines():
-              parts = line.split()
-              if len(parts) == 2:
-                  sums[parts[1]] = parts[0]
-          krew = pathlib.Path("packaging/krew/apislice.yaml").read_text()
-          krew = krew.replace("v0.1.0", tag)
-          brew = pathlib.Path("packaging/homebrew/apislice.rb").read_text()
-          brew = brew.replace('version "0.1.0"', f'version "{ver}"')
-          for plat in ["linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64"]:
-              archive = f"apislice-{tag}-{plat}.tar.gz"
-              sha = sums[archive]
-              krew = re.sub(
-                  rf"(uri: .*{re.escape(archive)}\n\s+sha256: )<REPLACE_WITH_SHA256_FROM_RELEASE_CHECKSUMS_TXT>",
-                  rf"\g<1>{sha}",
-                  krew,
-              )
-              brew = re.sub(
-                  rf'(url ".*{re.escape(plat)}\.tar\.gz"\n\s+sha256 ")<REPLACE_WITH_SHA256_FROM_RELEASE_CHECKSUMS_TXT>(")',
-                  rf"\g<1>{sha}\g<2>",
-                  brew,
-              )
-          pathlib.Path("dist/apislice.krew.yaml").write_text(krew)
-          pathlib.Path("dist/apislice.rb").write_text(brew)
-          PY
+          python3 scripts/render_release_packages.py "${GITHUB_REF_NAME}" "${CHART_VER}" dist/checksums.txt dist
 
       - name: Prepare image build contexts
         run: |
@@ -116,12 +93,12 @@ jobs:
           platforms: linux/amd64
           load: true
           push: false
-          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+          tags: ghcr.io/${{ steps.meta.outputs.repo_lower }}:${{ github.ref_name }}
 
       - name: Scan apislice image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+          image-ref: ghcr.io/${{ steps.meta.outputs.repo_lower }}:${{ github.ref_name }}
           severity: "HIGH,CRITICAL"
           ignore-unfixed: true
           exit-code: "1"
@@ -134,12 +111,12 @@ jobs:
           platforms: linux/amd64
           load: true
           push: false
-          tags: ghcr.io/${{ github.repository }}-operator:${{ github.ref_name }}
+          tags: ghcr.io/${{ steps.meta.outputs.repo_lower }}-operator:${{ github.ref_name }}
 
       - name: Scan apislice-operator image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ghcr.io/${{ github.repository }}-operator:${{ github.ref_name }}
+          image-ref: ghcr.io/${{ steps.meta.outputs.repo_lower }}-operator:${{ github.ref_name }}
           severity: "HIGH,CRITICAL"
           ignore-unfixed: true
           exit-code: "1"
@@ -155,8 +132,8 @@ jobs:
           sbom: true
           provenance: mode=max
           tags: |
-            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}:latest
+            ghcr.io/${{ steps.meta.outputs.repo_lower }}:${{ github.ref_name }}
+            ghcr.io/${{ steps.meta.outputs.repo_lower }}:latest
 
       - name: Build and push apislice-operator image
         id: push-operator
@@ -169,15 +146,14 @@ jobs:
           sbom: true
           provenance: mode=max
           tags: |
-            ghcr.io/${{ github.repository }}-operator:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}-operator:latest
+            ghcr.io/${{ steps.meta.outputs.repo_lower }}-operator:${{ github.ref_name }}
+            ghcr.io/${{ steps.meta.outputs.repo_lower }}-operator:latest
 
       - name: Push Helm chart to GHCR OCI
         run: |
           set -euo pipefail
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          helm push dist/kube-apislice-*.tgz "oci://ghcr.io/${REPO_LOWER}/charts"
+          helm push dist/kube-apislice-*.tgz "oci://ghcr.io/${{ steps.meta.outputs.repo_lower }}/charts"
 
       - name: Attest release binaries
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
@@ -192,14 +168,14 @@ jobs:
       - name: Attest apislice container image
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
-          subject-name: ghcr.io/${{ github.repository }}
+          subject-name: ghcr.io/${{ steps.meta.outputs.repo_lower }}
           subject-digest: ${{ steps.push-cli.outputs.digest }}
           push-to-registry: true
 
       - name: Attest apislice-operator container image
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
-          subject-name: ghcr.io/${{ github.repository }}-operator
+          subject-name: ghcr.io/${{ steps.meta.outputs.repo_lower }}-operator
           subject-digest: ${{ steps.push-operator.outputs.digest }}
           push-to-registry: true
 

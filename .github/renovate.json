@@ -66,9 +66,10 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Track controller-gen version in Makefile",
+      "description": "Track controller-gen version in Makefile and reusable preview workflow",
       "managerFilePatterns": [
-        "/^Makefile$/"
+        "/^Makefile$/",
+        "/^\\.github/workflows/apislice-preview\\.yaml$/"
       ],
       "matchStrings": [
         "sigs\\.k8s\\.io/controller-tools/cmd/controller-gen@(?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)"

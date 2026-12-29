@@ -271,9 +271,14 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ci.yaml: %v", err)
 	}
+	previewRawForRenovate, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "apislice-preview.yaml"))
+	if err != nil {
+		t.Fatalf("read apislice-preview.yaml: %v", err)
+	}
 	fileContents := map[string]string{
-		"Makefile":                   string(makefileRaw),
-		".github/workflows/ci.yaml": string(ciRaw),
+		"Makefile":                              string(makefileRaw),
+		".github/workflows/ci.yaml":             string(ciRaw),
+		".github/workflows/apislice-preview.yaml": string(previewRawForRenovate),
 	}
 	for i, cm := range renovateCfg.CustomManagers {
 		if len(cm.MatchStrings) == 0 || len(cm.ManagerFilePatterns) == 0 {
@@ -286,7 +291,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			if err != nil {
 				t.Fatalf("customManagers[%d] invalid regex %q: %v", i, rawPattern, err)
 			}
-			matchedTarget := false
+			matchedAny := false
 			for _, fpat := range cm.ManagerFilePatterns {
 				fpatClean := strings.Trim(fpat, "/")
 				fre, err := regexp.Compile(fpatClean)
@@ -298,11 +303,11 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 						if !re.MatchString(content) {
 							t.Fatalf("customManagers[%d] regex %q did not match live %s", i, rawPattern, relPath)
 						}
-						matchedTarget = true
+						matchedAny = true
 					}
 				}
 			}
-			if !matchedTarget {
+			if !matchedAny {
 				t.Fatalf("customManagers[%d] did not match any checked live target file: %v", i, cm.ManagerFilePatterns)
 			}
 		}
@@ -498,7 +503,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			t.Fatalf("helm template failed: err=%v\n%s", err, string(out))
 		}
 		tmplStr := string(out)
-		for _, want := range []string{"--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`} {
+		for _, want := range []string{"--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`} {
 			if !strings.Contains(tmplStr, want) {
 				t.Fatalf("helm template missing %q", want)
 			}
@@ -564,15 +569,36 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		}
 	}
 
-	// Validate apislice-preview.yaml supports use-operator and cert-issuer.
+	// Validate apislice-preview.yaml supports external callers, use-operator, cert-issuer, and security/event options.
 	previewRaw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "apislice-preview.yaml"))
 	if err != nil {
 		t.Fatalf("read apislice-preview.yaml: %v", err)
 	}
 	previewStr := string(previewRaw)
-	for _, needle := range []string{"use-operator", "cert-issuer"} {
+	for _, needle := range []string{"use-operator", "cert-issuer", "apislice-version", "enforce-psa-restricted", "network-policy", "include-events"} {
 		if !strings.Contains(previewStr, needle) {
 			t.Fatalf("apislice-preview.yaml missing %q", needle)
+		}
+	}
+	if strings.Contains(previewStr, "make tools build") {
+		t.Fatalf("apislice-preview.yaml must not rely on caller repo Makefile (make tools build)")
+	}
+
+	// Validate production Dockerfiles use digest-pinned distroless nonroot (bundles root CA certs).
+	for _, relDF := range []string{
+		filepath.Join("deploy", "platform", "Dockerfile.apislice"),
+		filepath.Join("deploy", "operator", "Dockerfile.operator"),
+	} {
+		rawDF, err := os.ReadFile(filepath.Join(repoRoot, relDF))
+		if err != nil {
+			t.Fatalf("read %s: %v", relDF, err)
+		}
+		dfStr := string(rawDF)
+		if !strings.Contains(dfStr, "FROM gcr.io/distroless/static-debian12:nonroot@sha256:") {
+			t.Fatalf("%s must use digest-pinned gcr.io/distroless/static-debian12:nonroot", relDF)
+		}
+		if !strings.Contains(dfStr, "USER 65532:65532") {
+			t.Fatalf("%s must run as USER 65532:65532", relDF)
 		}
 	}
 
@@ -609,14 +635,14 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		}
 	}
 
-	// Validate release.yaml generates populated Krew and Homebrew manifests.
-	for _, needle := range []string{"dist/apislice.krew.yaml", "dist/apislice.rb"} {
+	// Validate release.yaml delegates Krew/Homebrew rendering to scripts/render_release_packages.py and lowercases GHCR repo paths.
+	for _, needle := range []string{"steps.meta.outputs.repo_lower", "scripts/render_release_packages.py", "files: dist/*"} {
 		if !strings.Contains(releaseStr, needle) {
 			t.Fatalf("release.yaml missing %q", needle)
 		}
 	}
 
-	// Validate Grafana dashboard JSON parses cleanly and contains panels.
+	// Validate Grafana dashboard JSON parses cleanly and contains Quota panels.
 	dashRaw, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "monitoring", "grafana-dashboard.json"))
 	if err != nil {
 		t.Fatalf("read grafana-dashboard.json: %v", err)
@@ -628,7 +654,82 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 	if err := json.Unmarshal(dashRaw, &dashDoc); err != nil {
 		t.Fatalf("parse grafana-dashboard.json: %v", err)
 	}
-	if dashDoc.Title == "" || len(dashDoc.Panels) == 0 {
-		t.Fatalf("grafana-dashboard.json must have non-empty title and panels")
+	if dashDoc.Title == "" || len(dashDoc.Panels) < 6 {
+		t.Fatalf("grafana-dashboard.json must have non-empty title and >= 6 panels, got %d", len(dashDoc.Panels))
+	}
+	dashStr := string(dashRaw)
+	for _, want := range []string{"apislice_operator_active_slices", "apislice_operator_quota_rejections_total"} {
+		if !strings.Contains(dashStr, want) {
+			t.Fatalf("grafana-dashboard.json missing metric %q", want)
+		}
+	}
+}
+
+func TestRenderReleasePackagesScript(t *testing.T) {
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(repoRoot, "scripts", "render_release_packages.py")
+	tmpDir := t.TempDir()
+
+	digests := map[string]string{
+		"linux-amd64":  strings.Repeat("a", 64),
+		"linux-arm64":  strings.Repeat("b", 64),
+		"darwin-amd64": strings.Repeat("c", 64),
+		"darwin-arm64": strings.Repeat("d", 64),
+	}
+	var checksums bytes.Buffer
+	for plat, d := range digests {
+		checksums.WriteString(d + "  apislice-v0.2.0-" + plat + ".tar.gz\n")
+	}
+	sumFile := filepath.Join(tmpDir, "checksums.txt")
+	if err := os.WriteFile(sumFile, checksums.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(tmpDir, "out")
+	cmd := exec.CommandContext(context.Background(), pyBin, scriptPath, "v0.2.0", "0.2.0", sumFile, outDir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("render_release_packages.py failed: %v\n%s", err, string(out))
+	}
+
+	krewBytes, err := os.ReadFile(filepath.Join(outDir, "apislice.krew.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var krewDoc map[string]any
+	if err := yaml.Unmarshal(krewBytes, &krewDoc); err != nil {
+		t.Fatalf("rendered Krew manifest is invalid YAML: %v", err)
+	}
+	brewBytes, err := os.ReadFile(filepath.Join(outDir, "apislice.rb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	krewStr, brewStr := string(krewBytes), string(brewBytes)
+	const placeholder = "<REPLACE_WITH_SHA256_FROM_RELEASE_CHECKSUMS_TXT>"
+	if strings.Contains(krewStr, placeholder) || strings.Contains(brewStr, placeholder) {
+		t.Fatalf("rendered release manifests still contain placeholder %s", placeholder)
+	}
+	for plat, d := range digests {
+		if !strings.Contains(krewStr, d) {
+			t.Fatalf("rendered Krew manifest missing sha256 for %s", plat)
+		}
+		if !strings.Contains(brewStr, d) {
+			t.Fatalf("rendered Homebrew formula missing sha256 for %s", plat)
+		}
+	}
+
+	// Negative case: missing platform checksum must exit non-zero.
+	badSumFile := filepath.Join(tmpDir, "checksums-missing.txt")
+	if err := os.WriteFile(badSumFile, []byte(strings.Repeat("a", 64)+"  apislice-v0.2.0-linux-amd64.tar.gz\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badCmd := exec.CommandContext(context.Background(), pyBin, scriptPath, "v0.2.0", "0.2.0", badSumFile, filepath.Join(tmpDir, "bad-out"))
+	if badOut, badErr := badCmd.CombinedOutput(); badErr == nil {
+		t.Fatalf("expected render_release_packages.py to fail on missing platform checksums, output:\n%s", string(badOut))
 	}
 }

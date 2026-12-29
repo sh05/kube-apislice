@@ -146,9 +146,13 @@ jobs:
       mode: auto
       base-ref: origin/main
       ttl: 24h
-      # Optional: submit PreviewSlice CR to apislice-operator and use cert-manager
+      # Optional: pin release binary, submit PreviewSlice CR, enable cert-manager / PSA / NetworkPolicy
+      # apislice-version: v0.1.0
       # use-operator: true
       # cert-issuer: ClusterIssuer/staging-ca
+      # enforce-psa-restricted: true
+      # network-policy: true
+      # include-events: true
     secrets:
       KUBECONFIG_B64: ${{ secrets.STAGING_KUBECONFIG_B64 }}
 

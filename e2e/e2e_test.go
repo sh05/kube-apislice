@@ -1127,6 +1127,7 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		`apislice_operator_reconcile_total{result="guardrail_rejected"}`,
 		`apislice_operator_slice_phase{mode="shard",phase="Ready",preview_id="pr-op"} 1`,
 		`apislice_operator_cert_expiry_timestamp_seconds{preview_id="pr-op"} `,
+		`apislice_operator_active_slices`,
 	} {
 		if !strings.Contains(metricsOut, want) {
 			t.Fatalf("live operator /metrics missing %q", want)
@@ -1189,6 +1190,21 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	}
 	assertCRDUnchanged(t, ctx, clients, mainWorkloadCRD, origWorkloadRV, origWorkloadSpec)
 	assertCRDUnchanged(t, ctx, clients, mainRouteCRD, origRouteRV, origRouteSpec)
+
+	// Proof #9: Helm chart rendered manifests pass live API-server SSA OpenAPI & VAP CEL dry-run validation.
+	if helmBin, err := exec.LookPath("helm"); err == nil {
+		rendered := runCmdOutput(t, repoRoot, helmBin, "template", "kube-apislice", filepath.Join(repoRoot, "charts", "kube-apislice"),
+			"--set", "createNamespace=false",
+			"--set", "operator.maxActiveSlices=10",
+			"--set", "operator.podDisruptionBudget.enabled=true",
+			"--set", "operator.networkPolicy.enabled=true")
+		tmpFile := filepath.Join(t.TempDir(), "helm-rendered.yaml")
+		if err := os.WriteFile(tmpFile, []byte(rendered), 0o600); err != nil {
+			t.Fatalf("write helm-rendered.yaml: %v", err)
+		}
+		runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+			"apply", "--server-side", "--dry-run=server", "--force-conflicts", "-f", tmpFile)
+	}
 }
 
 func waitPreviewSlicePhase(t *testing.T, ctx context.Context, clients *kube.Clients, gvr schema.GroupVersionResource, name, wantPhase string, timeout time.Duration) *unstructured.Unstructured {
