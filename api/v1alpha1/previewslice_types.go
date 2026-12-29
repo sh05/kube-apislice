@@ -35,6 +35,22 @@ type PreviewSliceAllowedResource struct {
 	Resources []string `json:"resources"`
 }
 
+// PreviewSliceAPIProxy configures the optional apislice-apiproxy native sidecar.
+type PreviewSliceAPIProxy struct {
+	Enabled bool `json:"enabled,omitempty"`
+
+	// Image optionally overrides the operator's default --proxy-image.
+	Image string `json:"image,omitempty"`
+
+	// Port sets the loopback HTTPS port (defaults to 16443; health port uses port+1).
+	// +kubebuilder:validation:Minimum=1024
+	// +kubebuilder:validation:Maximum=65534
+	Port int32 `json:"port,omitempty"`
+
+	// RewriteNamespaces rewrites POST /api/v1/namespaces to prepend as-<id>- and attach routing labels.
+	RewriteNamespaces bool `json:"rewriteNamespaces,omitempty"`
+}
+
 // PreviewSliceCertIssuerRef optionally delegates webhook TLS issuance to cert-manager.
 type PreviewSliceCertIssuerRef struct {
 	// Name is the cert-manager ClusterIssuer name.
@@ -113,6 +129,9 @@ type PreviewSliceSpec struct {
 
 	// NetworkPolicy synthesizes a least-privilege NetworkPolicy isolating the slice system controller pod.
 	NetworkPolicy bool `json:"networkPolicy,omitempty"`
+
+	// APIProxy configures optional apislice-apiproxy native sidecar injection.
+	APIProxy *PreviewSliceAPIProxy `json:"apiProxy,omitempty"`
 }
 
 // PreviewSliceStatus defines the observed state of PreviewSlice.

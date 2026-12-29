@@ -16,6 +16,7 @@ operator:
   maxActiveSlices: 0
   maxConcurrentReconciles: 4
   allowedExtraResources: []
+  proxyImage: ghcr.io/sh05/kube-apislice:latest
   podAnnotations: {}
   extraEnv: []
   nodeSelector: {}

@@ -545,3 +545,141 @@ func TestBuildBundleWebhooklessVanillaOperatorPreservesDefaults(t *testing.T) {
 		t.Fatalf("demo label %s must not be hardcoded on vanilla namespace", config.LabelWorkloadNamespace)
 	}
 }
+
+func TestBuildBundleAPIProxySidecarAndInjectMain(t *testing.T) {
+	sourceDir := filepath.Join("..", "..", "examples", "app-operator")
+	target, err := config.LoadTargetConfig(sourceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsBundle, err := certs.GenerateWebhookTLS(config.WebhookServiceName, config.SystemNamespace("pr-px"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyTLS, err := certs.GenerateLocalhostTLSWithTTL(config.SystemNamespace("pr-px"), 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Shard mode injects native sidecar + Secret + ConfigMap + loopback env vars.
+	bundle, err := BuildBundle(BuildOptions{
+		PreviewID:            "pr-px",
+		Mode:                 config.ModeShard,
+		OutputDir:            sourceDir,
+		Target:               target,
+		Image:                "example.local/app-operator:pr-px",
+		TLS:                  tlsBundle,
+		ProxyTLS:             proxyTLS,
+		APIProxyEnabled:      true,
+		APIProxyImage:        "example.local/apislice:e2e",
+		APIProxyPort:         16443,
+		NetworkPolicyEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildBundle apiProxy shard: %v", err)
+	}
+	if bundle.ProxyTLSSecret == nil || bundle.ProxyCAConfigMap == nil {
+		t.Fatal("expected ProxyTLSSecret and ProxyCAConfigMap created")
+	}
+	podSpec := bundle.Deployment.Spec.Template.Spec
+	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
+		t.Fatal("expected automountServiceAccountToken=false")
+	}
+	if len(podSpec.InitContainers) != 1 || podSpec.InitContainers[0].Name != config.ProxySidecarName {
+		t.Fatalf("expected apislice-apiproxy native sidecar, got %+v", podSpec.InitContainers)
+	}
+	if podSpec.InitContainers[0].RestartPolicy == nil || *podSpec.InitContainers[0].RestartPolicy != corev1.ContainerRestartPolicyAlways {
+		t.Fatalf("expected restartPolicy=Always on sidecar")
+	}
+	envMap := map[string]string{}
+	for _, e := range podSpec.Containers[0].Env {
+		envMap[e.Name] = e.Value
+	}
+	if envMap["KUBERNETES_SERVICE_HOST"] != "127.0.0.1" || envMap["KUBERNETES_SERVICE_PORT"] != "16443" {
+		t.Fatalf("expected loopback KUBERNETES_SERVICE_* on manager, got %+v", envMap)
+	}
+
+	// Re-normalizing via BuildPreviewSliceSubmission -> BuildBundleFromManifestDocs must remain idempotent.
+	rec := &state.PreviewRecord{PreviewID: "pr-px", CRDs: state.NewCRDRecords(target, bundle.TargetGroup)}
+	cm, ps, err := BuildPreviewSliceSubmission(bundle, rec, target, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("BuildPreviewSliceSubmission: %v", err)
+	}
+	if ps.Spec.APIProxy == nil || !ps.Spec.APIProxy.Enabled {
+		t.Fatalf("expected apiProxy propagated to PreviewSlice.Spec, got %+v", ps.Spec.APIProxy)
+	}
+	docs, err := DecodeBundleConfigMap(cm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := BuildBundleFromManifestDocs(BuildOptions{
+		PreviewID:       "pr-px",
+		Mode:            config.ModeShard,
+		Target:          target,
+		Image:           "example.local/app-operator:pr-px",
+		TLS:             tlsBundle,
+		ProxyTLS:        proxyTLS,
+		APIProxyEnabled: true,
+		APIProxyImage:   "example.local/apislice:e2e",
+		APIProxyPort:    16443,
+	}, docs)
+	if err != nil {
+		t.Fatalf("BuildBundleFromManifestDocs idempotency: %v", err)
+	}
+	if len(rebuilt.Deployment.Spec.Template.Spec.InitContainers) != 1 {
+		t.Fatalf("expected exactly 1 sidecar after re-normalization, got %d", len(rebuilt.Deployment.Spec.Template.Spec.InitContainers))
+	}
+
+	// Group mode without rewriteNamespaces must NOT inject sidecar.
+	groupNoProxy, err := BuildBundle(BuildOptions{
+		PreviewID:       "pr-pxg",
+		Mode:            config.ModeGroup,
+		OutputDir:       sourceDir,
+		Target:          target,
+		Image:           "example.local/app-operator:pr-pxg",
+		TLS:             tlsBundle,
+		APIProxyEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildBundle group apiProxy no-rewrite: %v", err)
+	}
+	if groupNoProxy.ProxyTLSSecret != nil || len(groupNoProxy.Deployment.Spec.Template.Spec.InitContainers) != 0 {
+		t.Fatalf("expected zero proxy overhead in group mode without rewriteNamespaces")
+	}
+
+	// InjectMainProxyYAML injects main-mode sidecar + Secret + ConfigMap + webhook objectSelector exclusion.
+	mainIn := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vanilla-operator
+  namespace: vanilla-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: manager
+          image: example.local/vanilla:main
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: vanilla-validating
+webhooks:
+  - name: vwidget.kb.io
+`
+	injected, err := InjectMainProxyYAML([]byte(mainIn), MainProxyInjectOptions{
+		Namespace:  "vanilla-system",
+		Group:      "widgets.example.io",
+		ProxyImage: "example.local/apislice:e2e",
+		ProxyPort:  16443,
+	})
+	if err != nil {
+		t.Fatalf("InjectMainProxyYAML: %v", err)
+	}
+	outStr := string(injected)
+	for _, want := range []string{"name: apislice-apiproxy-tls", "name: apislice-proxy-ca", "--mode=main", "--group=widgets.example.io", "KUBERNETES_SERVICE_HOST", "DoesNotExist", config.LabelPreviewID} {
+		if !strings.Contains(outStr, want) {
+			t.Fatalf("InjectMainProxyYAML output missing %q:\n%s", want, outStr)
+		}
+	}
+}

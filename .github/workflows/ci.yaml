@@ -49,7 +49,8 @@ jobs:
       - name: Run go vet
         run: |
           go vet ./api/... ./internal/... ./cmd/...
-          cd examples/app-operator && go vet ./...
+          (cd examples/app-operator && go vet ./...)
+          (cd examples/vanilla-operator && go vet ./...)
 
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0

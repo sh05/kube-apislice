@@ -60,6 +60,7 @@ type PreviewSliceReconciler struct {
 	MaxActiveSlices         int
 	MaxConcurrentReconciles int
 	AllowedExtraResources   []config.AllowedResourceRule
+	DefaultProxyImage       string
 	Now                     func() time.Time
 	Recorder                events.EventRecorder
 }
@@ -106,6 +107,7 @@ func computeBundleDigest(
 	ps *platformv1alpha1.PreviewSlice,
 	docs map[string][]byte,
 	tlsBundle *certs.Bundle,
+	proxyTLS *certs.Bundle,
 	certIssuer *config.CertIssuerRef,
 	certTTL time.Duration,
 ) string {
@@ -134,6 +136,11 @@ func computeBundleDigest(
 		_, _ = h.Write([]byte(certIssuer.String()))
 		_, _ = h.Write([]byte("|"))
 		_, _ = h.Write([]byte(certTTL.String()))
+	}
+	if proxyTLS != nil {
+		proxySum := sha256.Sum256(proxyTLS.ServerCert)
+		_, _ = h.Write([]byte("proxy-tls:"))
+		_, _ = h.Write(proxySum[:])
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
@@ -285,17 +292,50 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
+	var (
+		proxyTLS          *certs.Bundle
+		proxyImage        string
+		proxyPort         int32
+		proxyRewriteNS    bool
+		apiProxyRequested bool
+	)
+	if ps.Spec.APIProxy != nil && ps.Spec.APIProxy.Enabled && (mode == config.ModeShard || ps.Spec.APIProxy.RewriteNamespaces) {
+		apiProxyRequested = true
+		proxyRewriteNS = ps.Spec.APIProxy.RewriteNamespaces
+		proxyPort = ps.Spec.APIProxy.Port
+		if proxyPort <= 0 {
+			proxyPort = config.DefaultProxyPort
+		}
+		proxyImage = strings.TrimSpace(ps.Spec.APIProxy.Image)
+		if proxyImage == "" {
+			proxyImage = strings.TrimSpace(r.DefaultProxyImage)
+		}
+		if proxyImage == "" {
+			proxyImage = config.DefaultProxyImage
+		}
+		var err error
+		proxyTLS, err = r.loadOrGenerateProxyTLS(ctx, systemNS, certTTL)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	bundle, err := manifest.BuildBundleFromManifestDocs(manifest.BuildOptions{
-		PreviewID:            ps.Spec.PreviewID,
-		Mode:                 mode,
-		Target:               target,
-		Image:                ps.Spec.Image,
-		TLS:                  tlsBundle,
-		CertIssuer:           certIssuerRef,
-		CertTTL:              certTTL,
-		TenantNamespaces:     ps.Spec.TenantNamespaces,
-		EnforcePSARestricted: ps.Spec.EnforcePSARestricted,
-		NetworkPolicyEnabled: ps.Spec.NetworkPolicy,
+		PreviewID:                 ps.Spec.PreviewID,
+		Mode:                      mode,
+		Target:                    target,
+		Image:                     ps.Spec.Image,
+		TLS:                       tlsBundle,
+		ProxyTLS:                  proxyTLS,
+		CertIssuer:                certIssuerRef,
+		CertTTL:                   certTTL,
+		TenantNamespaces:          ps.Spec.TenantNamespaces,
+		EnforcePSARestricted:      ps.Spec.EnforcePSARestricted,
+		NetworkPolicyEnabled:      ps.Spec.NetworkPolicy,
+		APIProxyEnabled:           apiProxyRequested,
+		APIProxyImage:             proxyImage,
+		APIProxyPort:              proxyPort,
+		APIProxyRewriteNamespaces: proxyRewriteNS,
 	}, docs)
 	if err != nil {
 		return r.markFailed(ctx, &ps, "BundleBuildFailed", err.Error())
@@ -320,6 +360,7 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		CertManagerEnabled:    certIssuerRef != nil,
 		EnforcePSARestricted:  ps.Spec.EnforcePSARestricted,
 		NetworkPolicyEnabled:  ps.Spec.NetworkPolicy,
+		APIProxyEnabled:       apiProxyRequested,
 		ExtraAllowedResources: target.ExtraAllowedResources,
 	}); err != nil {
 		recordGuardrailRejection()
@@ -344,7 +385,7 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
-	digest := computeBundleDigest(&ps, docs, digestTLS, certIssuerRef, certTTL)
+	digest := computeBundleDigest(&ps, docs, digestTLS, proxyTLS, certIssuerRef, certTTL)
 	crdRecords := state.NewCRDRecords(target, targetGroup)
 	var crdNames []string
 	for _, c := range bundle.CRDs {
@@ -360,6 +401,12 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		owned.TLSCertificate = ""
 	} else if certIssuerRef != nil {
 		owned.TLSCertificate = opCfg.WebhookTLSSecretName
+	}
+	if bundle.ProxyTLSSecret != nil {
+		owned.ProxyTLSSecret = bundle.ProxyTLSSecret.Name
+	}
+	if bundle.ProxyCAConfigMap != nil {
+		owned.ProxyCAConfigMap = bundle.ProxyCAConfigMap.Name
 	}
 	if bundle.NetworkPolicy != nil {
 		owned.NetworkPolicy = config.SystemNetworkPolicyName
@@ -614,6 +661,35 @@ func (r *PreviewSliceReconciler) loadOrGenerateTLS(ctx context.Context, systemNS
 		next.CABundle = certs.MergeCABundles(prevCA, next.CABundle)
 	}
 	return next, nil
+}
+
+func (r *PreviewSliceReconciler) loadOrGenerateProxyTLS(ctx context.Context, systemNS string, certTTL time.Duration) (*certs.Bundle, error) {
+	sec, err := r.KubeClients.Kube.CoreV1().Secrets(systemNS).Get(ctx, config.ProxyTLSSecretName, metav1.GetOptions{})
+	if err == nil {
+		ca := sec.Data["ca.crt"]
+		crt := sec.Data["tls.crt"]
+		key := sec.Data["tls.key"]
+		if len(ca) > 0 && len(crt) > 0 && len(key) > 0 {
+			if notAfter, parseErr := certs.ParseLeafNotAfter(crt); parseErr == nil {
+				remaining := notAfter.Sub(r.now())
+				minRemaining := certTTL / 5
+				if minRemaining > time.Hour {
+					minRemaining = time.Hour
+				}
+				if remaining > minRemaining {
+					return &certs.Bundle{
+						CABundle:   ca,
+						ServerCert: crt,
+						ServerKey:  key,
+						NotAfter:   notAfter,
+					}, nil
+				}
+			}
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+	return certs.GenerateLocalhostTLSWithTTL(systemNS, certTTL)
 }
 
 func (r *PreviewSliceReconciler) countLiveCRs(ctx context.Context, rec *state.PreviewRecord) int {

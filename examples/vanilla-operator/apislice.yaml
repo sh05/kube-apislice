@@ -1,0 +1,30 @@
+apiVersion: apislice.sh05.dev/v1alpha1
+kind: SliceConfig
+name: vanilla-operator
+defaultMode: group
+baseGroup: widgets.example.io
+crds:
+  - kind: Widget
+    plural: widgets
+    versions:
+      - v1alpha1
+    storageVersion: v1alpha1
+    probeSpec:
+      message: hello-probe
+      replicas: 1
+operator:
+  serviceAccountName: vanilla-operator
+  deploymentName: vanilla-operator
+  healthPort: 8081
+apiProxy:
+  enabled: true
+controllerGen:
+  apiPaths: ./api/...
+  internalPaths: ./internal/...
+  rbacRoleName: manager-role
+goReferenceFiles:
+  - api/...
+  - internal/...
+  - cmd/...
+manifestDirs:
+  - config

@@ -56,6 +56,28 @@ spec:
             description: PreviewSliceSpec defines the desired state of a PreviewSlice
               managed by apislice-operator.
             properties:
+              apiProxy:
+                description: APIProxy configures optional apislice-apiproxy native
+                  sidecar injection.
+                properties:
+                  enabled:
+                    type: boolean
+                  image:
+                    description: Image optionally overrides the operator's default
+                      --proxy-image.
+                    type: string
+                  port:
+                    description: Port sets the loopback HTTPS port (defaults to 16443;
+                      health port uses port+1).
+                    format: int32
+                    maximum: 65534
+                    minimum: 1024
+                    type: integer
+                  rewriteNamespaces:
+                    description: RewriteNamespaces rewrites POST /api/v1/namespaces
+                      to prepend as-<id>- and attach routing labels.
+                    type: boolean
+                type: object
               baseGroup:
                 description: BaseGroup is the operator's original API group.
                 minLength: 1

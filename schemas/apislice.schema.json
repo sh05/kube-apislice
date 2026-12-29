@@ -202,6 +202,32 @@
         }
       }
     },
+    "apiProxy": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional apislice-apiproxy native sidecar settings for zero-production-code-change label sharding and namespace prefixing.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Inject apislice-apiproxy sidecar in shard mode (or in group mode when rewriteNamespaces is true)."
+        },
+        "image": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Container image providing `apislice apiproxy` (defaults to ghcr.io/sh05/kube-apislice:latest or APISLICE_PROXY_IMAGE)."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65534,
+          "description": "Loopback HTTPS port for apiproxy (default 16443; health port uses port+1)."
+        },
+        "rewriteNamespaces": {
+          "type": "boolean",
+          "description": "Prefix dynamically created Namespace objects with as-<id>- and attach preview-id/created-by labels."
+        }
+      }
+    },
     "extraAllowedResources": {
       "type": "array",
       "description": "Extra non-forbidden RBAC resources permitted for this operator. Cannot override forbidden groups, baseGroup in group mode, secrets, or '*'.",

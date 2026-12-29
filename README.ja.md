@@ -14,7 +14,7 @@ CLI コマンド名は短く扱える **`apislice`** を使用します（リポ
 `kube-apislice` は、**マルチテナント Kubernetes プラットフォームにおける CRD 変更を伴う Controller PR** を、共有ステージングクラスタを複製せずに **API 依存の境界だけ切り出して（slice して）** 並行 E2E 検証するための CLI / リファレンス実装です。
 
 - **本番と同じマルチテナント構成を維持**: Control Plane 用の **System Namespace** と複数のユーザー向け **Tenant Namespace** を分離したまま検証できます。
-- **Controller が動的に作成・削除するランタイム Namespace に対応**: CR を起点に `Namespace`（＋ `ResourceQuota` / `Deployment` / `Service`）を作成するタイプのプラットフォーム Operator でも、4 種の `ValidatingAdmissionPolicy`（VAP）による prefix フェンシングおよび GC 保護のもと安全に並行稼働できます。
+- **Controller が動的に作成・削除するランタイム Namespace に対応**: CR を起点に `Namespace`（＋ `ResourceQuota` / `Deployment` / `Service`）を作成するタイプのプラットフォーム Operator でも、5 種の `ValidatingAdmissionPolicy`（VAP）による prefix フェンシング・`PreviewRecord` 保護および GC 保護のもと安全に並行稼働できます。
 - **複製不要な共有ステージング周辺と直結**: 実ステージング上で稼働している `ValidatingAdmissionPolicy` や共有 Controller（例: `staging-policy-controller`）をそのまま通過させ、何が実環境同等に検証できたか・何が対象外かを明示します。
 - **KEP-3659 ApplySet 準拠の更新・自動 prune・2 段階削除**: スライス単位で所有・更新・不要メンバーの自動削除・finalizer 完了待ち付き撤去までを管理します。
 
@@ -178,7 +178,8 @@ flowchart LR
 | [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Contributor Covenant v2.1 行動規範 |
 | [`SECURITY.md`](SECURITY.md) | OSS 向けセキュリティポリシー（Private Vulnerability Reporting・サポート範囲・リリース検証手順） |
 | [`examples/app-operator/`](examples/app-operator/) | 固定検証ターゲット（CRD 2 種: `AppWorkload` / `AppRoute`、Webhook 2 種、Kustomize overlay `config/apislice`、`apislice.yaml`） |
-| [`e2e/e2e_test.go`](e2e/e2e_test.go) | 分離 `kind` クラスタ上で Proof #1〜#9（複数 CRD・Kustomize・ApplySet prune・VAP impersonation・自動 sharding・conversion webhook & 削除時 backend 維持・GC CronJob & Markdown・`PreviewSlice` CRD & `apislice-operator`・Helm Chart 実 API Server SSA dry-run 検証）を自動検証する E2E テスト |
+| [`examples/vanilla-operator/`](examples/vanilla-operator/) | **プロダクション Go コード変更ゼロ** の標準 Kubebuilder 風 Operator（`Widget` CRD・Webhook なし・`apislice apiproxy` 連携検証用） |
+| [`e2e/e2e_test.go`](e2e/e2e_test.go) | 分離 `kind` クラスタ上で Proof #1〜#10（複数 CRD・Kustomize・ApplySet prune・VAP impersonation・自動 sharding・conversion webhook & 削除時 backend 維持・GC CronJob & Markdown・`PreviewSlice` CRD & `apislice-operator`・Helm Chart 実 API Server SSA dry-run 検証・`vanilla-operator` の `group`/`shard` 両モード無改造動作）を自動検証する E2E テスト |
 | [`e2e/fixtures/`](e2e/fixtures/) | `demo-app`（最小 HTTP サーバ）および `pr-a.patch` / `pr-b.patch` / `pr-shard.patch` / `pr-conv.patch` |
 
 ---
@@ -430,8 +431,14 @@ Phase 1 で **`apislice.yaml` 契約** を導入し、単一 CRD 固定から「
 - **Proof #8（`PreviewSlice` CRD & `apislice-operator`）**:
   - `deploy/operator/`（CRD・`manager.yaml`・`ci-submitter-rbac.yaml`）を展開し、`apislice render --emit-cr` で生成した `BundleConfigMap` ＋ `PreviewSlice` CR を低権限 `system:serviceaccount:apislice-system:apislice-ci-submitter` の impersonation で投入
   - 低権限 SA による直接の Namespace / CRD 作成が `Forbidden` で拒否されること、正当な `pr-op` が `Ready`（`certExpiresAt` 設定・`systemNamespace: as-pr-op-system`）に遷移することを確認
-  - `ClusterRole` に `secrets` 権限を混入させた `pr-evil` がインクラスタのゼロトラスト guardrail 再検証で `Phase=Failed`（`secrets` 言及）となり `as-pr-evil-system` が一切作成されないことを確認
+  - `ClusterRole` に `secrets` 権限を混入させた `pr-evil` がインクラスタのゼロトラスト guardrail 再検証で `Phase=Failed`（`secrets` 言及）となり `as-pr-evil-system` が一切作成されないこと、および `apislice-state-guard` による `PreviewRecord` 改ざん拒否を確認
   - `op-stuck`（`hold-finalizer=true`）が存在する状態で `pr-op` を削除すると `Phase=DeleteStalled` で `as-pr-op-system` が維持され、アノテーション解除後は追加の `delete` コマンドなしで `apislice-operator` が自動リキューし `PreviewSlice`・`BundleConfigMap`・全 Namespace を完全撤去することを確認
+- **Proof #9（Helm Chart 実 API Server SSA dry-run 検証）**:
+  - `helm template` 出力を分離 `kind` クラスタへ Server-Side Apply dry-run し、OpenAPI スキーマおよび全 5 種 VAP の CEL 式が通ることを確認
+- **Proof #10（`examples/vanilla-operator` 無改造での `group` / `shard` 両モード動作証明）**:
+  - `examples/vanilla-operator/**/*.go` に `apislice` 参照が一切ないことを検証したうえで、`apislice inject-proxy` を staging `main` に適用
+  - **Proof #10a（`--mode=group`）**: サイドカー注入ゼロ（オーバーヘッドゼロ）のまま `pr-van-g.widgets.example.io` CRD と `ConfigMap/widget-grp-w` が正常に Reconcile・撤去されることを確認
+  - **Proof #10b（`--mode=shard` + `apislice-apiproxy`）**: PSA `restricted` ネイティブサイドカー経由で `pr-van-s` のみが `preview-id=pr-van-s` 付き `Widget` を処理し、`main` が `team-alpha` 内の同ラベル CR を無視しつつ無ラベル CR を通常処理できること、および `delete` 後に共有 CRD と `main` CR が無傷であることを確認
 
 ---
 
@@ -484,6 +491,8 @@ make kind-down
 | `apislice logs` | `--id`（必須）, `--tail`（`100`）, `--since`, `--previous`, `--follow`, `--kubeconfig`, `--context` | `as-<id>-system` 配下のスライス Controller Pod ログを取得・追従（カスタム `operator.deploymentName` 対応） |
 | `apislice doctor` | `--source`（`examples/app-operator`）, `--controller-gen`, `--cert-issuer`, `--kubeconfig`（省略時はオフライン検査のみ）, `--context`, `--json`, `--markdown` | ローカルツール・`apislice.yaml` 契約・（クラスタ指定時は）`apislice-system` / 4 種 VAP / `PreviewSlice` CRD・Operator・`cert-manager`（CRD / Issuer Ready）健全性を一括診断 |
 | `apislice init` | `--source`（`.`）, `--out`（`-` で標準出力）, `--name`, `--force` | 既存の Kubebuilder / Operator SDK リポジトリから `apislice.yaml` を自動生成 |
+| `apislice apiproxy` | `--listen`（`127.0.0.1:16443`）, `--health-addr`, `--mode`（`shard`\|`main`\|`group`）, `--group`, `--preview-id`, `--managed-namespace-prefix`, `--rewrite-namespaces`, `--tls-cert`, `--tls-key` | プロダクションコード変更ゼロで `labelSelector` 注入・ストリーミング `watch`・単体 `GET` 404 分離・任意 Namespace プレフィックス変換を行うループバックリバースプロキシネイティブサイドカー |
+| `apislice inject-proxy` | `--input`（必須）, `--output`, `--namespace`, `--group`（必須）, `--proxy-image`, `--proxy-port`（`16443`）, `--cert-ttl` | staging 用 `main` Deployment へ `apiproxy --mode=main` サイドカー・localhost TLS Secret / CA ConfigMap および Webhook `objectSelector` 除外をオフライン注入 |
 | `apislice completion` | `<bash\|zsh\|fish>` | シェル補完スクリプトを生成 |
 | `apislice version` | `--json` | ビルド時の `version` / `commit` / `date` / `goVersion` を表示（`-v` / `--version` 対応、`apislice-operator` は `-version`・`-leader-elect` 対応） |
 

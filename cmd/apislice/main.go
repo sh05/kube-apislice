@@ -6,9 +6,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,6 +24,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	platformv1alpha1 "github.com/sh05/kube-apislice/api/v1alpha1"
+	"github.com/sh05/kube-apislice/internal/apiproxy"
 	"github.com/sh05/kube-apislice/internal/build"
 	"github.com/sh05/kube-apislice/internal/certs"
 	"github.com/sh05/kube-apislice/internal/config"
@@ -67,6 +71,10 @@ func main() {
 		err = cmdDoctor(ctx, os.Args[2:])
 	case "init":
 		err = cmdInit(os.Args[2:])
+	case "apiproxy":
+		err = cmdAPIProxy(ctx, os.Args[2:])
+	case "inject-proxy":
+		err = cmdInjectProxy(os.Args[2:])
 	case "completion":
 		err = cmdCompletion(os.Args[2:])
 	case "version", "-v", "--version":
@@ -98,10 +106,12 @@ commands:
   gc      Reclaim expired or DeleteStalled slices via ordered two-phase teardown
   extend  Extend an active slice's TTL (syncs PreviewSlice.spec.ttl if present)
   logs    Stream logs from a slice's controller pod(s) in its system namespace
-  doctor     Verify local prerequisites and (with --kubeconfig) cluster readiness
-  init       Scaffold apislice.yaml from an existing Kubebuilder / Operator SDK repo
-  completion Generate shell completion script (bash, zsh, or fish)
-  version    Print build version, commit, date, and Go runtime version`)
+  doctor       Verify local prerequisites and (with --kubeconfig) cluster readiness
+  init         Scaffold apislice.yaml from an existing Kubebuilder / Operator SDK repo
+  apiproxy     Run the loopback Kubernetes API label-sharding/namespace-prefixing reverse proxy sidecar
+  inject-proxy Inject apiproxy (--mode=main) and webhook objectSelector exclusion into staging manifests
+  completion   Generate shell completion script (bash, zsh, or fish)
+  version      Print build version, commit, date, and Go runtime version`)
 }
 
 type preparedSlice struct {
@@ -148,8 +158,12 @@ type prepareOptions struct {
 	TTL                  string
 	CertTTL              time.Duration
 	CertIssuer           *config.CertIssuerRef
-	EnforcePSARestricted bool
-	NetworkPolicy        bool
+	EnforcePSARestricted      bool
+	NetworkPolicy             bool
+	APIProxyEnabled           *bool
+	APIProxyImage             string
+	APIProxyPort              int32
+	APIProxyRewriteNamespaces *bool
 }
 
 func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, error) {
@@ -237,18 +251,59 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	enforcePSA := opts.EnforcePSARestricted || target.EnforcePSARestricted()
 	networkPolicy := opts.NetworkPolicy || target.NetworkPolicyEnabled()
 
+	apiProxyEff := target.EffectiveAPIProxy()
+	apiProxyEnabled := apiProxyEff.Enabled
+	if opts.APIProxyEnabled != nil {
+		apiProxyEnabled = *opts.APIProxyEnabled
+	}
+	apiProxyRewriteNS := apiProxyEff.RewriteNamespaces
+	if opts.APIProxyRewriteNamespaces != nil {
+		apiProxyRewriteNS = *opts.APIProxyRewriteNamespaces
+	}
+	apiProxyImage := apiProxyEff.Image
+	if strings.TrimSpace(opts.APIProxyImage) != "" {
+		apiProxyImage = strings.TrimSpace(opts.APIProxyImage)
+	}
+	apiProxyPort := apiProxyEff.Port
+	if opts.APIProxyPort > 0 {
+		apiProxyPort = opts.APIProxyPort
+	}
+	if err := config.ValidateAPIProxyConfig(&config.APIProxyConfig{
+		Enabled:           apiProxyEnabled,
+		Image:             apiProxyImage,
+		Port:              apiProxyPort,
+		RewriteNamespaces: apiProxyRewriteNS,
+	}); err != nil {
+		return nil, fmt.Errorf("invalid apiProxy config: %w", err)
+	}
+
+	injectProxy := apiProxyEnabled && (mode == config.ModeShard || apiProxyRewriteNS)
+	var proxyTLS *certs.Bundle
+	if injectProxy {
+		var err error
+		proxyTLS, err = certs.GenerateLocalhostTLSWithTTL(systemNS, certTTL)
+		if err != nil {
+			return nil, fmt.Errorf("generate apiproxy localhost TLS: %w", err)
+		}
+	}
+
 	bundle, err := manifest.BuildBundleContext(ctx, manifest.BuildOptions{
-		PreviewID:            opts.ID,
-		Mode:                 mode,
-		OutputDir:            bundleInputDir,
-		Target:               target,
-		Image:                opts.Image,
-		TLS:                  tlsBundle,
-		CertIssuer:           opts.CertIssuer,
-		CertTTL:              certTTL,
-		TenantNamespaces:     opts.Tenants,
-		EnforcePSARestricted: enforcePSA,
-		NetworkPolicyEnabled: networkPolicy,
+		PreviewID:                 opts.ID,
+		Mode:                      mode,
+		OutputDir:                 bundleInputDir,
+		Target:                    target,
+		Image:                     opts.Image,
+		TLS:                       tlsBundle,
+		ProxyTLS:                  proxyTLS,
+		CertIssuer:                opts.CertIssuer,
+		CertTTL:                   certTTL,
+		TenantNamespaces:          opts.Tenants,
+		EnforcePSARestricted:      enforcePSA,
+		NetworkPolicyEnabled:      networkPolicy,
+		APIProxyEnabled:           injectProxy,
+		APIProxyImage:             apiProxyImage,
+		APIProxyPort:              apiProxyPort,
+		APIProxyRewriteNamespaces: apiProxyRewriteNS,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build bundle: %w", err)
@@ -267,6 +322,7 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		CertManagerEnabled:    opts.CertIssuer != nil,
 		EnforcePSARestricted:  enforcePSA,
 		NetworkPolicyEnabled:  networkPolicy,
+		APIProxyEnabled:       injectProxy,
 		ExtraAllowedResources: target.ExtraAllowedResources,
 	}); err != nil {
 		return nil, err
@@ -306,6 +362,12 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	}
 	if bundle.NetworkPolicy != nil {
 		owned.NetworkPolicy = config.SystemNetworkPolicyName
+	}
+	if bundle.ProxyTLSSecret != nil {
+		owned.ProxyTLSSecret = bundle.ProxyTLSSecret.Name
+	}
+	if bundle.ProxyCAConfigMap != nil {
+		owned.ProxyCAConfigMap = bundle.ProxyCAConfigMap.Name
 	}
 
 	rec := &state.PreviewRecord{
@@ -361,6 +423,10 @@ func cmdRender(ctx context.Context, args []string) error {
 	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager ClusterIssuer (e.g. ClusterIssuer/my-ca or my-ca); omits self-signed TLS Secret")
 	enforcePSA := fs.Bool("enforce-psa-restricted", false, "Attach pod-security.kubernetes.io/{enforce,warn,audit}=restricted labels to slice namespaces")
 	networkPolicy := fs.Bool("network-policy", false, "Synthesize apislice-system-isolation NetworkPolicy in as-<id>-system")
+	apiProxyFlag := fs.Bool("api-proxy", false, "Inject apislice-apiproxy native sidecar in shard mode (or group mode with --proxy-rewrite-namespaces)")
+	proxyImage := fs.String("proxy-image", "", "Override container image providing `apislice apiproxy` sidecar")
+	proxyPort := fs.Int("proxy-port", 0, "Override loopback HTTPS port for apiproxy (default 16443)")
+	proxyRewriteNS := fs.Bool("proxy-rewrite-namespaces", false, "Rewrite POST /api/v1/namespaces through apiproxy to prepend as-<id>- and attach routing labels")
 	out := fs.String("out", "", "Output directory for rendered manifests and audit reports")
 	image := fs.String("image", "", "Container image tag for the slice operator")
 	buildImage := fs.Bool("build", false, "Build container image from the (rewritten in group mode) source directory")
@@ -395,21 +461,42 @@ func cmdRender(ctx context.Context, args []string) error {
 		*image = "example.local/app-operator:" + *id
 	}
 
+	var apiProxySet, proxyRewriteSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "api-proxy":
+			apiProxySet = true
+		case "proxy-rewrite-namespaces":
+			proxyRewriteSet = true
+		}
+	})
+	var apiProxyPtr, proxyRewritePtr *bool
+	if apiProxySet {
+		apiProxyPtr = apiProxyFlag
+	}
+	if proxyRewriteSet {
+		proxyRewritePtr = proxyRewriteNS
+	}
+
 	prep, err := prepareSlice(ctx, prepareOptions{
-		ID:                   *id,
-		SourceDir:            *source,
-		BaseSourceDir:        *baseSource,
-		BaseRef:              *baseRef,
-		Mode:                 mode,
-		WorkRoot:             *out,
-		Image:                *image,
-		ControllerGen:        *controllerGen,
-		Tenants:              parseTenants(*tenants),
-		TTL:                  *ttl,
-		CertTTL:              *certTTL,
-		CertIssuer:           certIssuer,
-		EnforcePSARestricted: *enforcePSA,
-		NetworkPolicy:        *networkPolicy,
+		ID:                        *id,
+		SourceDir:                 *source,
+		BaseSourceDir:             *baseSource,
+		BaseRef:                   *baseRef,
+		Mode:                      mode,
+		WorkRoot:                  *out,
+		Image:                     *image,
+		ControllerGen:             *controllerGen,
+		Tenants:                   parseTenants(*tenants),
+		TTL:                       *ttl,
+		CertTTL:                   *certTTL,
+		CertIssuer:                certIssuer,
+		EnforcePSARestricted:      *enforcePSA,
+		NetworkPolicy:             *networkPolicy,
+		APIProxyEnabled:           apiProxyPtr,
+		APIProxyImage:             *proxyImage,
+		APIProxyPort:              int32(*proxyPort),
+		APIProxyRewriteNamespaces: proxyRewritePtr,
 	})
 	if err != nil {
 		return err
@@ -500,6 +587,10 @@ func cmdDiff(ctx context.Context, args []string) error {
 	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager ClusterIssuer (e.g. ClusterIssuer/my-ca or my-ca); omits self-signed TLS Secret")
 	enforcePSA := fs.Bool("enforce-psa-restricted", false, "Attach pod-security.kubernetes.io/{enforce,warn,audit}=restricted labels to slice namespaces")
 	networkPolicy := fs.Bool("network-policy", false, "Synthesize apislice-system-isolation NetworkPolicy in as-<id>-system")
+	apiProxyFlag := fs.Bool("api-proxy", false, "Inject apislice-apiproxy native sidecar in shard mode (or group mode with --proxy-rewrite-namespaces)")
+	proxyImage := fs.String("proxy-image", "", "Override container image providing `apislice apiproxy` sidecar")
+	proxyPort := fs.Int("proxy-port", 0, "Override loopback HTTPS port for apiproxy (default 16443)")
+	proxyRewriteNS := fs.Bool("proxy-rewrite-namespaces", false, "Rewrite POST /api/v1/namespaces through apiproxy to prepend as-<id>- and attach routing labels")
 	image := fs.String("image", "", "Container image tag for the slice operator")
 	tenants := fs.String("tenant-namespaces", strings.Join(config.DefaultTenantNamespaces, ","), "Comma-separated logical tenant namespace names")
 	controllerGen := fs.String("controller-gen", "", "Path to controller-gen binary")
@@ -536,21 +627,42 @@ func cmdDiff(ctx context.Context, args []string) error {
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
 
+	var apiProxySet, proxyRewriteSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "api-proxy":
+			apiProxySet = true
+		case "proxy-rewrite-namespaces":
+			proxyRewriteSet = true
+		}
+	})
+	var apiProxyPtr, proxyRewritePtr *bool
+	if apiProxySet {
+		apiProxyPtr = apiProxyFlag
+	}
+	if proxyRewriteSet {
+		proxyRewritePtr = proxyRewriteNS
+	}
+
 	prep, err := prepareSlice(ctx, prepareOptions{
-		ID:            *id,
-		SourceDir:     *source,
-		BaseSourceDir: *baseSource,
-		BaseRef:       *baseRef,
-		Mode:          mode,
-		WorkRoot:      tmp,
-		Image:         *image,
-		ControllerGen: *controllerGen,
-		Tenants:       parseTenants(*tenants),
-		TTL:                  *ttl,
-		CertTTL:              *certTTL,
-		CertIssuer:           certIssuer,
-		EnforcePSARestricted: *enforcePSA,
-		NetworkPolicy:        *networkPolicy,
+		ID:                        *id,
+		SourceDir:                 *source,
+		BaseSourceDir:             *baseSource,
+		BaseRef:                   *baseRef,
+		Mode:                      mode,
+		WorkRoot:                  tmp,
+		Image:                     *image,
+		ControllerGen:             *controllerGen,
+		Tenants:                   parseTenants(*tenants),
+		TTL:                       *ttl,
+		CertTTL:                   *certTTL,
+		CertIssuer:                certIssuer,
+		EnforcePSARestricted:      *enforcePSA,
+		NetworkPolicy:             *networkPolicy,
+		APIProxyEnabled:           apiProxyPtr,
+		APIProxyImage:             *proxyImage,
+		APIProxyPort:              int32(*proxyPort),
+		APIProxyRewriteNamespaces: proxyRewritePtr,
 	})
 	if err != nil {
 		return err
@@ -612,6 +724,10 @@ func cmdApply(ctx context.Context, args []string) error {
 	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager ClusterIssuer (e.g. ClusterIssuer/my-ca or my-ca); omits self-signed TLS Secret")
 	enforcePSA := fs.Bool("enforce-psa-restricted", false, "Attach pod-security.kubernetes.io/{enforce,warn,audit}=restricted labels to slice namespaces")
 	networkPolicy := fs.Bool("network-policy", false, "Synthesize apislice-system-isolation NetworkPolicy in as-<id>-system")
+	apiProxyFlag := fs.Bool("api-proxy", false, "Inject apislice-apiproxy native sidecar in shard mode (or group mode with --proxy-rewrite-namespaces)")
+	proxyImage := fs.String("proxy-image", "", "Override container image providing `apislice apiproxy` sidecar")
+	proxyPort := fs.Int("proxy-port", 0, "Override loopback HTTPS port for apiproxy (default 16443)")
+	proxyRewriteNS := fs.Bool("proxy-rewrite-namespaces", false, "Rewrite POST /api/v1/namespaces through apiproxy to prepend as-<id>- and attach routing labels")
 	image := fs.String("image", "", "Container image tag for the slice operator")
 	tenants := fs.String("tenant-namespaces", strings.Join(config.DefaultTenantNamespaces, ","), "Comma-separated logical tenant namespace names")
 	kindCluster := fs.String("kind-cluster", "", "If set, loads the built image into this kind cluster")
@@ -657,21 +773,42 @@ func cmdApply(ctx context.Context, args []string) error {
 		ws = tmp
 	}
 
+	var apiProxySet, proxyRewriteSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "api-proxy":
+			apiProxySet = true
+		case "proxy-rewrite-namespaces":
+			proxyRewriteSet = true
+		}
+	})
+	var apiProxyPtr, proxyRewritePtr *bool
+	if apiProxySet {
+		apiProxyPtr = apiProxyFlag
+	}
+	if proxyRewriteSet {
+		proxyRewritePtr = proxyRewriteNS
+	}
+
 	prep, err := prepareSlice(ctx, prepareOptions{
-		ID:                   *id,
-		SourceDir:            *source,
-		BaseSourceDir:        *baseSource,
-		BaseRef:              *baseRef,
-		Mode:                 mode,
-		WorkRoot:             ws,
-		Image:                *image,
-		ControllerGen:        *controllerGen,
-		Tenants:              parseTenants(*tenants),
-		TTL:                  *ttl,
-		CertTTL:              *certTTL,
-		CertIssuer:           certIssuer,
-		EnforcePSARestricted: *enforcePSA,
-		NetworkPolicy:        *networkPolicy,
+		ID:                        *id,
+		SourceDir:                 *source,
+		BaseSourceDir:             *baseSource,
+		BaseRef:                   *baseRef,
+		Mode:                      mode,
+		WorkRoot:                  ws,
+		Image:                     *image,
+		ControllerGen:             *controllerGen,
+		Tenants:                   parseTenants(*tenants),
+		TTL:                       *ttl,
+		CertTTL:                   *certTTL,
+		CertIssuer:                certIssuer,
+		EnforcePSARestricted:      *enforcePSA,
+		NetworkPolicy:             *networkPolicy,
+		APIProxyEnabled:           apiProxyPtr,
+		APIProxyImage:             *proxyImage,
+		APIProxyPort:              int32(*proxyPort),
+		APIProxyRewriteNamespaces: proxyRewritePtr,
 	})
 	if err != nil {
 		return err
@@ -1355,6 +1492,84 @@ func cmdInit(args []string) error {
 	fmt.Printf("wrote %s (name=%s baseGroup=%s crds=%d goRefs=%d)\n",
 		outPath, cfg.Name, cfg.BaseGroup, len(cfg.CRDs), len(cfg.GoReferenceFiles))
 	return nil
+}
+
+func cmdAPIProxy(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("apiproxy", flag.ContinueOnError)
+	listen := fs.String("listen", "127.0.0.1:16443", "Loopback HTTPS listen address")
+	healthAddr := fs.String("health-addr", "", "Optional plain HTTP /healthz listen address (e.g. :16444)")
+	mode := fs.String("mode", "shard", "Proxy mode: shard, main, or group")
+	group := fs.String("group", "", "Target API group (required in shard and main modes)")
+	previewID := fs.String("preview-id", "", "Preview slice ID (required in shard mode or with --rewrite-namespaces)")
+	managedPrefix := fs.String("managed-namespace-prefix", "", "Managed namespace prefix (defaults to as-<preview-id>- when --rewrite-namespaces is enabled)")
+	rewriteNS := fs.Bool("rewrite-namespaces", false, "Prefix POST /api/v1/namespaces names and attach routing labels")
+	tlsCert := fs.String("tls-cert", "", "Path to server TLS certificate PEM")
+	tlsKey := fs.String("tls-key", "", "Path to server TLS private key PEM")
+	upstream := fs.String("upstream", "", "Optional upstream API server URL (defaults to KUBERNETES_SERVICE_HOST/PORT)")
+	upstreamCA := fs.String("upstream-ca", "", "Optional upstream CA bundle PEM path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return apiproxy.Run(sigCtx, apiproxy.Config{
+		ListenAddr:             *listen,
+		HealthAddr:             *healthAddr,
+		Mode:                   *mode,
+		Group:                  *group,
+		PreviewID:              *previewID,
+		ManagedNamespacePrefix: *managedPrefix,
+		RewriteNamespaces:      *rewriteNS,
+		TLSCertFile:            *tlsCert,
+		TLSKeyFile:             *tlsKey,
+		UpstreamURL:            *upstream,
+		UpstreamCAFile:         *upstreamCA,
+	})
+}
+
+func cmdInjectProxy(args []string) error {
+	fs := flag.NewFlagSet("inject-proxy", flag.ContinueOnError)
+	input := fs.String("input", "", "Input YAML manifest path (use - for stdin)")
+	output := fs.String("output", "", "Output YAML manifest path (defaults to stdout)")
+	namespace := fs.String("namespace", "", "Target namespace for Secret/ConfigMap and Deployments")
+	group := fs.String("group", "", "Base API group to filter in main mode (required)")
+	proxyImage := fs.String("proxy-image", config.DefaultProxyImage, "Container image providing `apislice apiproxy`")
+	proxyPort := fs.Int("proxy-port", int(config.DefaultProxyPort), "Loopback HTTPS port for apiproxy")
+	certTTL := fs.Duration("cert-ttl", 0, "Optional localhost TLS certificate TTL (defaults to 24h)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*input) == "" {
+		return fmt.Errorf("--input is required (use - for stdin)")
+	}
+	if strings.TrimSpace(*group) == "" {
+		return fmt.Errorf("--group is required")
+	}
+	var raw []byte
+	var err error
+	if *input == "-" {
+		raw, err = io.ReadAll(os.Stdin)
+	} else {
+		raw, err = os.ReadFile(*input)
+	}
+	if err != nil {
+		return fmt.Errorf("read input: %w", err)
+	}
+	out, err := manifest.InjectMainProxyYAML(raw, manifest.MainProxyInjectOptions{
+		Namespace:  *namespace,
+		Group:      *group,
+		ProxyImage: *proxyImage,
+		ProxyPort:  int32(*proxyPort),
+		CertTTL:    *certTTL,
+	})
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*output) == "" || *output == "-" {
+		fmt.Print(string(out))
+		return nil
+	}
+	return os.WriteFile(*output, out, 0o600)
 }
 
 func cmdCompletion(args []string) error {

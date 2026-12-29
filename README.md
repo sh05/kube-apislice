@@ -53,7 +53,7 @@ flowchart LR
     subgraph Shared["Un-duplicated Shared Staging"]
       VAP["Staging VAP<br/>(staging-deployment-policy)"]
       SPC["staging-policy-controller<br/>(Service -> NetworkPolicy)"]
-      FENCE["4 Platform VAPs<br/>(routing-label / namespace / workload / gc-guard)"]
+      FENCE["5 Platform VAPs<br/>(routing-label / namespace / workload / gc-guard / state-guard)"]
     end
 
     Main["main (workloads.example.io)<br/>app-system -> team-alpha, team-beta"]
@@ -75,7 +75,7 @@ flowchart LR
 ### Install Platform Manifests (Helm Chart or Kustomize)
 
 ```bash
-# Helm Chart from GHCR OCI (4 platform VAPs, apislice-operator, CI submitter RBAC, GC CronJob, optional ServiceMonitor)
+# Helm Chart from GHCR OCI (5 platform VAPs, apislice-operator, CI submitter RBAC, GC CronJob, optional ServiceMonitor)
 helm upgrade --install kube-apislice oci://ghcr.io/sh05/kube-apislice/charts/kube-apislice \
   --version 0.1.0 --namespace apislice-system --create-namespace
 
@@ -84,7 +84,7 @@ helm upgrade --install kube-apislice ./charts/kube-apislice \
   --namespace apislice-system --create-namespace
 
 # Or Kustomize bundles (remote or local):
-# Shared platform namespaces + 4 fencing VAPs + staging demo policy controller
+# Shared platform namespaces + 5 fencing VAPs + staging demo policy controller
 kubectl apply -k github.com/sh05/kube-apislice/deploy/staging?ref=v0.1.0
 
 # Optional: GC CronJob for expired / DeleteStalled slices
@@ -97,11 +97,11 @@ kubectl apply -k github.com/sh05/kube-apislice/deploy/operator?ref=v0.1.0
 ### Local Development & Verification
 
 ```bash
-make lint          # go vet (both modules) + golangci-lint v2
-make test          # go test -race across api/internal/cmd + examples/app-operator
+make lint          # go vet (all 3 modules) + golangci-lint v2
+make test          # go test -race across api/internal/cmd + examples/{app,vanilla}-operator
 make build         # builds bin/apislice & bin/apislice-operator with -ldflags version metadata
-make vulncheck     # runs govulncheck across both Go modules
-make e2e           # runs Proof #1-#8 on an isolated kind cluster (.tmp/kind-kubeconfig.yaml)
+make vulncheck     # runs govulncheck across all 3 Go modules
+make e2e           # runs Proof #1-#10 on an isolated kind cluster (.tmp/kind-kubeconfig.yaml)
 make kind-down     # removes the temporary kind cluster and kubeconfig
 ```
 
@@ -113,9 +113,9 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
 
 | Subcommand | Purpose | Key Flags |
 | --- | --- | --- |
-| `apislice render` | Offline mode resolution, API-group rewrite, dual audits, guardrail check, and manifest emission | `--id`, `--out`, `--source`, `--mode=auto\|group\|shard`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--emit-cr` |
-| `apislice diff` | Offline dry-run plan (auto-cleans temp dir) showing mode, group, TLS mode, security posture, substitutions, and ApplySet members | `--id`, `--source`, `--mode`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--json`, `--markdown` |
-| `apislice apply` | Resolve mode, build/load image, apply ApplySet bundle, and prune removed members | `--id`, `--source`, `--mode`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--kubeconfig`, `--context` |
+| `apislice render` | Offline mode resolution, API-group rewrite, dual audits, guardrail check, and manifest emission | `--id`, `--out`, `--source`, `--mode=auto\|group\|shard`, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--emit-cr` |
+| `apislice diff` | Offline dry-run plan (auto-cleans temp dir) showing mode, group, TLS mode, security posture, substitutions, and ApplySet members | `--id`, `--source`, `--mode`, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--json`, `--markdown` |
+| `apislice apply` | Resolve mode, build/load image, apply ApplySet bundle, and prune removed members | `--id`, `--source`, `--mode`, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--kubeconfig`, `--context` |
 | `apislice wait` | Verify CRDs Established, full rollout, ready EndpointSlice, and tenant `DryRun=All` probes (all versions when conversion is enabled) | `--id`, `--timeout`, `--json`, `--kubeconfig`, `--context` |
 | `apislice status` | Inspect mode, ApplySetID, namespaces, CR counts per CRD, cert expiry, controller pods, scope, recent Events, and stall diagnostics | `--id`, `--events`, `--json`, `--markdown`, `--kubeconfig`, `--context` |
 | `apislice list` | List all managed slices under `apislice-system` | `--json`, `--markdown`, `--kubeconfig`, `--context` |
@@ -125,6 +125,8 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
 | `apislice logs` | Stream logs from a slice's controller pod(s) in `as-<id>-system` | `--id`, `--tail`, `--since`, `--previous`, `--follow`, `--kubeconfig`, `--context` |
 | `apislice doctor` | Preflight diagnostic for `apislice.yaml`, local tools, and (with `--kubeconfig`) platform VAPs, operator, & `cert-manager` health | `--source`, `--controller-gen`, `--cert-issuer`, `--kubeconfig`, `--context`, `--json`, `--markdown` |
 | `apislice init` | Scaffold `apislice.yaml` by inspecting `config/crd/bases`, Kustomize dirs, and Go API-group references | `--source`, `--out` (`-` for stdout), `--name`, `--force` |
+| `apislice apiproxy` | Loopback Kubernetes API reverse proxy native sidecar injecting label selectors (`shard`/`main`), streaming `watch=true`, returning 404 on cross-shard item `GET`, and optional namespace prefixing | `--listen`, `--health-addr`, `--mode=shard\|main\|group`, `--group`, `--preview-id`, `--managed-namespace-prefix`, `--rewrite-namespaces`, `--tls-cert`, `--tls-key` |
+| `apislice inject-proxy` | Offline staging manifest transformer injecting `apiproxy --mode=main`, localhost TLS Secret/CA ConfigMap, and webhook `objectSelector` exclusions without touching production manifests | `--input`, `--output`, `--namespace`, `--group`, `--proxy-image`, `--proxy-port`, `--cert-ttl` |
 | `apislice completion` | Generate shell completion script for `bash`, `zsh`, or `fish` | `<bash\|zsh\|fish>` |
 | `apislice version` | Print build version, commit, date, and Go runtime (`-v` / `--version`; operator supports `-version` and `-leader-elect`) | `--json` |
 
@@ -135,11 +137,12 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
 1. **Strict pre-apply guardrails ([`internal/guardrail/validate.go`](internal/guardrail/validate.go))**:
    - Enforces namespace prefix fencing (`as-<id>-*`), ApplySet labels, webhook rules (`failurePolicy: Fail`, `timeoutSeconds` in `1..10`, `sideEffects: None`, `matchPolicy: Exact`, `namespaceSelector`), conversion webhook constraints, shard-mode protections, and Pod Security Admission `restricted` hardening on the slice `ServiceAccount`, `Service`, and `Deployment` (forbidding `hostNetwork`/`hostPID`/`hostIPC`/`shareProcessNamespace`, `initContainers`, `ephemeralContainers`, `hostPath`, arbitrary `Secret` mounts, `privileged`, and requiring `capabilities.drop: ["ALL"]`).
    - Strict RBAC allowlist (`extraAllowedResources` permits declared non-forbidden resources, but can never override forbidden API groups, `baseGroup` in group mode, `secrets`, or `*`).
-2. **4 Platform `ValidatingAdmissionPolicy` rules ([`deploy/staging/platform-namespace.yaml`](deploy/staging/platform-namespace.yaml))**:
+2. **5 Platform `ValidatingAdmissionPolicy` rules ([`deploy/staging/platform-namespace.yaml`](deploy/staging/platform-namespace.yaml))**:
    - `apislice-routing-label-guard` — prevents spoofing `apislice.sh05.dev/preview-id` (supports custom operator SA names via `as-*-system:*`).
    - `apislice-namespace-fencing` — restricts slice controller namespace mutations to its own `as-<id>-*` prefix.
-   - `apislice-workload-fencing` — restricts slice controller workload mutations to its own `as-<id>-*` namespaces.
+   - `apislice-workload-fencing` — restricts slice controller workload mutations to its own `as-<id>-*` namespaces and blocks self-Deployment mutation.
    - `apislice-platform-gc-guard` — restricts `apislice-platform` DELETEs to resources labeled `apislice.sh05.dev/preview-id` + `managed-by=apislice` (or `created-by=preview-controller`).
+   - `apislice-state-guard` — protects `apislice-*` `PreviewRecord` ConfigMaps in `apislice-system` from confused-deputy tampering (allowing `apislice-bundle-*` submissions only).
 3. **Zero-trust `apislice-operator` ([`cmd/apislice-operator`](cmd/apislice-operator))**:
    - CI submits only a `BundleConfigMap` + `PreviewSlice` CR (no TLS Secrets) using a namespace-scoped Role (`previewslices` and `configmaps` in `apislice-system` only).
    - The operator watches `BundleConfigMap` updates for instant reconciliation, re-validates guardrails in-cluster before creating any resource, enforces optional `--max-active-slices` concurrency quotas (`Pending` + `QuotaExceeded`), skips redundant steady-state writes via `appliedDigest`, emits `events.k8s.io/v1` Events (`Applied`, `Ready`, `GuardrailRejected`, `QuotaExceeded`, `ApplyError`, `DeleteStalled`, `TTLExpired`, `Deleted`), mints/rotates TLS certificates automatically (or delegates to `cert-manager` via `spec.certIssuerRef` / `--cert-issuer`), enforces TTL expiration, automatically requeues `DeleteStalled` teardowns, and exposes Prometheus metrics on `:8080/metrics` (`apislice_operator_reconcile_total`, `apislice_operator_guardrail_rejections_total`, `apislice_operator_quota_rejections_total`, `apislice_operator_active_slices`, `apislice_operator_slice_phase`, `apislice_operator_cert_expiry_timestamp_seconds`).
@@ -161,17 +164,18 @@ For the full trust-boundary analysis and 10-scenario attack matrix, see [**docs/
 
 ---
 
-## Verified E2E Suite (`make e2e` — Proofs #1–#9)
+## Verified E2E Suite (`make e2e` — Proofs #1–#10)
 
-1. **Multi-CRD + Kustomize overlay + ApplySet prune + RBAC & 4 VAPs**
+1. **Multi-CRD + Kustomize overlay + ApplySet prune + RBAC & 5 VAPs**
 2. **Concurrent `AppWorkload` + `AppRoute` CRs & 22-case schema/webhook matrix**
 3. **Un-duplicated shared staging `staging-policy-controller` & `PolicyBlocked` reporting**
 4. **Two-phase teardown, `DeleteStalled` diagnostics, full cleanup & zero impact on `main`**
 5. **`--mode=auto` label sharding mode (shared CRD, `main` isolation, clean shard deletion)**
 6. **Multi-version CRD (`v1alpha1` ↔ `v1beta1`) conversion webhook & backend survival during `DeleteStalled`**
 7. **`status --markdown`, `list`, `apislice gc`, Prometheus `--metrics-file`, and in-cluster GC CronJob**
-8. **`PreviewSlice` CRD & `apislice-operator` (Helm Chart `upgrade --install`, `apislice doctor`, low-privilege CI submitter, zero-trust `secrets` rejection, live `/metrics` proxy verification, and `DeleteStalled` automatic requeue)**
+8. **`PreviewSlice` CRD & `apislice-operator` (Helm Chart `upgrade --install`, `apislice doctor`, low-privilege CI submitter, zero-trust `secrets` & `apislice-state-guard` rejection, live `/metrics` proxy verification, and `DeleteStalled` automatic requeue)**
 9. **Helm Chart live API-server Server-Side Apply dry-run validation (OpenAPI schemas & VAP CEL expressions)**
+10. **Zero-production-code-change [`examples/vanilla-operator/`](examples/vanilla-operator/) in BOTH `--mode=group` (zero sidecar overhead) AND `--mode=shard` (via `apislice apiproxy` native sidecar + `apislice inject-proxy` on staging `main`)**
 
 ---
 

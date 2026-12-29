@@ -171,6 +171,9 @@ spec:
             {{- if .Values.operator.allowedExtraResources }}
             - --allowed-extra-resources={{ join "," .Values.operator.allowedExtraResources }}
             {{- end }}
+            {{- if .Values.operator.proxyImage }}
+            - --proxy-image={{ .Values.operator.proxyImage }}
+            {{- end }}
             {{- if .Values.operator.leaderElect }}
             - --leader-elect=true
             {{- end }}

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -730,5 +731,60 @@ func TestValidateBundleWorkloadRejections(t *testing.T) {
 		if err := ValidateBundle(&b, cmOpts); err != nil {
 			t.Fatalf("expected webhookless bundle to pass ValidateBundle with CertManagerEnabled=true, got: %v", err)
 		}
+	})
+
+	t.Run("APIProxy sidecar allowed only when enabled and hardened", func(t *testing.T) {
+		sourceDir := filepath.Join("..", "..", "examples", "app-operator")
+		target, err := config.LoadTargetConfig(sourceDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsBundle, err := certs.GenerateWebhookTLS(config.WebhookServiceName, config.SystemNamespace("pr-apx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxyTLS, err := certs.GenerateLocalhostTLSWithTTL(config.SystemNamespace("pr-apx"), 24*time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		apxBundle, err := manifest.BuildBundle(manifest.BuildOptions{
+			PreviewID:       "pr-apx",
+			Mode:            config.ModeShard,
+			OutputDir:       sourceDir,
+			Target:          target,
+			Image:           "example.local/app-operator:pr-apx",
+			TLS:             tlsBundle,
+			ProxyTLS:        proxyTLS,
+			APIProxyEnabled: true,
+			APIProxyImage:   "example.local/apislice:e2e",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		apxOpts := ValidateOptions{
+			BaseGroup:       opts.BaseGroup,
+			TargetGroup:     opts.BaseGroup,
+			PreviewID:       "pr-apx",
+			Plurals:         opts.Plurals,
+			Mode:            config.ModeShard,
+			APIProxyEnabled: true,
+		}
+		if err := ValidateBundle(apxBundle, apxOpts); err != nil {
+			t.Fatalf("expected hardened apiproxy bundle to pass, got: %v", err)
+		}
+		// Must fail when APIProxyEnabled=false.
+		disabledOpts := apxOpts
+		disabledOpts.APIProxyEnabled = false
+		assertViolation(t, ValidateBundle(apxBundle, disabledOpts), "initContainers")
+		// Must fail if sidecar is renamed or drops privileged hardening.
+		bad := *apxBundle
+		dep := apxBundle.Deployment.DeepCopy()
+		dep.Spec.Template.Spec.InitContainers[0].Name = "evil-sidecar"
+		priv := true
+		dep.Spec.Template.Spec.InitContainers[0].SecurityContext.Privileged = &priv
+		bad.Deployment = dep
+		vErr := ValidateBundle(&bad, apxOpts)
+		assertViolation(t, vErr, "initContainers[0] name")
+		assertViolation(t, vErr, "privileged=true")
 	})
 }

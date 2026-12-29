@@ -96,9 +96,38 @@ For multi-version CRDs with conversion webhooks, list all versions, set `storage
 
 ---
 
-## 3. Optional: Opt-In Label Sharding (`--mode=shard` / `--mode=auto`)
+## 3. Optional: Label Sharding (`--mode=shard` / `--mode=auto`)
 
-> **日本語**: CRD に差分がない PR を共有 CRD のまま最軽量に動かす場合のみ、オプトインで `shard` / `auto` モードを使えます。プロダクション環境に影響・オーバーヘッドを出さないよう、必ず **kill-switch（`APISLICE_SHARDING_ENABLED=true`）** を staging overlay のみで有効化し、`main` の Webhook にも staging 限定の `objectSelector` パッチを当ててください。
+> **日本語**: CRD に差分がない PR を共有 CRD のまま最軽量に動かす場合、次の 2 通りから選べます。**プロダクション Go コードを 1 行も変更したくない場合は Option A（`apiProxy` ネイティブサイドカー）** を推奨します。
+
+### Option A: Zero-Production-Code-Change (`apislice apiproxy` Native Sidecar)
+
+Set `apiProxy.enabled: true` in `apislice.yaml` (see [`examples/vanilla-operator/`](../examples/vanilla-operator/)):
+
+```yaml
+apiProxy:
+  enabled: true
+  # image: ghcr.io/sh05/kube-apislice:latest
+  # port: 16443
+  # rewriteNamespaces: false
+```
+
+On the **staging `main`** Deployment only (leaving production manifests and Go code untouched), run `apislice inject-proxy` to add the `apislice-apiproxy --mode=main` sidecar and webhook `objectSelector` exclusions:
+
+```bash
+apislice inject-proxy \
+  --input config/manager/manager.yaml \
+  --namespace my-operator-system \
+  --group widgets.example.io \
+  --proxy-image ghcr.io/sh05/kube-apislice:latest \
+  --output staging/manager-with-proxy.yaml
+```
+
+In `--mode=group` (without `rewriteNamespaces`), no sidecar is injected (zero overhead). In `--mode=shard`, `apislice` injects the PSA-`restricted` native sidecar on `127.0.0.1:16443` with a slice-local localhost CA/TLS Secret so standard `client-go` / `controller-runtime` watches and reconciles only matching shard CRs.
+
+### Option B: In-Code Guard with Staging Kill-Switch
+
+> **日本語**: サイドカーなしで動かす場合のみ、オプトインで `APISLICE_SHARDING_ENABLED=true` の **kill-switch** を staging overlay のみで有効化し、`main` の Webhook にも staging 限定の `objectSelector` パッチを当ててください。
 
 1. **Reconciler guard with kill-switch** (disabled by default in production; zero overhead when `APISLICE_SHARDING_ENABLED != "true"`):
 
@@ -152,7 +181,7 @@ See [`examples/app-operator/internal/controller/shard.go`](../examples/app-opera
 # Offline check (contract + local tools)
 apislice doctor --source .
 
-# Full check including cluster connectivity, 4 platform VAPs, and optional cert-manager issuer
+# Full check including cluster connectivity, 5 platform VAPs, and optional cert-manager issuer
 apislice doctor --source . \
   --cert-issuer ClusterIssuer/staging-ca \
   --kubeconfig /path/to/staging-kubeconfig.yaml \

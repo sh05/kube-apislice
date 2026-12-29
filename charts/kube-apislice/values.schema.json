@@ -76,6 +76,10 @@
             "minLength": 2
           }
         },
+        "proxyImage": {
+          "type": "string",
+          "minLength": 1
+        },
         "podAnnotations": {
           "type": "object",
           "additionalProperties": {
