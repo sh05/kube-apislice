@@ -95,10 +95,30 @@ spec:
       backoffLimit: 1
       template:
         metadata:
+          {{- with .Values.gcCronJob.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           labels:
             app.kubernetes.io/name: apislice-gc
         spec:
           serviceAccountName: apislice-platform
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.gcCronJob.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.gcCronJob.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.gcCronJob.affinity }}
+          affinity:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           restartPolicy: Never
           securityContext:
             runAsNonRoot: true
@@ -112,6 +132,9 @@ spec:
               env:
                 - name: APISLICE_NAMESPACE
                   value: {{ .Values.namespace | quote }}
+                {{- with .Values.gcCronJob.extraEnv }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
               args:
                 - gc
                 - --ttl={{ .Values.gcCronJob.ttl }}

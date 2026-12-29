@@ -7,8 +7,14 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/yaml"
 
 	"github.com/sh05/kube-apislice/internal/applyset"
 	"github.com/sh05/kube-apislice/internal/certs"
@@ -432,5 +438,110 @@ func TestBuildBundlePSARestrictedAndNetworkPolicy(t *testing.T) {
 	}
 	if !ps.Spec.EnforcePSARestricted || !ps.Spec.NetworkPolicy {
 		t.Fatalf("expected PSA & NetworkPolicy propagated to PreviewSlice.Spec, got %+v", ps.Spec)
+	}
+}
+
+func TestBuildBundleWebhooklessVanillaOperatorPreservesDefaults(t *testing.T) {
+	runAs := int64(1000)
+	crd := &apiextensionsv1.CustomResourceDefinition{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apiextensions.k8s.io/v1", Kind: "CustomResourceDefinition"},
+		ObjectMeta: metav1.ObjectMeta{Name: "widgets.pr-van.widgets.example.io"},
+		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+			Group: "pr-van.widgets.example.io",
+			Names: apiextensionsv1.CustomResourceDefinitionNames{Kind: "Widget", Plural: "widgets"},
+			Scope: apiextensionsv1.NamespaceScoped,
+			Versions: []apiextensionsv1.CustomResourceDefinitionVersion{
+				{Name: "v1alpha1", Served: true, Storage: true},
+			},
+		},
+	}
+	cr := &rbacv1.ClusterRole{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRole"},
+		ObjectMeta: metav1.ObjectMeta{Name: "manager-role"},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{"pr-van.widgets.example.io"}, Resources: []string{"widgets"}, Verbs: []string{"get", "list", "watch"}},
+		},
+	}
+	dep := &appsv1.Deployment{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+		ObjectMeta: metav1.ObjectMeta{Name: "vanilla-operator"},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					SecurityContext: &corev1.PodSecurityContext{RunAsUser: &runAs},
+					Containers: []corev1.Container{
+						{
+							Name:            "manager",
+							Image:           "example.local/vanilla:v1",
+							ImagePullPolicy: corev1.PullAlways,
+							Args:            []string{"--leader-elect"},
+							VolumeMounts:    []corev1.VolumeMount{{Name: "tmp", MountPath: "/tmp"}},
+							LivenessProbe: &corev1.Probe{
+								ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/custom-health", Port: intstr.FromInt32(9081)}},
+							},
+						},
+					},
+					Volumes: []corev1.Volume{{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+				},
+			},
+		},
+	}
+	crdB, _ := yaml.Marshal(crd)
+	crB, _ := yaml.Marshal(cr)
+	depB, _ := yaml.Marshal(dep)
+
+	target := &config.TargetConfig{
+		Name:      "vanilla-operator",
+		BaseGroup: "widgets.example.io",
+		CRDs:      []config.CRDConfig{{Kind: "Widget", Plural: "widgets", Versions: []string{"v1alpha1"}, StorageVersion: "v1alpha1"}},
+		Operator: &config.OperatorConfig{
+			ServiceAccountName: "vanilla-sa",
+			DeploymentName:     "vanilla-operator",
+		},
+	}
+	bundle, err := BuildBundleFromManifestDocs(BuildOptions{
+		PreviewID:        "pr-van",
+		Mode:             config.ModeGroup,
+		Target:           target,
+		Image:            "example.local/vanilla:pr-van",
+		TenantNamespaces: []string{"team-alpha"},
+	}, map[string][]byte{
+		"crds.yaml":        crdB,
+		"clusterrole.yaml": crB,
+		"deployment.yaml":  depB,
+	})
+	if err != nil {
+		t.Fatalf("BuildBundleFromManifestDocs webhookless failed: %v", err)
+	}
+	if bundle.Secret != nil || bundle.Certificate != nil || bundle.Service != nil || bundle.ValidatingWebhook != nil {
+		t.Fatalf("expected webhookless bundle to omit TLS Secret, Certificate, Service, and Webhook")
+	}
+	c := bundle.Deployment.Spec.Template.Spec.Containers[0]
+	for _, arg := range c.Args {
+		if strings.HasPrefix(arg, "--handler-id") || strings.HasPrefix(arg, "--preview-id") || strings.HasPrefix(arg, "--shard-mode") {
+			t.Fatalf("unexpected proprietary flag injected into vanilla operator: %v", c.Args)
+		}
+	}
+	if c.ImagePullPolicy != corev1.PullAlways {
+		t.Fatalf("expected ImagePullPolicy Always preserved, got %q", c.ImagePullPolicy)
+	}
+	if *bundle.Deployment.Spec.Template.Spec.SecurityContext.RunAsUser != 1000 || *c.SecurityContext.RunAsUser != 1000 {
+		t.Fatalf("expected RunAsUser=1000 preserved")
+	}
+	if len(bundle.Deployment.Spec.Template.Spec.Volumes) != 1 || bundle.Deployment.Spec.Template.Spec.Volumes[0].Name != "tmp" {
+		t.Fatalf("expected non-webhook-certs volume preserved, got %+v", bundle.Deployment.Spec.Template.Spec.Volumes)
+	}
+	if c.LivenessProbe == nil || c.LivenessProbe.HTTPGet == nil || c.LivenessProbe.HTTPGet.Path != "/custom-health" {
+		t.Fatalf("expected custom LivenessProbe preserved, got %+v", c.LivenessProbe)
+	}
+	envMap := map[string]string{}
+	for _, e := range c.Env {
+		envMap[e.Name] = e.Value
+	}
+	if envMap["APISLICE_PREVIEW_ID"] != "pr-van" || envMap["APISLICE_MODE"] != "group" || envMap["APISLICE_TARGET_GROUP"] != "pr-van.widgets.example.io" {
+		t.Fatalf("expected APISLICE_* env vars injected, got %+v", envMap)
+	}
+	if _, leaked := bundle.SystemNamespace.Labels[config.LabelWorkloadNamespace]; leaked {
+		t.Fatalf("demo label %s must not be hardcoded on vanilla namespace", config.LabelWorkloadNamespace)
 	}
 }

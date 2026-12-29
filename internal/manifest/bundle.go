@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -100,8 +101,6 @@ func BuildBundleContext(ctx context.Context, opts BuildOptions) (*Bundle, error)
 		if err := config.ValidateCertIssuerRef(opts.CertIssuer); err != nil {
 			return nil, err
 		}
-	} else if opts.TLS == nil || len(opts.TLS.CABundle) == 0 {
-		return nil, fmt.Errorf("TLS bundle or CertIssuer is required")
 	}
 	if strings.TrimSpace(opts.Image) == "" {
 		return nil, fmt.Errorf("image is required")
@@ -127,8 +126,6 @@ func BuildBundleFromManifestDocs(opts BuildOptions, docs map[string][]byte) (*Bu
 		if err := config.ValidateCertIssuerRef(opts.CertIssuer); err != nil {
 			return nil, err
 		}
-	} else if opts.TLS == nil || len(opts.TLS.CABundle) == 0 {
-		return nil, fmt.Errorf("TLS bundle or CertIssuer is required")
 	}
 	if strings.TrimSpace(opts.Image) == "" {
 		return nil, fmt.Errorf("image is required")
@@ -199,10 +196,9 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 	memberLabels := applyset.MemberLabels(applySetID, opts.PreviewID)
 	memberLabels[config.LabelShardMode] = string(mode)
 
-	sysLabels := mergeMaps(memberLabels, map[string]string{
-		config.LabelSliceRole:         config.RoleSystem,
-		config.LabelWorkloadNamespace: "true",
-	})
+	sysLabels := mergeMaps(op.ExtraNamespaceLabels, mergeMaps(memberLabels, map[string]string{
+		config.LabelSliceRole: config.RoleSystem,
+	}))
 	if opts.EnforcePSARestricted {
 		sysLabels = mergeMaps(sysLabels, psaRestrictedLabels())
 	}
@@ -216,10 +212,9 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 
 	tenantNSObjs := make([]*corev1.Namespace, 0, len(tenantNSNames))
 	for _, nsName := range tenantNSNames {
-		tLabels := mergeMaps(memberLabels, map[string]string{
-			config.LabelSliceRole:         config.RoleTenant,
-			config.LabelWorkloadNamespace: "true",
-		})
+		tLabels := mergeMaps(op.ExtraNamespaceLabels, mergeMaps(memberLabels, map[string]string{
+			config.LabelSliceRole: config.RoleTenant,
+		}))
 		if opts.EnforcePSARestricted {
 			tLabels = mergeMaps(tLabels, psaRestrictedLabels())
 		}
@@ -232,6 +227,25 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		})
 	}
 
+	if mode == config.ModeGroup && len(art.CRDs) == 0 {
+		return nil, fmt.Errorf("no CRDs loaded for group mode")
+	}
+	hasConversion := false
+	if mode == config.ModeGroup {
+		for _, crd := range art.CRDs {
+			if crd.Spec.Conversion != nil && crd.Spec.Conversion.Strategy == apiextensionsv1.WebhookConverter {
+				hasConversion = true
+				break
+			}
+			if cfg, ok := opts.Target.FindCRD(crd.Spec.Names.Plural); ok && cfg.Conversion && len(crd.Spec.Versions) > 1 {
+				hasConversion = true
+				break
+			}
+		}
+	}
+	hasWebhooks := art.ValidatingWebhook != nil || art.MutatingWebhook != nil
+	needsWebhookTLS := hasWebhooks || hasConversion
+
 	certManagerMode := opts.CertIssuer != nil
 	var (
 		caBundle       []byte
@@ -241,34 +255,36 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		secret         *corev1.Secret
 		certObj        *unstructured.Unstructured
 	)
-	if certManagerMode {
-		caInject = systemNSName + "/" + op.WebhookTLSSecretName
-		certIssuerAnno = opts.CertIssuer.Normalized().String()
-		certObj = buildCertManagerCertificate(systemNSName, op, opts.CertIssuer, opts.CertTTL, memberLabels)
-	} else {
-		caBundle = opts.TLS.CABundle
-		tlsCertPEM = opts.TLS.ServerCert
-		secret = &corev1.Secret{
-			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      op.WebhookTLSSecretName,
-				Namespace: systemNSName,
-				Labels:    memberLabels,
-			},
-			Type: corev1.SecretTypeTLS,
-			Data: map[string][]byte{
-				"ca.crt":  opts.TLS.CABundle,
-				"tls.crt": opts.TLS.ServerCert,
-				"tls.key": opts.TLS.ServerKey,
-			},
+	if needsWebhookTLS {
+		if certManagerMode {
+			caInject = systemNSName + "/" + op.WebhookTLSSecretName
+			certIssuerAnno = opts.CertIssuer.Normalized().String()
+			certObj = buildCertManagerCertificate(systemNSName, op, opts.CertIssuer, opts.CertTTL, memberLabels)
+		} else {
+			if opts.TLS == nil || len(opts.TLS.CABundle) == 0 {
+				return nil, fmt.Errorf("TLS bundle or CertIssuer is required when webhooks or conversion webhooks are present")
+			}
+			caBundle = opts.TLS.CABundle
+			tlsCertPEM = opts.TLS.ServerCert
+			secret = &corev1.Secret{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      op.WebhookTLSSecretName,
+					Namespace: systemNSName,
+					Labels:    memberLabels,
+				},
+				Type: corev1.SecretTypeTLS,
+				Data: map[string][]byte{
+					"ca.crt":  opts.TLS.CABundle,
+					"tls.crt": opts.TLS.ServerCert,
+					"tls.key": opts.TLS.ServerKey,
+				},
+			}
 		}
 	}
 
 	var crds []*apiextensionsv1.CustomResourceDefinition
 	if mode == config.ModeGroup {
-		if len(art.CRDs) == 0 {
-			return nil, fmt.Errorf("no CRDs loaded for group mode")
-		}
 		for _, crd := range art.CRDs {
 			crdCopy := crd.DeepCopy()
 			crdCopy.Labels = mergeMaps(crdCopy.Labels, memberLabels)
@@ -325,17 +341,24 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		systemNSName,
 		opts.PreviewID,
 		opts.PreviewID,
+		string(mode),
+		opts.Target.BaseGroup,
+		targetGroup,
 		prefix,
 		mode == config.ModeShard,
+		needsWebhookTLS,
 		opts.Image,
 		memberLabels,
 		tlsCertPEM,
 		certIssuerAnno,
 	)
-	svc := buildWebhookService(op, systemNSName, opts.PreviewID, memberLabels)
+	var svc *corev1.Service
+	if needsWebhookTLS {
+		svc = buildWebhookService(op, systemNSName, opts.PreviewID, memberLabels)
+	}
 	var netpol *networkingv1.NetworkPolicy
 	if opts.NetworkPolicyEnabled {
-		netpol = buildSystemNetworkPolicy(op, systemNSName, opts.PreviewID, memberLabels)
+		netpol = buildSystemNetworkPolicy(op, systemNSName, opts.PreviewID, needsWebhookTLS, memberLabels)
 	}
 
 	nsSelector := &metav1.LabelSelector{
@@ -522,6 +545,24 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 		return nil, err
 	}
 	op := target.EffectiveOperator()
+	var caBytes, serverCertBytes []byte
+	if tls != nil {
+		caBytes = tls.CABundle
+		serverCertBytes = tls.ServerCert
+	}
+	hasConversion := false
+	for _, crd := range art.CRDs {
+		if crd.Spec.Conversion != nil && crd.Spec.Conversion.Strategy == apiextensionsv1.WebhookConverter {
+			hasConversion = true
+			break
+		}
+		if cfg, ok := target.FindCRD(crd.Spec.Names.Plural); ok && cfg.Conversion && len(crd.Spec.Versions) > 1 {
+			hasConversion = true
+			break
+		}
+	}
+	needsWebhookTLS := art.ValidatingWebhook != nil || art.MutatingWebhook != nil || hasConversion
+
 	crds := make([]*apiextensionsv1.CustomResourceDefinition, 0, len(art.CRDs))
 	for _, crd := range art.CRDs {
 		c := crd.DeepCopy()
@@ -529,7 +570,7 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 		if cfg, ok := target.FindCRD(c.Spec.Names.Plural); ok {
 			crdCfg = &cfg
 		}
-		wireCRDConversion(c, crdCfg, operatorNS, op.WebhookServiceName, tls.CABundle, "")
+		wireCRDConversion(c, crdCfg, operatorNS, op.WebhookServiceName, caBytes, "")
 		crds = append(crds, c)
 	}
 
@@ -548,18 +589,24 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: clusterRole.Name},
 		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: sa.Name, Namespace: operatorNS}},
 	}
-	secret := &corev1.Secret{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
-		ObjectMeta: metav1.ObjectMeta{Name: op.WebhookTLSSecretName, Namespace: operatorNS, Labels: labels},
-		Type:       corev1.SecretTypeTLS,
-		Data: map[string][]byte{
-			"ca.crt":  tls.CABundle,
-			"tls.crt": tls.ServerCert,
-			"tls.key": tls.ServerKey,
-		},
+	var secret *corev1.Secret
+	if needsWebhookTLS && tls != nil {
+		secret = &corev1.Secret{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+			ObjectMeta: metav1.ObjectMeta{Name: op.WebhookTLSSecretName, Namespace: operatorNS, Labels: labels},
+			Type:       corev1.SecretTypeTLS,
+			Data: map[string][]byte{
+				"ca.crt":  tls.CABundle,
+				"tls.crt": tls.ServerCert,
+				"tls.key": tls.ServerKey,
+			},
+		}
 	}
-	dep := normalizeOperatorDeployment(art.Deployment, op, operatorNS, "main", "", "", false, image, labels, tls.ServerCert, "")
-	svc := buildWebhookService(op, operatorNS, "main", labels)
+	dep := normalizeOperatorDeployment(art.Deployment, op, operatorNS, "main", "", "main", target.BaseGroup, target.BaseGroup, "", false, needsWebhookTLS, image, labels, serverCertBytes, "")
+	var svc *corev1.Service
+	if needsWebhookTLS {
+		svc = buildWebhookService(op, operatorNS, "main", labels)
+	}
 
 	nsSelector := &metav1.LabelSelector{
 		MatchLabels: map[string]string{
@@ -577,11 +624,11 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 
 	var vwc *admissionregistrationv1.ValidatingWebhookConfiguration
 	if art.ValidatingWebhook != nil {
-		vwc = hardenValidatingWebhook(art.ValidatingWebhook, "app-operator-main-validating", operatorNS, op.WebhookServiceName, tls.CABundle, "", labels, nsSelector, objSelector)
+		vwc = hardenValidatingWebhook(art.ValidatingWebhook, "app-operator-main-validating", operatorNS, op.WebhookServiceName, caBytes, "", labels, nsSelector, objSelector)
 	}
 	var mwc *admissionregistrationv1.MutatingWebhookConfiguration
 	if art.MutatingWebhook != nil {
-		mwc = hardenMutatingWebhook(art.MutatingWebhook, "app-operator-main-mutating", operatorNS, op.WebhookServiceName, tls.CABundle, "", labels, nsSelector, objSelector)
+		mwc = hardenMutatingWebhook(art.MutatingWebhook, "app-operator-main-mutating", operatorNS, op.WebhookServiceName, caBytes, "", labels, nsSelector, objSelector)
 	}
 
 	return &Bundle{
@@ -956,8 +1003,8 @@ func wireCRDConversion(crd *apiextensionsv1.CustomResourceDefinition, crdCfg *co
 func normalizeOperatorDeployment(
 	base *appsv1.Deployment,
 	op config.OperatorConfig,
-	nsName, handlerID, previewID, managedPrefix string,
-	shardMode bool,
+	nsName, handlerID, previewID, modeStr, baseGroup, targetGroup, managedPrefix string,
+	shardMode, needsWebhookTLS bool,
 	image string,
 	extraLabels map[string]string,
 	tlsCertPEM []byte,
@@ -965,15 +1012,27 @@ func normalizeOperatorDeployment(
 ) *appsv1.Deployment {
 	replicas := int32(1)
 	runAsNonRoot := true
-	runAsUser := int64(65532)
+	podRunAsUser := int64(65532)
 	allowPrivilegeEscalation := false
 	readOnlyRootFS := true
 
-	labels := mergeMaps(extraLabels, map[string]string{
-		"app.kubernetes.io/name":        op.DeploymentName,
-		"app.kubernetes.io/instance":    handlerID,
-		"staging.example.io/managed-by": config.LabelManagedByValue,
-	})
+	webhookPort := op.WebhookPort
+	if webhookPort <= 0 {
+		webhookPort = 9443
+	}
+	healthPort := op.HealthPort
+	if healthPort <= 0 {
+		healthPort = 8081
+	}
+	certDir := op.WebhookCertDir
+	if strings.TrimSpace(certDir) == "" {
+		certDir = "/tmp/k8s-webhook-server/serving-certs"
+	}
+
+	labels := mergeMaps(op.ExtraPodLabels, mergeMaps(extraLabels, map[string]string{
+		"app.kubernetes.io/name":     op.DeploymentName,
+		"app.kubernetes.io/instance": handlerID,
+	}))
 	selectorLabels := map[string]string{
 		"app.kubernetes.io/name":     op.DeploymentName,
 		"app.kubernetes.io/instance": handlerID,
@@ -985,6 +1044,12 @@ func normalizeOperatorDeployment(
 	} else {
 		dep = &appsv1.Deployment{}
 	}
+	if dep.Spec.Template.Spec.SecurityContext != nil &&
+		dep.Spec.Template.Spec.SecurityContext.RunAsUser != nil &&
+		*dep.Spec.Template.Spec.SecurityContext.RunAsUser > 0 {
+		podRunAsUser = *dep.Spec.Template.Spec.SecurityContext.RunAsUser
+	}
+
 	dep.TypeMeta = metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"}
 	dep.Name = op.DeploymentName
 	dep.Namespace = nsName
@@ -1004,7 +1069,7 @@ func normalizeOperatorDeployment(
 	dep.Spec.Template.Spec.ServiceAccountName = op.ServiceAccountName
 	dep.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{
 		RunAsNonRoot: &runAsNonRoot,
-		RunAsUser:    &runAsUser,
+		RunAsUser:    &podRunAsUser,
 		SeccompProfile: &corev1.SeccompProfile{
 			Type: corev1.SeccompProfileTypeRuntimeDefault,
 		},
@@ -1016,73 +1081,164 @@ func normalizeOperatorDeployment(
 	}
 	c.Name = "manager"
 	c.Image = image
-	c.ImagePullPolicy = corev1.PullIfNotPresent
+	if c.ImagePullPolicy == "" {
+		c.ImagePullPolicy = corev1.PullIfNotPresent
+	}
+
 	shardVal := "false"
 	if shardMode {
 		shardVal = "true"
 	}
-	args := c.Args
-	args = upsertArg(args, "--handler-id", handlerID)
-	args = upsertArg(args, "--preview-id", previewID)
-	args = upsertArg(args, "--shard-mode", shardVal)
-	args = upsertArg(args, "--managed-namespace-prefix", managedPrefix)
-	args = upsertArg(args, "--metrics-bind-address", "0")
-	args = upsertArg(args, "--health-probe-bind-address", ":8081")
-	args = upsertArg(args, "--webhook-cert-dir", "/tmp/k8s-webhook-server/serving-certs")
-	args = upsertArg(args, "--webhook-port", "9443")
+
+	// Inject standard APISLICE_* environment variables while preserving existing env vars.
+	c.Env = upsertEnv(c.Env, "APISLICE_PREVIEW_ID", previewID)
+	c.Env = upsertEnv(c.Env, "APISLICE_MODE", modeStr)
+	c.Env = upsertEnv(c.Env, "APISLICE_MANAGED_NAMESPACE_PREFIX", managedPrefix)
+	c.Env = upsertEnv(c.Env, "APISLICE_SYSTEM_NAMESPACE", nsName)
+	c.Env = upsertEnv(c.Env, "APISLICE_TARGET_GROUP", targetGroup)
+	c.Env = upsertEnv(c.Env, "APISLICE_BASE_GROUP", baseGroup)
+
+	// Expand and upsert opt-in operator.args only; never force proprietary CLI flags.
+	replacer := strings.NewReplacer(
+		"{{.HandlerID}}", handlerID,
+		"{{.PreviewID}}", previewID,
+		"{{.ShardMode}}", shardVal,
+		"{{.ManagedNamespacePrefix}}", managedPrefix,
+		"{{.SystemNamespace}}", nsName,
+		"{{.WebhookCertDir}}", certDir,
+		"{{.WebhookPort}}", fmt.Sprintf("%d", webhookPort),
+		"{{.TargetGroup}}", targetGroup,
+		"{{.BaseGroup}}", baseGroup,
+	)
+	args := append([]string(nil), c.Args...)
+	for _, rawArg := range op.Args {
+		expanded := replacer.Replace(rawArg)
+		if strings.HasPrefix(expanded, "--") {
+			if eq := strings.IndexByte(expanded, '='); eq > 2 {
+				args = upsertArg(args, expanded[:eq], expanded[eq+1:])
+				continue
+			}
+		}
+		if !slices.Contains(args, expanded) {
+			args = append(args, expanded)
+		}
+	}
 	c.Args = args
-	c.Ports = []corev1.ContainerPort{
-		{Name: "webhook", ContainerPort: 9443, Protocol: corev1.ProtocolTCP},
-		{Name: "health", ContainerPort: 8081, Protocol: corev1.ProtocolTCP},
+
+	ports := append([]corev1.ContainerPort(nil), c.Ports...)
+	if needsWebhookTLS {
+		ports = upsertContainerPort(ports, "webhook", webhookPort)
+	}
+	hasHealthPort := false
+	for _, p := range ports {
+		if p.ContainerPort == healthPort {
+			hasHealthPort = true
+			break
+		}
+	}
+	if !hasHealthPort {
+		ports = append(ports, corev1.ContainerPort{Name: "health", ContainerPort: healthPort, Protocol: corev1.ProtocolTCP})
+	}
+	c.Ports = ports
+
+	containerRunAsUser := podRunAsUser
+	if c.SecurityContext != nil && c.SecurityContext.RunAsUser != nil && *c.SecurityContext.RunAsUser > 0 {
+		containerRunAsUser = *c.SecurityContext.RunAsUser
 	}
 	c.SecurityContext = &corev1.SecurityContext{
 		RunAsNonRoot:             &runAsNonRoot,
-		RunAsUser:                &runAsUser,
+		RunAsUser:                &containerRunAsUser,
 		AllowPrivilegeEscalation: &allowPrivilegeEscalation,
 		ReadOnlyRootFilesystem:   &readOnlyRootFS,
 		Capabilities: &corev1.Capabilities{
 			Drop: []corev1.Capability{"ALL"},
 		},
 	}
-	c.VolumeMounts = []corev1.VolumeMount{
-		{
+
+	var mounts []corev1.VolumeMount
+	for _, m := range c.VolumeMounts {
+		if m.Name == "webhook-certs" {
+			continue
+		}
+		mounts = append(mounts, m)
+	}
+	if needsWebhookTLS {
+		mounts = append(mounts, corev1.VolumeMount{
 			Name:      "webhook-certs",
-			MountPath: "/tmp/k8s-webhook-server/serving-certs",
+			MountPath: certDir,
 			ReadOnly:  true,
-		},
+		})
 	}
-	c.LivenessProbe = &corev1.Probe{
-		ProbeHandler: corev1.ProbeHandler{
-			HTTPGet: &corev1.HTTPGetAction{
-				Path: "/healthz",
-				Port: intstr.FromInt32(8081),
+	c.VolumeMounts = mounts
+
+	if c.LivenessProbe == nil {
+		c.LivenessProbe = &corev1.Probe{
+			ProbeHandler: corev1.ProbeHandler{
+				HTTPGet: &corev1.HTTPGetAction{
+					Path: "/healthz",
+					Port: intstr.FromInt32(healthPort),
+				},
 			},
-		},
-		InitialDelaySeconds: 5,
-		PeriodSeconds:       10,
+			InitialDelaySeconds: 5,
+			PeriodSeconds:       10,
+		}
 	}
-	c.ReadinessProbe = &corev1.Probe{
-		ProbeHandler: corev1.ProbeHandler{
-			HTTPGet: &corev1.HTTPGetAction{
-				Path: "/readyz",
-				Port: intstr.FromInt32(8081),
+	if c.ReadinessProbe == nil {
+		c.ReadinessProbe = &corev1.Probe{
+			ProbeHandler: corev1.ProbeHandler{
+				HTTPGet: &corev1.HTTPGetAction{
+					Path: "/readyz",
+					Port: intstr.FromInt32(healthPort),
+				},
 			},
-		},
-		InitialDelaySeconds: 2,
-		PeriodSeconds:       3,
+			InitialDelaySeconds: 2,
+			PeriodSeconds:       3,
+		}
 	}
 	dep.Spec.Template.Spec.Containers = []corev1.Container{c}
-	dep.Spec.Template.Spec.Volumes = []corev1.Volume{
-		{
+
+	var vols []corev1.Volume
+	for _, v := range dep.Spec.Template.Spec.Volumes {
+		if v.Name == "webhook-certs" {
+			continue
+		}
+		vols = append(vols, v)
+	}
+	if needsWebhookTLS {
+		vols = append(vols, corev1.Volume{
 			Name: "webhook-certs",
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
 					SecretName: op.WebhookTLSSecretName,
 				},
 			},
-		},
+		})
 	}
+	dep.Spec.Template.Spec.Volumes = vols
 	return dep
+}
+
+func upsertEnv(envs []corev1.EnvVar, name, value string) []corev1.EnvVar {
+	for i, e := range envs {
+		if e.Name == name {
+			envs[i].Value = value
+			envs[i].ValueFrom = nil
+			return envs
+		}
+	}
+	return append(envs, corev1.EnvVar{Name: name, Value: value})
+}
+
+func upsertContainerPort(ports []corev1.ContainerPort, name string, port int32) []corev1.ContainerPort {
+	for i, p := range ports {
+		if p.Name == name || p.ContainerPort == port {
+			ports[i].Name = name
+			ports[i].ContainerPort = port
+			ports[i].Protocol = corev1.ProtocolTCP
+			return ports
+		}
+	}
+	return append(ports, corev1.ContainerPort{Name: name, ContainerPort: port, Protocol: corev1.ProtocolTCP})
 }
 
 func upsertArg(args []string, key, value string) []string {
@@ -1097,6 +1253,10 @@ func upsertArg(args []string, key, value string) []string {
 }
 
 func buildWebhookService(op config.OperatorConfig, nsName, instance string, extraLabels map[string]string) *corev1.Service {
+	webhookPort := op.WebhookPort
+	if webhookPort <= 0 {
+		webhookPort = 9443
+	}
 	return &corev1.Service{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -1113,7 +1273,7 @@ func buildWebhookService(op config.OperatorConfig, nsName, instance string, extr
 				{
 					Name:       "webhook",
 					Port:       443,
-					TargetPort: intstr.FromInt32(9443),
+					TargetPort: intstr.FromInt32(webhookPort),
 					Protocol:   corev1.ProtocolTCP,
 				},
 			},
@@ -1130,14 +1290,28 @@ func psaRestrictedLabels() map[string]string {
 	}
 }
 
-func buildSystemNetworkPolicy(op config.OperatorConfig, nsName, instance string, extraLabels map[string]string) *networkingv1.NetworkPolicy {
+func buildSystemNetworkPolicy(op config.OperatorConfig, nsName, instance string, includeWebhook bool, extraLabels map[string]string) *networkingv1.NetworkPolicy {
 	tcp := corev1.ProtocolTCP
 	udp := corev1.ProtocolUDP
-	port9443 := intstr.FromInt32(9443)
-	port8081 := intstr.FromInt32(8081)
+	webhookPortNum := op.WebhookPort
+	if webhookPortNum <= 0 {
+		webhookPortNum = 9443
+	}
+	healthPortNum := op.HealthPort
+	if healthPortNum <= 0 {
+		healthPortNum = 8081
+	}
+	portWebhook := intstr.FromInt32(webhookPortNum)
+	portHealth := intstr.FromInt32(healthPortNum)
 	port53 := intstr.FromInt32(53)
 	port443 := intstr.FromInt32(443)
 	port6443 := intstr.FromInt32(6443)
+
+	var ingressPorts []networkingv1.NetworkPolicyPort
+	if includeWebhook {
+		ingressPorts = append(ingressPorts, networkingv1.NetworkPolicyPort{Protocol: &tcp, Port: &portWebhook})
+	}
+	ingressPorts = append(ingressPorts, networkingv1.NetworkPolicyPort{Protocol: &tcp, Port: &portHealth})
 
 	return &networkingv1.NetworkPolicy{
 		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
@@ -1159,10 +1333,7 @@ func buildSystemNetworkPolicy(op config.OperatorConfig, nsName, instance string,
 			},
 			Ingress: []networkingv1.NetworkPolicyIngressRule{
 				{
-					Ports: []networkingv1.NetworkPolicyPort{
-						{Protocol: &tcp, Port: &port9443},
-						{Protocol: &tcp, Port: &port8081},
-					},
+					Ports: ingressPorts,
 				},
 			},
 			Egress: []networkingv1.NetworkPolicyEgressRule{

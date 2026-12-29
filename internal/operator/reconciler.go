@@ -332,15 +332,19 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	setCondition(&ps.Status.Conditions, ps.Generation, "GuardrailPassed", metav1.ConditionTrue, "Passed", "all guardrails satisfied")
 
 	var certNotAfter time.Time
-	if tlsBundle != nil {
+	var digestTLS *certs.Bundle
+	if bundle.Secret != nil && tlsBundle != nil {
 		certNotAfter = tlsBundle.NotAfter.UTC().Truncate(time.Second)
-	} else if sec, secErr := r.KubeClients.Kube.CoreV1().Secrets(systemNS).Get(ctx, opCfg.WebhookTLSSecretName, metav1.GetOptions{}); secErr == nil {
-		if na, parseErr := certs.ParseLeafNotAfter(sec.Data["tls.crt"]); parseErr == nil {
-			certNotAfter = na.UTC().Truncate(time.Second)
+		digestTLS = tlsBundle
+	} else if bundle.Certificate != nil {
+		if sec, secErr := r.KubeClients.Kube.CoreV1().Secrets(systemNS).Get(ctx, opCfg.WebhookTLSSecretName, metav1.GetOptions{}); secErr == nil {
+			if na, parseErr := certs.ParseLeafNotAfter(sec.Data["tls.crt"]); parseErr == nil {
+				certNotAfter = na.UTC().Truncate(time.Second)
+			}
 		}
 	}
 
-	digest := computeBundleDigest(&ps, docs, tlsBundle, certIssuerRef, certTTL)
+	digest := computeBundleDigest(&ps, docs, digestTLS, certIssuerRef, certTTL)
 	crdRecords := state.NewCRDRecords(target, targetGroup)
 	var crdNames []string
 	for _, c := range bundle.CRDs {
@@ -348,7 +352,13 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	primary := target.PrimaryCRD()
 	owned := state.NewOwnedResourcesWithOperator(ps.Spec.PreviewID, mode, opCfg, crdNames, bundle.ValidatingWebhook != nil, bundle.MutatingWebhook != nil, bundle.TenantNSNames)
-	if certIssuerRef != nil {
+	if bundle.Service == nil {
+		owned.Service = ""
+	}
+	if bundle.Secret == nil && bundle.Certificate == nil {
+		owned.TLSSecret = ""
+		owned.TLSCertificate = ""
+	} else if certIssuerRef != nil {
 		owned.TLSCertificate = opCfg.WebhookTLSSecretName
 	}
 	if bundle.NetworkPolicy != nil {
@@ -728,11 +738,33 @@ func buildTargetConfig(ps *platformv1alpha1.PreviewSlice) (*config.TargetConfig,
 	}
 	var op *config.OperatorConfig
 	if ps.Spec.Operator != nil {
+		var extraNS, extraPod map[string]string
+		if len(ps.Spec.Operator.ExtraNamespaceLabels) > 0 {
+			extraNS = make(map[string]string, len(ps.Spec.Operator.ExtraNamespaceLabels))
+			for k, v := range ps.Spec.Operator.ExtraNamespaceLabels {
+				extraNS[k] = v
+			}
+		}
+		if len(ps.Spec.Operator.ExtraPodLabels) > 0 {
+			extraPod = make(map[string]string, len(ps.Spec.Operator.ExtraPodLabels))
+			for k, v := range ps.Spec.Operator.ExtraPodLabels {
+				extraPod[k] = v
+			}
+		}
 		op = &config.OperatorConfig{
 			ServiceAccountName:   ps.Spec.Operator.ServiceAccountName,
 			DeploymentName:       ps.Spec.Operator.DeploymentName,
 			WebhookServiceName:   ps.Spec.Operator.WebhookServiceName,
 			WebhookTLSSecretName: ps.Spec.Operator.WebhookTLSSecretName,
+			Args:                 append([]string(nil), ps.Spec.Operator.Args...),
+			WebhookCertDir:       ps.Spec.Operator.WebhookCertDir,
+			WebhookPort:          ps.Spec.Operator.WebhookPort,
+			HealthPort:           ps.Spec.Operator.HealthPort,
+			ExtraNamespaceLabels: extraNS,
+			ExtraPodLabels:       extraPod,
+		}
+		if err := config.ValidateOperatorConfig(op); err != nil {
+			return nil, fmt.Errorf("invalid spec.operator: %w", err)
 		}
 	}
 	var extra []config.AllowedResourceRule

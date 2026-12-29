@@ -52,6 +52,54 @@ func TestGenerateForAppOperator(t *testing.T) {
 	if reloaded.BaseGroup != cfg.BaseGroup || len(reloaded.CRDs) != 2 {
 		t.Fatalf("reloaded config mismatch: %+v", reloaded)
 	}
+	if reloaded.DefaultMode != config.ModeGroup {
+		t.Fatalf("expected defaultMode=group, got %q", reloaded.DefaultMode)
+	}
+	if reloaded.ControllerGen == nil || reloaded.ControllerGen.RBACRoleName != "app-operator-role" {
+		t.Fatalf("expected detected rbacRoleName=app-operator-role, got %+v", reloaded.ControllerGen)
+	}
+	if len(reloaded.CRDs[0].ProbeSpec) == 0 {
+		t.Fatalf("expected probeSpec extracted from config/samples, got %+v", reloaded.CRDs)
+	}
+}
+
+func TestGenerateWebhooklessLegacyControllersLayout(t *testing.T) {
+	dir := t.TempDir()
+	for _, rel := range []string{"config/crd/bases", "controllers", "api/v1alpha1"} {
+		if err := os.MkdirAll(filepath.Join(dir, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	crdYAML := `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: widgets.widgets.example.io
+spec:
+  group: widgets.example.io
+  names:
+    kind: Widget
+    plural: widgets
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+`
+	if err := os.WriteFile(filepath.Join(dir, "config/crd/bases/widgets.widgets.example.io.yaml"), []byte(crdYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "api/v1alpha1/groupversion_info.go"), []byte("package v1alpha1\nconst GroupName = \"widgets.example.io\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := Generate(Options{SourceDir: dir})
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	if cfg.DefaultMode != config.ModeGroup {
+		t.Fatalf("expected defaultMode=group, got %q", cfg.DefaultMode)
+	}
+	if cfg.ControllerGen == nil || cfg.ControllerGen.RBACRoleName != "manager-role" || cfg.ControllerGen.InternalPaths != "./controllers/..." {
+		t.Fatalf("unexpected controllerGen defaults: %+v", cfg.ControllerGen)
+	}
 }
 
 func TestGenerateFailsWithoutCRDs(t *testing.T) {

@@ -22,10 +22,10 @@ on:
         type: string
         default: ""
       mode:
-        description: "Slice mode: auto, group, or shard"
+        description: "Slice mode: group, auto, or shard"
         required: false
         type: string
-        default: auto
+        default: group
       base-ref:
         description: "Git base ref used by --mode=auto to detect API/CRD diffs"
         required: false
@@ -62,10 +62,30 @@ on:
         type: string
         default: 120s
       skip-build:
-        description: "Skip image build inside apislice apply"
+        description: "Skip image build inside apislice apply/render"
         required: false
         type: boolean
         default: true
+      push-image:
+        description: "Push built container image to registry (recommended for --mode=group when skip-build is false)"
+        required: false
+        type: boolean
+        default: false
+      dockerfile:
+        description: "Optional Dockerfile path relative to source-dir when building"
+        required: false
+        type: string
+        default: ""
+      main-pkg:
+        description: "Optional Go main package path when building (default ./cmd/main.go)"
+        required: false
+        type: string
+        default: ""
+      platform:
+        description: "Optional target image platform when building (e.g. linux/amd64)"
+        required: false
+        type: string
+        default: ""
       kube-context:
         description: "Explicit kubeconfig context name"
         required: false
@@ -204,6 +224,10 @@ jobs:
           USE_OPERATOR: ${{ inputs.use-operator }}
           WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
           SKIP_BUILD: ${{ inputs.skip-build }}
+          PUSH_IMAGE: ${{ inputs.push-image }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          MAIN_PKG: ${{ inputs.main-pkg }}
+          PLATFORM: ${{ inputs.platform }}
           ENFORCE_PSA_RESTRICTED: ${{ inputs.enforce-psa-restricted }}
           NETWORK_POLICY: ${{ inputs.network-policy }}
           KUBE_CONTEXT: ${{ inputs.kube-context }}
@@ -218,6 +242,35 @@ jobs:
           BUILD_ARGS=()
           if [ "$SKIP_BUILD" = "true" ]; then
             BUILD_ARGS+=(--skip-build)
+          else
+            if [ "$PUSH_IMAGE" = "true" ]; then
+              BUILD_ARGS+=(--push)
+            fi
+            if [ -n "$DOCKERFILE" ]; then
+              BUILD_ARGS+=(--dockerfile "$DOCKERFILE")
+            fi
+            if [ -n "$MAIN_PKG" ]; then
+              BUILD_ARGS+=(--main-pkg "$MAIN_PKG")
+            fi
+            if [ -n "$PLATFORM" ]; then
+              BUILD_ARGS+=(--platform "$PLATFORM")
+            fi
+          fi
+          RENDER_BUILD_ARGS=()
+          if [ "$SKIP_BUILD" != "true" ]; then
+            RENDER_BUILD_ARGS+=(--build)
+            if [ "$PUSH_IMAGE" = "true" ]; then
+              RENDER_BUILD_ARGS+=(--push)
+            fi
+            if [ -n "$DOCKERFILE" ]; then
+              RENDER_BUILD_ARGS+=(--dockerfile "$DOCKERFILE")
+            fi
+            if [ -n "$MAIN_PKG" ]; then
+              RENDER_BUILD_ARGS+=(--main-pkg "$MAIN_PKG")
+            fi
+            if [ -n "$PLATFORM" ]; then
+              RENDER_BUILD_ARGS+=(--platform "$PLATFORM")
+            fi
           fi
           IMG_ARGS=()
           if [ -n "$IMAGE" ]; then
@@ -245,6 +298,7 @@ jobs:
               --controller-gen "$CONTROLLER_GEN_BIN" \
               --emit-cr \
               --out "${RUNNER_TEMP}/apislice-render" \
+              "${RENDER_BUILD_ARGS[@]}" \
               "${IMG_ARGS[@]}" \
               "${CERT_ARGS[@]}" \
               "${SEC_ARGS[@]}"
@@ -308,6 +362,7 @@ jobs:
         if: always() && inputs.action == 'apply'
         env:
           PREVIEW_ID: ${{ inputs.preview-id }}
+          USE_OPERATOR: ${{ inputs.use-operator }}
           INCLUDE_EVENTS: ${{ inputs.include-events }}
           KUBE_CONTEXT: ${{ inputs.kube-context }}
         run: |
@@ -317,11 +372,13 @@ jobs:
           if [ -n "$KUBE_CONTEXT" ]; then
             CTX_ARGS+=(--context "$KUBE_CONTEXT")
           fi
-          EVENT_ARGS=()
-          if [ "$INCLUDE_EVENTS" = "true" ]; then
-            EVENT_ARGS+=(--events)
+          STATUS_ARGS=()
+          if [ "$USE_OPERATOR" = "true" ]; then
+            STATUS_ARGS+=(--from-previewslice)
+          elif [ "$INCLUDE_EVENTS" = "true" ]; then
+            STATUS_ARGS+=(--events)
           fi
-          if "$APISLICE_BIN" status --id "$PREVIEW_ID" --json --kubeconfig "$KCFG" "${CTX_ARGS[@]}" "${EVENT_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.json"; then
+          if "$APISLICE_BIN" status --id "$PREVIEW_ID" --json --kubeconfig "$KCFG" "${CTX_ARGS[@]}" "${STATUS_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.json"; then
             jq -r '
               "preview-id=" + .record.previewID,
               "mode=" + (.record.mode // "group"),
@@ -330,7 +387,7 @@ jobs:
               "applyset-id=" + .record.applySetID
             ' "${RUNNER_TEMP}/apislice-status.json" >> "$GITHUB_OUTPUT"
           fi
-          if "$APISLICE_BIN" status --id "$PREVIEW_ID" --markdown --kubeconfig "$KCFG" "${CTX_ARGS[@]}" "${EVENT_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.md"; then
+          if "$APISLICE_BIN" status --id "$PREVIEW_ID" --markdown --kubeconfig "$KCFG" "${CTX_ARGS[@]}" "${STATUS_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.md"; then
             cat "${RUNNER_TEMP}/apislice-status.md" >> "$GITHUB_STEP_SUMMARY"
           fi
 

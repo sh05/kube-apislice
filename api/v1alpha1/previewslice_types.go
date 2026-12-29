@@ -15,12 +15,18 @@ type PreviewSliceCRD struct {
 	VersionProbeSpecsJSON map[string]string `json:"versionProbeSpecsJSON,omitempty"`
 }
 
-// PreviewSliceOperator optionally overrides operator Kubernetes resource names.
+// PreviewSliceOperator optionally overrides operator Kubernetes resource names, ports, args, and extra labels.
 type PreviewSliceOperator struct {
-	ServiceAccountName   string `json:"serviceAccountName,omitempty"`
-	DeploymentName       string `json:"deploymentName,omitempty"`
-	WebhookServiceName   string `json:"webhookServiceName,omitempty"`
-	WebhookTLSSecretName string `json:"webhookTLSSecretName,omitempty"`
+	ServiceAccountName   string            `json:"serviceAccountName,omitempty"`
+	DeploymentName       string            `json:"deploymentName,omitempty"`
+	WebhookServiceName   string            `json:"webhookServiceName,omitempty"`
+	WebhookTLSSecretName string            `json:"webhookTLSSecretName,omitempty"`
+	Args                 []string          `json:"args,omitempty"`
+	WebhookCertDir       string            `json:"webhookCertDir,omitempty"`
+	WebhookPort          int32             `json:"webhookPort,omitempty"`
+	HealthPort           int32             `json:"healthPort,omitempty"`
+	ExtraNamespaceLabels map[string]string `json:"extraNamespaceLabels,omitempty"`
+	ExtraPodLabels       map[string]string `json:"extraPodLabels,omitempty"`
 }
 
 // PreviewSliceAllowedResource declares extra non-forbidden RBAC allowlist entries.

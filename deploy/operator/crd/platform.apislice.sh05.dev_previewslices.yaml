@@ -177,10 +177,30 @@ spec:
                 description: Operator optionally overrides default operator resource
                   names.
                 properties:
+                  args:
+                    items:
+                      type: string
+                    type: array
                   deploymentName:
                     type: string
+                  extraNamespaceLabels:
+                    additionalProperties:
+                      type: string
+                    type: object
+                  extraPodLabels:
+                    additionalProperties:
+                      type: string
+                    type: object
+                  healthPort:
+                    format: int32
+                    type: integer
                   serviceAccountName:
                     type: string
+                  webhookCertDir:
+                    type: string
+                  webhookPort:
+                    format: int32
+                    type: integer
                   webhookServiceName:
                     type: string
                   webhookTLSSecretName:

@@ -50,3 +50,22 @@ apiDiffPaths:
   - config/crd/
   - apislice.yaml
 sharedContractAllowlist: []
+defaultMode: auto
+operator:
+  serviceAccountName: app-operator
+  deploymentName: app-operator
+  webhookServiceName: app-operator-webhook
+  webhookTLSSecretName: app-operator-webhook-tls
+  extraNamespaceLabels:
+    staging.example.io/workload-namespace: "true"
+  extraPodLabels:
+    staging.example.io/managed-by: apislice
+  args:
+    - --handler-id={{.HandlerID}}
+    - --preview-id={{.PreviewID}}
+    - --shard-mode={{.ShardMode}}
+    - --managed-namespace-prefix={{.ManagedNamespacePrefix}}
+    - --metrics-bind-address=0
+    - --health-probe-bind-address=:8081
+    - --webhook-cert-dir={{.WebhookCertDir}}
+    - --webhook-port={{.WebhookPort}}

@@ -40,6 +40,7 @@ type RewriteResult struct {
 
 var (
 	groupNameMarkerRe = regexp.MustCompile(`(\+groupName=)(\S+)`)
+	rbacGroupsRe      = regexp.MustCompile(`groups=([^,\s]+)`)
 	apiVersionRe      = regexp.MustCompile(`(apiVersion:\s*)([^\s#]+)`)
 )
 
@@ -271,31 +272,54 @@ func rewriteGoFile(path, baseGroup, targetGroup, baseDashed, targetDashed string
 		edits = append(edits, edit{start: s, end: e, text: text})
 	}
 
-	// 1. Rewrite schema.GroupVersion{Group: "<baseGroup>"} string literals via AST.
+	// 1. Rewrite schema.GroupVersion{,Kind,Resource} / GroupResource {Group: "<baseGroup>"} and const/var GroupName/Group/APIGroup literals via AST.
+	targetLitTypes := map[string]bool{
+		"GroupVersion":         true,
+		"GroupVersionKind":     true,
+		"GroupResource":        true,
+		"GroupVersionResource": true,
+	}
+	targetVarNames := map[string]bool{
+		"GroupName": true,
+		"Group":     true,
+		"APIGroup":  true,
+	}
 	ast.Inspect(file, func(n ast.Node) bool {
-		lit, ok := n.(*ast.CompositeLit)
-		if !ok {
-			return true
-		}
-		sel, ok := lit.Type.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "GroupVersion" {
-			return true
-		}
-		for _, elt := range lit.Elts {
-			kv, ok := elt.(*ast.KeyValueExpr)
-			if !ok {
-				continue
+		switch node := n.(type) {
+		case *ast.CompositeLit:
+			sel, ok := node.Type.(*ast.SelectorExpr)
+			if !ok || !targetLitTypes[sel.Sel.Name] {
+				return true
 			}
-			key, ok := kv.Key.(*ast.Ident)
-			if !ok || key.Name != "Group" {
-				continue
+			for _, elt := range node.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				key, ok := kv.Key.(*ast.Ident)
+				if !ok || key.Name != "Group" {
+					continue
+				}
+				val, ok := kv.Value.(*ast.BasicLit)
+				if !ok || val.Kind != token.STRING {
+					continue
+				}
+				if val.Value == `"`+baseGroup+`"` || val.Value == "`"+baseGroup+"`" {
+					addEdit(val.Pos(), val.End(), `"`+targetGroup+`"`)
+				}
 			}
-			val, ok := kv.Value.(*ast.BasicLit)
-			if !ok || val.Kind != token.STRING {
-				continue
-			}
-			if val.Value == `"`+baseGroup+`"` {
-				addEdit(val.Pos(), val.End(), `"`+targetGroup+`"`)
+		case *ast.ValueSpec:
+			for i, name := range node.Names {
+				if !targetVarNames[name.Name] || i >= len(node.Values) {
+					continue
+				}
+				val, ok := node.Values[i].(*ast.BasicLit)
+				if !ok || val.Kind != token.STRING {
+					continue
+				}
+				if val.Value == `"`+baseGroup+`"` || val.Value == "`"+baseGroup+"`" {
+					addEdit(val.Pos(), val.End(), `"`+targetGroup+`"`)
+				}
 			}
 		}
 		return true
@@ -349,7 +373,24 @@ func rewriteKubebuilderComment(text, baseGroup, targetGroup, baseDashed, targetD
 			return m
 		})
 	case strings.Contains(text, "+kubebuilder:rbac:"):
-		return strings.ReplaceAll(text, "groups="+baseGroup, "groups="+targetGroup)
+		return rbacGroupsRe.ReplaceAllStringFunc(text, func(m string) string {
+			sub := rbacGroupsRe.FindStringSubmatch(m)
+			if len(sub) != 2 {
+				return m
+			}
+			parts := strings.Split(sub[1], ";")
+			changed := false
+			for i, p := range parts {
+				if p == baseGroup {
+					parts[i] = targetGroup
+					changed = true
+				}
+			}
+			if !changed {
+				return m
+			}
+			return "groups=" + strings.Join(parts, ";")
+		})
 	case strings.Contains(text, "+kubebuilder:webhook:"):
 		updated := replaceAvoidingTarget(text, baseGroup, targetGroup)
 		updated = replaceAvoidingTarget(updated, baseDashed, targetDashed)

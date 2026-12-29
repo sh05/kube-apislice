@@ -216,10 +216,9 @@ func NewCRDRecords(target *config.TargetConfig, targetGroup string) []CRDRecord 
 // NewVerificationScope returns the explicit staging verification matrix for a slice.
 func NewVerificationScope(mode config.SliceMode, baseGroup, targetGroup string, crds []CRDRecord) VerificationScope {
 	verified := []string{
-		"Controller-created runtime Namespaces carry staging.example.io/workload-namespace=true and are evaluated by shared staging policies",
-		"Standard apps/v1 Deployments created inside runtime Namespaces are validated by shared staging ValidatingAdmissionPolicy",
-		"Standard v1 Services created inside runtime Namespaces are reconciled by shared staging staging-policy-controller into NetworkPolicies",
+		"Standard resources created inside slice namespaces are evaluated by shared staging cluster policies and controllers",
 		"Preview controller Namespace and workload mutations are fenced to its own as-<id>-* prefix via ValidatingAdmissionPolicy",
+		"Slice teardown preserves CRs, webhooks, conversion backends, and namespaces until CR finalizers and managed runtime namespaces finish deleting",
 	}
 	if mode == config.ModeShard {
 		verified = append(verified, fmt.Sprintf("Shared base CRDs (%s) are unchanged; webhooks and reconcilers are isolated via %s label", baseGroup, config.LabelPreviewID))

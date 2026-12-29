@@ -294,3 +294,64 @@ func TestParseAllowedExtraResourcesFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultModeAndValidateOperatorConfig(t *testing.T) {
+	dir := t.TempDir()
+	content := `name: vanilla-op
+baseGroup: widgets.example.io
+crds:
+  - kind: Widget
+    plural: widgets
+    versions: [v1alpha1]
+operator:
+  args: ["--leader-elect=false"]
+  webhookCertDir: /tmp/certs
+  webhookPort: 9443
+  healthPort: 8081
+  extraNamespaceLabels:
+    env: staging
+  extraPodLabels:
+    team: platform
+goReferenceFiles: [api/...]
+manifestDirs: [config]
+`
+	if err := os.WriteFile(filepath.Join(dir, TargetConfigFileName), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadTargetConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadTargetConfig: %v", err)
+	}
+	if got := cfg.EffectiveDefaultMode(); got != ModeGroup {
+		t.Fatalf("expected defaultMode fallback to group, got %q", got)
+	}
+	if cg := cfg.EffectiveControllerGen(); cg.RBACRoleName != "manager-role" {
+		t.Fatalf("expected default rbacRoleName manager-role, got %q", cg.RBACRoleName)
+	}
+	op := cfg.EffectiveOperator()
+	if op.WebhookCertDir != "/tmp/certs" || op.WebhookPort != 9443 || op.HealthPort != 8081 || len(op.Args) != 1 {
+		t.Fatalf("unexpected effective operator: %+v", op)
+	}
+
+	for _, tc := range []struct {
+		name string
+		op   *OperatorConfig
+		want string
+	}{
+		{"relative certDir", &OperatorConfig{WebhookCertDir: "tmp/certs"}, "absolute path"},
+		{"traversal certDir", &OperatorConfig{WebhookCertDir: "/tmp/../etc"}, "without '..'"},
+		{"negative port", &OperatorConfig{WebhookPort: -1}, "webhookPort"},
+		{"overflow health port", &OperatorConfig{HealthPort: 70000}, "healthPort"},
+		{"reserved ns apislice", &OperatorConfig{ExtraNamespaceLabels: map[string]string{"apislice.sh05.dev/preview-id": "spoof"}}, "reserved prefix"},
+		{"reserved ns applyset", &OperatorConfig{ExtraNamespaceLabels: map[string]string{"applyset.kubernetes.io/part-of": "spoof"}}, "reserved prefix"},
+		{"reserved ns psa", &OperatorConfig{ExtraNamespaceLabels: map[string]string{"pod-security.kubernetes.io/enforce": "privileged"}}, "reserved prefix"},
+		{"reserved pod label", &OperatorConfig{ExtraPodLabels: map[string]string{"apislice.sh05.dev/preview-id": "spoof"}}, "reserved prefix"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateOperatorConfig(tc.op)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

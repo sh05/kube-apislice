@@ -23,13 +23,13 @@ var allSubcommands = []string{
 }
 
 var subcommandFlags = map[string][]string{
-	"render": {"--id", "--out", "--source", "--base-source", "--base-ref", "--mode", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--image", "--tenant-namespaces", "--controller-gen", "--emit-cr"},
+	"render": {"--id", "--out", "--source", "--base-source", "--base-ref", "--mode", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--image", "--build", "--push", "--kind-cluster", "--dockerfile", "--main-pkg", "--binary-rel", "--platform", "--tenant-namespaces", "--controller-gen", "--emit-cr"},
 	"diff":   {"--id", "--source", "--base-source", "--base-ref", "--mode", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--image", "--tenant-namespaces", "--controller-gen", "--json", "--markdown"},
-	"apply":  {"--id", "--source", "--base-source", "--base-ref", "--mode", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--image", "--tenant-namespaces", "--kind-cluster", "--skip-build", "--controller-gen", "--kubeconfig", "--context", "--work-dir"},
+	"apply":  {"--id", "--source", "--base-source", "--base-ref", "--mode", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--image", "--tenant-namespaces", "--kind-cluster", "--skip-build", "--push", "--dockerfile", "--main-pkg", "--binary-rel", "--platform", "--controller-gen", "--kubeconfig", "--context", "--work-dir"},
 	"wait":   {"--id", "--timeout", "--kubeconfig", "--context", "--json"},
-	"status": {"--id", "--events", "--kubeconfig", "--context", "--json", "--markdown"},
+	"status": {"--id", "--events", "--from-previewslice", "--kubeconfig", "--context", "--json", "--markdown"},
 	"list":   {"--kubeconfig", "--context", "--json", "--markdown"},
-	"delete": {"--id", "--timeout", "--keep-record", "--kubeconfig", "--context", "--json"},
+	"delete": {"--id", "--timeout", "--keep-record", "--direct", "--kubeconfig", "--context", "--json"},
 	"gc":     {"--ttl", "--stalled-ttl", "--include-stalled", "--dry-run", "--timeout", "--fail-on-stalled", "--metrics-file", "--webhook-url", "--kubeconfig", "--context", "--json", "--markdown"},
 	"extend": {"--id", "--ttl", "--kubeconfig", "--context", "--json"},
 	"logs":   {"--id", "--tail", "--since", "--previous", "--follow", "--kubeconfig", "--context"},

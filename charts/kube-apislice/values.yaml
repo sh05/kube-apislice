@@ -1,5 +1,6 @@
 namespace: apislice-system
 createNamespace: true
+imagePullSecrets: []
 
 serviceAccount:
   create: true
@@ -15,6 +16,11 @@ operator:
   maxActiveSlices: 0
   maxConcurrentReconciles: 4
   allowedExtraResources: []
+  podAnnotations: {}
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   image:
     repository: ghcr.io/sh05/kube-apislice-operator
     tag: ""
@@ -52,6 +58,11 @@ gcCronJob:
   stalledTTL: 0s
   timeout: 90s
   webhookURL: ""
+  podAnnotations: {}
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   image:
     repository: ghcr.io/sh05/kube-apislice
     tag: ""

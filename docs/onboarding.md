@@ -11,19 +11,20 @@ This guide walks through enabling isolated PR preview slices for an existing Kub
 - Go `1.27` (or `GOTOOLCHAIN=auto` to pull the patched toolchain automatically)
 - `kustomize` v5+ (or `kubectl kustomize`)
 - `controller-gen` v0.23+ (required for `--mode=group` API rewriting)
-- Shared multi-tenant Kubernetes cluster with the 4 platform `ValidatingAdmissionPolicy` rules installed:
+- Shared multi-tenant Kubernetes cluster (`>= 1.30` for `ValidatingAdmissionPolicy` v1 GA) with the 5 platform `ValidatingAdmissionPolicy` rules installed (`apislice-routing-label-guard`, `apislice-namespace-fencing`, `apislice-workload-fencing`, `apislice-platform-gc-guard`, and `apislice-state-guard`):
 
 ```bash
-kubectl apply -k github.com/sh05/kube-apislice/deploy/staging?ref=v0.1.0
+helm upgrade --install kube-apislice oci://ghcr.io/sh05/kube-apislice/charts/kube-apislice \
+  --version 0.1.0 --namespace apislice-system --create-namespace
 ```
 
 > **Tip**: Never test against production clusters. Always pass explicit `--kubeconfig` and `--context` flags.
 
 ---
 
-## 2. Generate `apislice.yaml` with `apislice init` (or Write Manually)
+## 2. Generate `apislice.yaml` with `apislice init` (Zero-Production-Code-Change Default)
 
-> **日本語**: `apislice init --source .` を実行すると、`config/crd/bases`・Kustomize 設定・API Group を参照する Go ファイルを自動検出して JSON Schema コメント付きの `apislice.yaml` を生成できます。
+> **日本語**: `apislice init --source .` を実行すると、`config/crd/bases`・`config/rbac/role.yaml`・`config/manager/manager.yaml`・`config/samples`・API Group を参照する Go ファイルを自動検出して JSON Schema コメント付きの `apislice.yaml` を生成します。デフォルトは `defaultMode: group` のため、**プロダクション Go コードへの変更ゼロ**で導入できます（Webhook なし / CEL のみの operator にも対応）。
 
 ```bash
 # Preview generated contract on stdout, or write ./apislice.yaml directly
@@ -38,6 +39,7 @@ Example generated contract:
 apiVersion: apislice.sh05.dev/v1alpha1
 kind: SliceConfig
 name: my-operator
+defaultMode: group
 baseGroup: widgets.example.io
 
 crds:
@@ -50,12 +52,19 @@ crds:
       replicas: 1
       image: example.local/demo-app:v1
 
-# Optional: customize Kubernetes object names generated inside as-<id>-system
+# Optional: customize object names, ports, args, or extra labels inside as-<id>-*
+# By default, apislice injects APISLICE_* environment variables and never forces custom CLI flags.
 operator:
   serviceAccountName: my-operator
   deploymentName: my-operator
   webhookServiceName: my-operator-webhook
   webhookTLSSecretName: my-operator-webhook-tls
+  # webhookCertDir: /tmp/k8s-webhook-server/serving-certs
+  # webhookPort: 9443
+  # healthPort: 8081
+  # args: []
+  # extraNamespaceLabels: {}
+  # extraPodLabels: {}
 
 # Optional: extra non-forbidden RBAC resources needed by your controller
 # (never overrides forbidden groups, baseGroup in group mode, secrets, or '*')
@@ -87,19 +96,49 @@ For multi-version CRDs with conversion webhooks, list all versions, set `storage
 
 ---
 
-## 3. Add a Shard Guard (`--mode=shard` / `--mode=auto`)
+## 3. Optional: Opt-In Label Sharding (`--mode=shard` / `--mode=auto`)
 
-> **日本語**: CRD に差分がない PR を最軽量な共有 CRD モード（`shard`）で動かすには、`main` コントローラーが `apislice.sh05.dev/preview-id` ラベル付き CR および `as-*` 配下 CR を除外し、PR スライス側が自身の `preview-id` かつ `as-<id>-*` 配下のみを Reconcile するガードを入れます。
+> **日本語**: CRD に差分がない PR を共有 CRD のまま最軽量に動かす場合のみ、オプトインで `shard` / `auto` モードを使えます。プロダクション環境に影響・オーバーヘッドを出さないよう、必ず **kill-switch（`APISLICE_SHARDING_ENABLED=true`）** を staging overlay のみで有効化し、`main` の Webhook にも staging 限定の `objectSelector` パッチを当ててください。
+
+1. **Reconciler guard with kill-switch** (disabled by default in production; zero overhead when `APISLICE_SHARDING_ENABLED != "true"`):
 
 ```go
-func ShouldReconcileCR(previewID, managedPrefix, crNamespace string, crLabels map[string]string) bool {
-    labelID := crLabels["apislice.sh05.dev/preview-id"]
-    if previewID == "" || previewID == "main" {
-        return labelID == "" && !strings.HasPrefix(crNamespace, "as-")
-    }
-    return labelID == previewID && strings.HasPrefix(crNamespace, managedPrefix)
+func ShouldReconcileCR(previewID string, shardMode bool, managedNamespacePrefix, crNamespace string, crLabels map[string]string) bool {
+	if previewID == "" {
+		if crLabels != nil && crLabels["apislice.sh05.dev/preview-id"] != "" {
+			return false
+		}
+		if strings.HasPrefix(crNamespace, "as-") {
+			return false
+		}
+		return true
+	}
+	if shardMode {
+		if crLabels == nil || crLabels["apislice.sh05.dev/preview-id"] != previewID {
+			return false
+		}
+		if managedNamespacePrefix != "" && !strings.HasPrefix(crNamespace, managedNamespacePrefix) {
+			return false
+		}
+		return true
+	}
+	return true
 }
 ```
+
+2. **Staging-only `main` webhook `objectSelector` patch** (do not apply to production):
+
+```yaml
+spec:
+  webhooks:
+    - name: vwidget.widgets.example.io
+      objectSelector:
+        matchExpressions:
+          - key: apislice.sh05.dev/preview-id
+            operator: DoesNotExist
+```
+
+3. **Controller-runtime `Predicate` + Cache selector**: filter out `apislice.sh05.dev/preview-id` objects on `main` only when `os.Getenv("APISLICE_SHARDING_ENABLED") == "true"`.
 
 See [`examples/app-operator/internal/controller/shard.go`](../examples/app-operator/internal/controller/shard.go) for the complete reference implementation and unit tests.
 
@@ -143,10 +182,14 @@ jobs:
       preview-id: pr-${{ github.event.number }}
       source-dir: .
       image: ghcr.io/org/my-operator:pr-${{ github.event.number }}
-      mode: auto
+      # Defaults to `group` so unmodified operators work cleanly.
+      # For group mode in CI, set skip-build: false and push-image: true so the image is built from rewritten API group source!
+      mode: group
+      skip-build: false
+      push-image: true
       base-ref: origin/main
       ttl: 24h
-      # Optional: pin release binary, submit PreviewSlice CR, enable cert-manager / PSA / NetworkPolicy
+      # Optional: pin release binary, submit PreviewSlice CR (automatically uses --from-previewslice for status), enable cert-manager / PSA / NetworkPolicy
       # apislice-version: v0.1.0
       # use-operator: true
       # cert-issuer: ClusterIssuer/staging-ca
