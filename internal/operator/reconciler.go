@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -223,7 +222,9 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		ps.Status.Phase = PhaseFailed
 		ps.Status.Message = fmt.Sprintf("PreviewSlice must reside in %s (got %s)", config.PlatformNamespace, ps.Namespace)
 		setCondition(&ps.Status.Conditions, ps.Generation, "Ready", metav1.ConditionFalse, "InvalidNamespace", ps.Status.Message)
-		_ = r.Status().Update(ctx, &ps)
+		if statusErr := r.Status().Update(ctx, &ps); statusErr != nil {
+			logger.Error(statusErr, "failed to update InvalidNamespace status", "previewID", ps.Spec.PreviewID)
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -578,7 +579,9 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if !ready {
 		if !needsApply && prevRec != nil && prevRec.Phase == state.PhaseReady {
 			prevRec.Phase = state.PhaseApplying
-			_ = state.Save(ctx, r.KubeClients.Kube, prevRec)
+			if saveErr := state.Save(ctx, r.KubeClients.Kube, prevRec); saveErr != nil {
+				logger.Error(saveErr, "failed to persist Applying phase in PreviewRecord", "previewID", ps.Spec.PreviewID)
+			}
 		}
 		return r.markApplying(ctx, &ps, reason, 3*time.Second)
 	}
@@ -587,10 +590,15 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		activeRec.Phase = state.PhaseReady
 		activeRec.CertExpiresAt = certNotAfter
 		activeRec.AppliedDigest = digest
-		_ = state.Save(ctx, r.KubeClients.Kube, activeRec)
+		if saveErr := state.Save(ctx, r.KubeClients.Kube, activeRec); saveErr != nil {
+			logger.Error(saveErr, "failed to persist Ready phase in PreviewRecord", "previewID", ps.Spec.PreviewID)
+		}
 	}
 
-	runtimeNSs, _ := kube.ManagedRuntimeNamespaces(ctx, r.KubeClients, ps.Spec.PreviewID)
+	runtimeNSs, nsErr := kube.ManagedRuntimeNamespaces(ctx, r.KubeClients, ps.Spec.PreviewID)
+	if nsErr != nil {
+		logger.Error(nsErr, "failed to list managed runtime namespaces", "previewID", ps.Spec.PreviewID)
+	}
 	liveCRs := r.countLiveCRs(ctx, activeRec)
 	ps.Status.Phase = PhaseReady
 	ps.Status.Message = "slice ready"
@@ -610,142 +618,6 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	recordCertExpiry(ps.Spec.PreviewID, certNotAfter)
 	r.refreshActiveSlicesMetric(ctx)
 	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-}
-
-func (r *PreviewSliceReconciler) reconcileDelete(ctx context.Context, ps *platformv1alpha1.PreviewSlice) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(ps, FinalizerName) {
-		return ctrl.Result{}, nil
-	}
-
-	// Only run teardown if metadata.name matches spec.previewID to prevent cross-slice deletion.
-	if ps.Name == ps.Spec.PreviewID {
-		_, err := state.Load(ctx, r.KubeClients.Kube, ps.Spec.PreviewID)
-		if err != nil && !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
-		}
-		delOpts := kube.DeleteOptions{
-			PreviewID: ps.Spec.PreviewID,
-			Timeout:   r.deleteTimeout(),
-		}
-		shouldDelete := err == nil
-		if apierrors.IsNotFound(err) && ps.Spec.BaseGroup != "" && len(ps.Spec.CRDs) > 0 {
-			c0 := ps.Spec.CRDs[0]
-			delOpts.FallbackBaseGroup = ps.Spec.BaseGroup
-			delOpts.FallbackVersion = c0.StorageVersion
-			delOpts.FallbackKind = c0.Kind
-			delOpts.FallbackPlural = c0.Plural
-			shouldDelete = true
-		}
-		if shouldDelete {
-			_, delErr := kube.Delete(ctx, r.KubeClients, delOpts)
-			if delErr != nil {
-				var stallErr *kube.StallError
-				if errors.As(delErr, &stallErr) {
-					ps.Status.ObservedGeneration = ps.Generation
-					ps.Status.Phase = PhaseDeleteStalled
-					ps.Status.Message = stallErr.Diagnostics.Reason
-					ps.Status.StallReason = stallErr.Diagnostics.Reason
-					ps.Status.RemainingCRCount = len(stallErr.Diagnostics.RemainingCRs)
-					ps.Status.ManagedRuntimeNamespaces = stallErr.Diagnostics.RemainingManagedNamespaces
-					setCondition(&ps.Status.Conditions, ps.Generation, "Ready", metav1.ConditionFalse, "DeleteStalled", stallErr.Diagnostics.Reason)
-					_ = r.Status().Update(ctx, ps)
-					r.emitEvent(ps, corev1.EventTypeWarning, "DeleteStalled", "Teardown", stallErr.Diagnostics.Reason)
-					recordReconcileResult("delete_stalled")
-					recordSlicePhase(ps.Spec.PreviewID, ps.Spec.Mode, PhaseDeleteStalled)
-					return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-				}
-				ps.Status.ObservedGeneration = ps.Generation
-				ps.Status.Phase = PhaseDeleting
-				ps.Status.Message = delErr.Error()
-				setCondition(&ps.Status.Conditions, ps.Generation, "Ready", metav1.ConditionFalse, "DeleteError", delErr.Error())
-				_ = r.Status().Update(ctx, ps)
-				r.emitEvent(ps, corev1.EventTypeWarning, "DeleteError", "Teardown", delErr.Error())
-				return ctrl.Result{}, delErr
-			}
-		}
-	}
-
-	// Remove the submitted BundleConfigMap ONLY when metadata.name == spec.previewID,
-	// name carries the apislice-bundle- prefix, and ownership labels match this slice.
-	if ps.Name == ps.Spec.PreviewID &&
-		strings.HasPrefix(ps.Spec.BundleConfigMapName, "apislice-bundle-") {
-		var cm corev1.ConfigMap
-		if err := r.Get(ctx, types.NamespacedName{Namespace: config.PlatformNamespace, Name: ps.Spec.BundleConfigMapName}, &cm); err == nil {
-			if cm.Labels[config.LabelPreviewID] == ps.Spec.PreviewID &&
-				cm.Labels[config.LabelManagedBy] == config.LabelManagedByValue {
-				_ = r.Delete(ctx, &cm)
-			}
-		}
-	}
-
-	controllerutil.RemoveFinalizer(ps, FinalizerName)
-	if err := r.Update(ctx, ps); err != nil {
-		return ctrl.Result{}, err
-	}
-	r.releaseAdmitted(ps.Name)
-	r.emitEvent(ps, corev1.EventTypeNormal, "Deleted", "Teardown", "slice deleted cleanly")
-	recordReconcileResult("deleted")
-	clearSliceMetrics(ps.Spec.PreviewID, ps.Spec.Mode)
-	r.refreshActiveSlicesMetric(ctx)
-	return ctrl.Result{}, nil
-}
-
-func (r *PreviewSliceReconciler) loadOrGenerateTLSBundle(
-	ctx context.Context,
-	systemNS string,
-	secretName string,
-	certTTL time.Duration,
-	generate func(time.Duration) (*certs.Bundle, error),
-) (*certs.Bundle, error) {
-	var prevCA []byte
-	now := r.now()
-	sec, err := r.KubeClients.Kube.CoreV1().Secrets(systemNS).Get(ctx, secretName, metav1.GetOptions{})
-	if err == nil {
-		ca := sec.Data["ca.crt"]
-		prevCA = ca
-		crt := sec.Data["tls.crt"]
-		key := sec.Data["tls.key"]
-		if len(ca) > 0 && len(crt) > 0 && len(key) > 0 {
-			if notAfter, parseErr := certs.ParseLeafNotAfter(crt); parseErr == nil {
-				remaining := notAfter.Sub(now)
-				minRemaining := certTTL / 3
-				if minRemaining > 8*time.Hour {
-					minRemaining = 8 * time.Hour
-				}
-				if remaining > minRemaining {
-					return &certs.Bundle{
-						CABundle:   ca,
-						ServerCert: crt,
-						ServerKey:  key,
-						NotAfter:   notAfter,
-					}, nil
-				}
-			}
-		}
-	} else if !apierrors.IsNotFound(err) {
-		return nil, err
-	}
-	next, genErr := generate(certTTL)
-	if genErr != nil {
-		return nil, genErr
-	}
-	// Dual-CA overlap avoids x509 outages during rolling update / secret propagation.
-	if len(prevCA) > 0 {
-		next.CABundle = certs.MergeCABundlesAt(prevCA, next.CABundle, now)
-	}
-	return next, nil
-}
-
-func (r *PreviewSliceReconciler) loadOrGenerateTLS(ctx context.Context, systemNS string, op config.OperatorConfig, certTTL time.Duration) (*certs.Bundle, error) {
-	return r.loadOrGenerateTLSBundle(ctx, systemNS, op.WebhookTLSSecretName, certTTL, func(ttl time.Duration) (*certs.Bundle, error) {
-		return certs.GenerateWebhookTLSWithTTL(op.WebhookServiceName, systemNS, ttl)
-	})
-}
-
-func (r *PreviewSliceReconciler) loadOrGenerateProxyTLS(ctx context.Context, systemNS string, certTTL time.Duration) (*certs.Bundle, error) {
-	return r.loadOrGenerateTLSBundle(ctx, systemNS, config.ProxyTLSSecretName, certTTL, func(ttl time.Duration) (*certs.Bundle, error) {
-		return certs.GenerateLocalhostTLSWithTTL(systemNS, ttl)
-	})
 }
 
 func (r *PreviewSliceReconciler) countLiveCRs(ctx context.Context, rec *state.PreviewRecord) int {
@@ -826,119 +698,6 @@ func isTransientApplyError(err error) bool {
 		apierrors.IsServerTimeout(err) ||
 		apierrors.IsTooManyRequests(err) ||
 		apierrors.IsServiceUnavailable(err)
-}
-
-func findUnapprovedExtraResources(requested, approved []config.AllowedResourceRule) []string {
-	if len(requested) == 0 {
-		return nil
-	}
-	allowMap := map[string]map[string]bool{}
-	for _, rule := range approved {
-		if allowMap[rule.APIGroup] == nil {
-			allowMap[rule.APIGroup] = map[string]bool{}
-		}
-		for _, res := range rule.Resources {
-			allowMap[rule.APIGroup][res] = true
-		}
-	}
-	var rejected []string
-	for _, rule := range requested {
-		for _, res := range rule.Resources {
-			if !allowMap[rule.APIGroup][res] {
-				rejected = append(rejected, rule.APIGroup+"/"+res)
-			}
-		}
-	}
-	return rejected
-}
-
-func buildTargetConfig(ps *platformv1alpha1.PreviewSlice) (*config.TargetConfig, error) {
-	crds := make([]config.CRDConfig, 0, len(ps.Spec.CRDs))
-	for i, c := range ps.Spec.CRDs {
-		var probe map[string]any
-		if c.ProbeSpecJSON != "" {
-			if err := json.Unmarshal([]byte(c.ProbeSpecJSON), &probe); err != nil {
-				return nil, fmt.Errorf("invalid spec.crds[%d].probeSpecJSON: %w", i, err)
-			}
-		}
-		var verProbes map[string]map[string]any
-		if len(c.VersionProbeSpecsJSON) > 0 {
-			verProbes = map[string]map[string]any{}
-			for ver, raw := range c.VersionProbeSpecsJSON {
-				var m map[string]any
-				if err := json.Unmarshal([]byte(raw), &m); err != nil {
-					return nil, fmt.Errorf("invalid spec.crds[%d].versionProbeSpecsJSON[%q]: %w", i, ver, err)
-				}
-				verProbes[ver] = m
-			}
-		}
-		crds = append(crds, config.CRDConfig{
-			Kind:              c.Kind,
-			Plural:            c.Plural,
-			Versions:          append([]string(nil), c.Versions...),
-			StorageVersion:    c.StorageVersion,
-			Conversion:        c.ConversionEnabled,
-			ProbeSpec:         probe,
-			VersionProbeSpecs: verProbes,
-		})
-	}
-	var op *config.OperatorConfig
-	if ps.Spec.Operator != nil {
-		var extraNS, extraPod map[string]string
-		if len(ps.Spec.Operator.ExtraNamespaceLabels) > 0 {
-			extraNS = make(map[string]string, len(ps.Spec.Operator.ExtraNamespaceLabels))
-			for k, v := range ps.Spec.Operator.ExtraNamespaceLabels {
-				extraNS[k] = v
-			}
-		}
-		if len(ps.Spec.Operator.ExtraPodLabels) > 0 {
-			extraPod = make(map[string]string, len(ps.Spec.Operator.ExtraPodLabels))
-			for k, v := range ps.Spec.Operator.ExtraPodLabels {
-				extraPod[k] = v
-			}
-		}
-		op = &config.OperatorConfig{
-			ServiceAccountName:   ps.Spec.Operator.ServiceAccountName,
-			DeploymentName:       ps.Spec.Operator.DeploymentName,
-			WebhookServiceName:   ps.Spec.Operator.WebhookServiceName,
-			WebhookTLSSecretName: ps.Spec.Operator.WebhookTLSSecretName,
-			Args:                 append([]string(nil), ps.Spec.Operator.Args...),
-			WebhookCertDir:       ps.Spec.Operator.WebhookCertDir,
-			WebhookPort:          ps.Spec.Operator.WebhookPort,
-			HealthPort:           ps.Spec.Operator.HealthPort,
-			ExtraNamespaceLabels: extraNS,
-			ExtraPodLabels:       extraPod,
-		}
-		if err := config.ValidateOperatorConfig(op); err != nil {
-			return nil, fmt.Errorf("invalid spec.operator: %w", err)
-		}
-	}
-	var extra []config.AllowedResourceRule
-	for _, e := range ps.Spec.ExtraAllowedResources {
-		extra = append(extra, config.AllowedResourceRule{
-			APIGroup:  e.APIGroup,
-			Resources: append([]string(nil), e.Resources...),
-		})
-	}
-	target := &config.TargetConfig{
-		Name:                  ps.Spec.PreviewID,
-		BaseGroup:             ps.Spec.BaseGroup,
-		CRDs:                  crds,
-		Operator:              op,
-		ExtraAllowedResources: extra,
-	}
-	if ps.Spec.APIProxy != nil {
-		target.APIProxy = &config.APIProxyConfig{
-			Enabled:           ps.Spec.APIProxy.Enabled,
-			Image:             ps.Spec.APIProxy.Image,
-			Port:              ps.Spec.APIProxy.Port,
-			RewriteNamespaces: ps.Spec.APIProxy.RewriteNamespaces,
-		}
-	}
-	if err := target.ValidateCore(); err != nil {
-		return nil, err
-	}
-	return target, nil
 }
 
 func (r *PreviewSliceReconciler) mapConfigMapToPreviewSlices(ctx context.Context, obj client.Object) []reconcile.Request {

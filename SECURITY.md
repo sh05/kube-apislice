@@ -1,5 +1,7 @@
 # Security Policy
 
+English | [日本語](SECURITY.ja.md)
+
 ## Supported Versions
 
 Security fixes are provided for the latest minor release line and the `main` branch.
@@ -31,9 +33,11 @@ Use **[GitHub Private Vulnerability Reporting](https://github.com/sh05/kube-apis
 
 `kube-apislice` enforces defense-in-depth for shared multi-tenant staging clusters via:
 
-1. Static pre-apply guardrails (`internal/guardrail`) including strict RBAC allowlists (`extraAllowedResources` cannot override forbidden API groups, `baseGroup` in group mode, `secrets`, or `*`), webhook constraints, conversion webhook constraints, and shard-mode protections
-2. Four platform `ValidatingAdmissionPolicy` rules (`deploy/staging/platform-namespace.yaml`): `apislice-routing-label-guard`, `apislice-namespace-fencing`, `apislice-workload-fencing`, and `apislice-platform-gc-guard`
-3. Zero-trust in-cluster guardrail re-validation inside `apislice-operator` before creating any cluster resource, with low-privilege CI submission scoped strictly to `previewslices` and `configmaps` in `apislice-system`
+1. Static pre-apply guardrails (`internal/guardrail`) including strict RBAC allowlists (`extraAllowedResources` cannot override forbidden API groups, `baseGroup` in group mode, `secrets`, or `*`), webhook constraints, conversion webhook constraints, workload PSA `restricted` hardening, `apislice-apiproxy` sidecar confinement, and shard-mode protections.
+2. Five platform `ValidatingAdmissionPolicy` rules ([`deploy/base/vaps.yaml`](deploy/base/vaps.yaml)): `apislice-routing-label-guard`, `apislice-namespace-fencing`, `apislice-workload-fencing`, `apislice-platform-gc-guard`, and `apislice-state-guard`.
+3. Zero-trust in-cluster guardrail re-validation inside `apislice-operator` before creating any cluster resource, including `--allowed-proxy-images` enforcement for CI `spec.apiProxy.image` overrides and low-privilege CI submission scoped strictly to `previewslices` and `configmaps` in the platform namespace.
+
+For the full trust-boundary analysis and 13-scenario attack matrix (including the Kubernetes VAP self-evaluation exemption), see [`docs/threat-model.md`](docs/threat-model.md).
 
 **Explicit Non-Goal / Out of Scope**: API-group slicing on a shared cluster is **not** a security sandbox for untrusted PR code. Arbitrary code execution inside a preview controller pod still shares the host kernel, cluster network, and API server surface. Use separate ephemeral clusters for untrusted workloads.
 
@@ -49,13 +53,3 @@ sha256sum -c checksums.txt
 gh attestation verify apislice-linux-amd64 --repo sh05/kube-apislice
 gh attestation verify oci://ghcr.io/sh05/kube-apislice:<version> --repo sh05/kube-apislice
 ```
-
----
-
-## 日本語サマリー
-
-- 脆弱性は公開 Issue ではなく、**GitHub Private Vulnerability Reporting**（Security タブ → Advisories → Report a vulnerability）から非公開でご連絡ください。
-- サポート対象は `main` ブランチおよび最新マイナーリリースです。
-- 初回受領確認は **3 営業日以内**、トリアージ・方針共有は **7 日以内** を目安に対応します。
-- 本ツールは共有クラスタ上での多層防御（静的 guardrail・RBAC allowlist・4 種の VAP・`apislice-operator` によるゼロトラスト再検証）を提供しますが、**信頼できない PR コード実行用のセキュリティサンドボックスではありません**（その用途では専用クラスタを利用してください）。
-- リリースバイナリおよびコンテナイメージは `checksums.txt`（SHA-256）と `gh attestation verify`（SLSA 来歴証明）で検証できます。

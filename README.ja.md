@@ -144,7 +144,7 @@ flowchart LR
 | [`internal/rewrite/audit.go`](internal/rewrite/audit.go) | 逆正規化による意図しない差分検査（`DiffAudit`）と、複数 CRD・Mutating/Validating Webhook 対応の独立残留検査（`ResidualAudit`） |
 | [`internal/certs/tls.go`](internal/certs/tls.go) | スライス専用の自己署名 CA ＋ サーバ TLS 証明書生成（ECDSA P-256、`--cert-ttl` / スライス TTL 連動自動決定、`NotAfter` 記録、有効期限残量監視による自動ローテーション） |
 | [`internal/manifest/kustomize.go`](internal/manifest/kustomize.go) | `kustomize build`（または `kubectl kustomize` フォールバック）によるオーバーレイレンダリング |
-| [`internal/manifest/bundle.go`](internal/manifest/bundle.go) | マルチテナント `Bundle`（複数 CRD・Kustomize overlay・Validating/Mutating Webhook・`group`/`shard` 両モード・`BuildBundleFromManifestDocs`）構築と `main` 用ビルダー |
+| [`internal/manifest/bundle.go`](internal/manifest/bundle.go) | マルチテナント `Bundle` 構築と分割ファイル群（`artifacts.go` / `deployment.go` / `webhooks.go` / `main_bundle.go`） |
 | [`internal/manifest/previewslice.go`](internal/manifest/previewslice.go) | 低権限 CI 提出向けの `BundleConfigMap` ＋ `PreviewSlice` CR 生成（TLS Secret 非同梱、`--emit-cr` 出力） |
 | [`internal/operator/reconciler.go`](internal/operator/reconciler.go) | `PreviewSliceReconciler`（ゼロトラスト guardrail 再検証・TLS 自動発行/ローテーション・`DeleteStalled` 自動リキュー・TTL 期限削除・Prometheus メトリクス `metrics.go`） |
 | [`internal/doctor/doctor.go`](internal/doctor/doctor.go) | `apislice doctor` プリフライト診断（オフラインツール・契約・クラスタ VAP・Operator 状態チェック） |
@@ -158,14 +158,16 @@ flowchart LR
 | [`internal/kube/gc.go`](internal/kube/gc.go) | 期限切れ・`DeleteStalled` スライスの検知・回収（`--dry-run`・個別 `rec.TTL` 優先・`--metrics-file` Prometheus メトリクス出力・`--webhook-url` アラート通知） |
 | [`internal/report/markdown.go`](internal/report/markdown.go) | PR コメント・Step Summary 向け Markdown 出力（sticky marker・CRD 表・証明書期限・`list` 一覧・停止警告・GC レポート） |
 | [`internal/version/version.go`](internal/version/version.go) | ビルド情報（`Version` / `Commit` / `Date` / `GoVersion`） |
-| [`charts/kube-apislice/`](charts/kube-apislice/) | 本番向け Helm Chart（4 種 VAP・Operator・`--leader-elect`・metrics Service / `ServiceMonitor`・CI submitter・GC CronJob） |
+| [`charts/kube-apislice/`](charts/kube-apislice/) | 本番向け Helm Chart（5 種 VAP・Operator・`--leader-elect`・`allowedProxyImages`・`createNamespace: false`・PDB `maxUnavailable`・metrics Service / `ServiceMonitor`・CI submitter・GC CronJob） |
 | [`schemas/apislice.schema.json`](schemas/apislice.schema.json) | `apislice.yaml` 用 JSON Schema（Draft 2020-12、VS Code / Neovim 補完対応） |
-| [`docs/onboarding.md`](docs/onboarding.md) | 既存 Kubebuilder / Operator SDK プロジェクトへの 5 分導入ガイド |
-| [`deploy/operator/`](deploy/operator/) | `PreviewSlice` CRD、`manager.yaml`（`:8080/metrics`）、`ci-submitter-rbac.yaml`、`kustomization.yaml`（`kubectl apply -k` 一発導入）、マルチアーキ対応 `Dockerfile.operator` |
-| [`deploy/platform/gc-cronjob.yaml`](deploy/platform/gc-cronjob.yaml) | `apislice-system/apislice-gc` CronJob・`apislice-platform` SA / RBAC マニフェスト（`kustomization.yaml` 同梱） |
+| [`docs/onboarding.ja.md`](docs/onboarding.ja.md) / [`docs/onboarding.md`](docs/onboarding.md) | 既存 Kubebuilder / Operator SDK プロジェクトへの 5 分導入ガイド（日本語 / 英語） |
+| [`docs/threat-model.ja.md`](docs/threat-model.ja.md) / [`docs/threat-model.md`](docs/threat-model.md) | 脅威モデルと 13 シナリオ多層防御マトリクス（日本語 / 英語、VAP 自己評価免除明記） |
+| [`deploy/base/`](deploy/base/) | 共通基盤 Kustomize（`Namespace/apislice-system`・`SA/apislice-platform`・5 種のプラットフォーム VAP）とルート [`deploy/kustomization.yaml`](deploy/kustomization.yaml)（本番統合スタック） |
+| [`deploy/operator/`](deploy/operator/) | `PreviewSlice` CRD、`manager.yaml`（`:8080/metrics`・`:v0.1.0`・`--proxy-image`）、`ci-submitter-rbac.yaml`、`kustomization.yaml`（`../base` 参照） |
+| [`deploy/platform/gc-cronjob.yaml`](deploy/platform/gc-cronjob.yaml) | `apislice-system/apislice-gc` CronJob・RBAC マニフェスト（`kustomization.yaml` は `../base` 参照） |
 | [`deploy/platform/Dockerfile.apislice`](deploy/platform/Dockerfile.apislice) | GC CronJob 等で使う `apislice` 最小コンテナイメージ定義（`gcr.io/distroless/static-debian12:nonroot` digest 固定・CA 証明書同梱・マルチアーキ `ARG TARGETARCH` 対応） |
 | [`.github/release.yml`](.github/release.yml) | 自動リリースノート生成のラベルカテゴリ定義 |
-| [`deploy/staging/`](deploy/staging/) | プラットフォーム Namespace、4 種のプラットフォーム VAP（`apislice-routing-label-guard` の任意 SA 名対応・`apislice-platform-gc-guard` 追加）、共有ステージング VAP、共有 `staging-policy-controller` マニフェスト |
+| [`deploy/staging/`](deploy/staging/) | ステージングデモ環境（`../base` 参照・デモ Namespace・共有ステージング VAP・共有 `staging-policy-controller`） |
 | [`.github/renovate.json`](.github/renovate.json) | Renovate 設定（`go.mod` / `examples/app-operator/go.mod` / Actions / `Makefile` `controller-gen` / `ci.yaml` `KUSTOMIZE_VERSION`、`osvVulnerabilityAlerts`、`minimumReleaseAge`、`gomodTidy`） |
 | [`.github/workflows/ci.yaml`](.github/workflows/ci.yaml) | リポジトリ本体 CI（`permissions: {}`・checksum 検証付き kustomize 導入・`make test && make build`・分離 `kind` E2E） |
 | [`.github/workflows/security.yaml`](.github/workflows/security.yaml) | 脆弱性・静的解析ワークフロー（`govulncheck` / Trivy / CodeQL / OpenSSF Scorecard） |
@@ -174,9 +176,9 @@ flowchart LR
 | [`.golangci.yml`](.golangci.yml) | `golangci-lint` v2 設定（`standard` + `bodyclose` / `misspell` / `nilerr`） |
 | [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) | GitHub Issue Form（`config.yml` / `bug_report.yml` / `feature_request.yml`） |
 | [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) | Pull Request テンプレート（検証チェックリスト付き） |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | コントリビューションガイド（開発・検証手順、`~/.kube/config` 非変更ルール） |
-| [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Contributor Covenant v2.1 行動規範 |
-| [`SECURITY.md`](SECURITY.md) | OSS 向けセキュリティポリシー（Private Vulnerability Reporting・サポート範囲・リリース検証手順） |
+| [`CONTRIBUTING.ja.md`](CONTRIBUTING.ja.md) / [`CONTRIBUTING.md`](CONTRIBUTING.md) | コントリビューションガイド（日本語 / 英語、3 Go モジュール・バイリンガル同期方針） |
+| [`CODE_OF_CONDUCT.ja.md`](CODE_OF_CONDUCT.ja.md) / [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Contributor Covenant v2.1 行動規範（日本語 / 英語） |
+| [`SECURITY.ja.md`](SECURITY.ja.md) / [`SECURITY.md`](SECURITY.md) | OSS 向けセキュリティポリシー（日本語 / 英語、5 種 VAP・Private Vulnerability Reporting） |
 | [`examples/app-operator/`](examples/app-operator/) | 固定検証ターゲット（CRD 2 種: `AppWorkload` / `AppRoute`、Webhook 2 種、Kustomize overlay `config/apislice`、`apislice.yaml`） |
 | [`examples/vanilla-operator/`](examples/vanilla-operator/) | **プロダクション Go コード変更ゼロ** の標準 Kubebuilder 風 Operator（`Widget` CRD・Webhook なし・`apislice apiproxy` 連携検証用） |
 | [`e2e/e2e_test.go`](e2e/e2e_test.go) | 分離 `kind` クラスタ上で Proof #1〜#10（複数 CRD・Kustomize・ApplySet prune・VAP impersonation・自動 sharding・conversion webhook & 削除時 backend 維持・GC CronJob & Markdown・`PreviewSlice` CRD & `apislice-operator`・Helm Chart 実 API Server SSA dry-run 検証・`vanilla-operator` の `group`/`shard` 両モード無改造動作）を自動検証する E2E テスト |
@@ -270,7 +272,7 @@ CI から見た契約は **`apply / wait / delete`** です。CR や動的作成
 
 ## セキュリティモデルと多層防御
 
-`kube-apislice` は共有クラスタの変更権限を PR ワークロードに渡さず、**静的 guardrail ＋ RBAC allowlist ＋ 4 種の `ValidatingAdmissionPolicy`** で多層に閉じ込めます。
+`kube-apislice` は共有クラスタの変更権限を PR ワークロードに渡さず、**静的 guardrail ＋ RBAC allowlist ＋ 5 種の `ValidatingAdmissionPolicy`** で多層に閉じ込めます。
 
 ### 1. RBAC Allowlist（`internal/guardrail/validate.go`）
 
@@ -284,14 +286,15 @@ CI から見た契約は **`apply / wait / delete`** です。CR や動的作成
 | 明示拒否 | `""` / 任意 | `secrets`, `*` | **拒否** |
 | Subject 制限 | `ClusterRoleBinding` | — | `as-<id>-system` 内の `ServiceAccount` のみ許可 |
 
-### 2. 4 種のプラットフォーム `ValidatingAdmissionPolicy`（[`deploy/staging/platform-namespace.yaml`](deploy/staging/platform-namespace.yaml)）
+### 2. 5 種のプラットフォーム `ValidatingAdmissionPolicy`（[`deploy/base/vaps.yaml`](deploy/base/vaps.yaml)）
 
 | Policy 名 | 対象 | 目的・制約 |
 |---|---|---|
 | `apislice-routing-label-guard` | `namespaces` (`CREATE`, `UPDATE`) | `apislice.sh05.dev/preview-id` ラベルの追加・変更・削除をプラットフォーム管理者（`system:masters`, `kubeadm:cluster-admins`, `system:serviceaccount:apislice-system:apislice-platform`）に限定。例外は preview controller SA（`system:serviceaccount:as-<id>-system:*` — `apislice.yaml` のカスタム SA 名にも対応）が自身の `as-<id>-*`（`as-<id>-system` 除外）へ `preview-id=<id>` かつ `created-by=preview-controller` 付きで操作する場合のみ |
-| `apislice-namespace-fencing` | `namespaces` (`CREATE`, `UPDATE`, `DELETE`) | `as-*-system` 配下の SA に対し、操作対象 Namespace が自身の `as-<id>-*`（`as-<id>-system` 除外）であることを強制。`CREATE`/`UPDATE` では必須ラベルを要求し、`UPDATE`/`DELETE` では `oldObject` にも `created-by=preview-controller` を要求（プラットフォームが作った Tenant NS の破壊・改変を防止） |
-| `apislice-workload-fencing` | `apps/v1 deployments`, `v1 services`, `v1 configmaps`, `v1 resourcequotas` (`CREATE`, `UPDATE`, `DELETE`) | `as-*-system` 配下の SA によるワークロードリソース変更を、自身の `as-<id>-*` Namespace 配下に限定 |
-| `apislice-platform-gc-guard` | `namespaces`, `customresourcedefinitions`, `validatingwebhookconfigurations`, `mutatingwebhookconfigurations`, `clusterroles`, `clusterrolebindings` (`DELETE`) | `system:serviceaccount:apislice-system:apislice-platform`（GC CronJob / `apislice-operator`）による DELETE を、`apislice.sh05.dev/preview-id` かつ `managed-by=apislice`（または `created-by=preview-controller`）ラベル付きリソースのみに厳格制限（`main` の Namespace / CRD 誤削除を防止） |
+| `apislice-namespace-fencing` | `namespaces` (`CREATE`, `UPDATE`, `DELETE`) | `as-*-system` 配下の SA に対し、操作対象 Namespace が自身の `as-<id>-*`（`as-<id>-system` 除外）であることを強制。`CREATE`/`UPDATE` では必須ラベルを要求し、`UPDATE`/`DELETE` では `oldObject` にも `created-by=preview-controller` を要求 |
+| `apislice-workload-fencing` | `Namespaced` 全リソース・サブリソース `resources: ["*/*"]` (`CREATE`, `UPDATE`, `DELETE`) | `as-*-system` 配下の SA による変更を自身の `as-<id>-*` Namespace 配下に限定し、自身の `system` NS 内は `request.subResource == ''` の `events` / `coordination.k8s.io/leases` のみ許可 |
+| `apislice-platform-gc-guard` | `namespaces`, `services`, `secrets`, `serviceaccounts`, `configmaps`, `pods`, `persistentvolumes`, `nodes`, `deployments`, `statefulsets`, `daemonsets`, `replicasets`, `networkpolicies`, `ingresses`, `customresourcedefinitions`, `validatingwebhookconfigurations`, `mutatingwebhookconfigurations`, `clusterroles`, `clusterrolebindings`, `roles`, `rolebindings`, `cert-manager.io/certificates` (`DELETE`) | `apislice-platform` による DELETE を `apislice.sh05.dev/preview-id` かつ `managed-by=apislice`（または `created-by=preview-controller`）ラベル付きリソースのみに厳格制限（VAP 自体の削除保護は K8s の自己評価免除のため RBAC で担保） |
+| `apislice-state-guard` | プラットフォーム Namespace 内 `configmaps` (`CREATE`, `UPDATE`, `DELETE`) | 非管理者による `apislice-*`（`PreviewRecord`）改ざん・削除を拒否し、`apislice-bundle-*` のみ許可 |
 
 ### 3. Validating Webhook の厳格化仕様
 
@@ -408,7 +411,7 @@ Phase 1 で **`apislice.yaml` 契約** を導入し、単一 CRD 固定から「
 #### ライブ `kind` E2E（`make e2e`、`TestAPISliceMultiTenantE2E`）
 - **Proof #1（複数 CRD・Kustomize overlay・ApplySet prune・多層防御）**:
   - `pr-a` を `--mode auto --base-source examples/app-operator`（`group` 自動選択）＋ 3 テナント NS で展開後、Kustomize overlay アノテーション（`apislice.example.io/kustomize-overlay: config/apislice`）反映、`team-gamma` の自動 prune、親 ConfigMap の KEP-3659 メタデータを確認
-  - `SubjectAccessReview` と実 impersonation で RBAC および 4 種の VAP（`apislice-routing-label-guard`・`apislice-namespace-fencing`・`apislice-workload-fencing`・`apislice-platform-gc-guard`）を確認
+  - `SubjectAccessReview` と実 impersonation で RBAC および 5 種の VAP（`apislice-routing-label-guard`・`apislice-namespace-fencing`・`apislice-workload-fencing`・`apislice-platform-gc-guard`・`apislice-state-guard`）を確認
 - **Proof #2（複数 CRD 並行動作・複数 Webhook マトリクス）**:
   - `main` の両 CRD（`appworkloads` / `approutes`）の `resourceVersion`・`spec` が無変更であることを確認
   - 同一の `spec.runtimeNamespace: "payments-rt"` で `main` / `PR-A` / `PR-B` を並行作成し、独立したランタイム NS・`ResourceQuota`・`Deployment`・`Service` と `AppRoute` の `ConfigMap/route-*` 生成を確認
@@ -439,6 +442,8 @@ Phase 1 で **`apislice.yaml` 契約** を導入し、単一 CRD 固定から「
   - `examples/vanilla-operator/**/*.go` に `apislice` 参照が一切ないことを検証したうえで、`apislice inject-proxy` を staging `main` に適用
   - **Proof #10a（`--mode=group`）**: サイドカー注入ゼロ（オーバーヘッドゼロ）のまま `pr-van-g.widgets.example.io` CRD と `ConfigMap/widget-grp-w` が正常に Reconcile・撤去されることを確認
   - **Proof #10b（`--mode=shard` + `apislice-apiproxy`）**: PSA `restricted` ネイティブサイドカー経由で `pr-van-s` のみが `preview-id=pr-van-s` 付き `Widget` を処理し、`main` が `team-alpha` 内の同ラベル CR を無視しつつ無ラベル CR を通常処理できること、および `delete` 後に共有 CRD と `main` CR が無傷であることを確認
+- **Proof #11（`PreviewSlice` + `apiProxy` + `NetworkPolicy` + `logs --container` + `status --from-previewslice --events`）**:
+  - `examples/vanilla-operator` の `shard` + `--api-proxy` + `--network-policy` を `PreviewSlice` CR（`--emit-cr`）経由で投入し、`apislice wait --from-previewslice` で `Ready` 到達、`apislice-system-isolation` `NetworkPolicy` 作成、`apislice logs --container=apislice-apiproxy` の起動ログ出力、`apislice status --from-previewslice --events --markdown` の `API Proxy` / `Recent Events` 表示、および `delete` による完全撤去を確認
 
 ---
 
@@ -457,16 +462,19 @@ Phase 1 で **`apislice.yaml` 契約** を導入し、単一 CRD 固定から「
 `make e2e` は既存の `~/.kube/config` や current-context を **一切変更せず**、`.tmp/kind-kubeconfig.yaml` と `kind-apislice-e2e` を分離して使用します。
 
 ```bash
-# 静的解析（go vet + golangci-lint）
+# 全 3 モジュールの go.mod / go.sum 整理（make test から分離）
+make tidy
+
+# 静的解析（go vet + golangci-lint v2.15.0、e2e -tags=e2e および両サンプル含む）
 make lint
 
 # ユニットテストとビルド（クラスタ不要）
 make test && make build
 
-# 到達可能な Go 脆弱性スキャン（ルート＋examples/app-operator）
+# 到達可能な Go 脆弱性スキャン（ルート＋examples/{app,vanilla}-operator）
 make vulncheck
 
-# 分離 kind クラスタ (apislice-e2e) で E2E を全実行
+# 分離 kind クラスタ (apislice-e2e) で E2E（Proof #1〜#11）を全実行
 make e2e
 
 # 一時 kind クラスタと分離 kubeconfig を削除
@@ -479,17 +487,17 @@ make kind-down
 
 | サブコマンド | 主なフラグ（括弧内はデフォルト） | 用途 |
 |---|---|---|
-| `apislice render` | `--id`（必須）, `--out`（必須）, `--source`（`examples/app-operator`）, `--mode`（`auto`）, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝`--ttl`+6h 自動, 最低 24h）, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--emit-cr`, `--image`（`example.local/app-operator:<id>`）, `--tenant-namespaces`（`team-alpha,team-beta`）, `--controller-gen` | クラスタ不要のモード判定・オフライン書き換え・二重監査・guardrail 検証・マニフェスト出力（`--cert-issuer` / PSA `restricted` / `NetworkPolicy` 連携、`--emit-cr` 指定時は `previewslice-bundle-cm.yaml` / `previewslice-cr.yaml` / `previewslice.yaml` も生成） |
-| `apislice diff` | `--id`（必須）, `--source`, `--mode`（`auto`）, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--json`, `--markdown` | 一時ディレクトリ自動削除付きのオフライン dry-run プラン表示（mode / API Group / TLS モード / PSA・NetworkPolicy / 置換件数 / ApplySet メンバー） |
-| `apislice apply` | `--id`（必須）, `--source`, `--mode`（`auto`）, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝自動）, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--controller-gen`, `--kubeconfig`, `--context`, `--work-dir` | モード判定・（`group` 時）書き換え/監査・guardrail・イメージビルド/ロード・順序付き Apply・ApplySet 差分 prune |
-| `apislice wait` | `--id`（必須）, `--timeout`（`120s`）, `--kubeconfig`, `--context`, `--json` | 全 CRD・完全ロールアウト・EndpointSlice・Tenant NS での全 CRD `DryRun=All` プローブ完了を待機し `verificationScope` を表示 |
-| `apislice status` | `--id`（必須）, `--events`, `--kubeconfig`, `--context`, `--json`, `--markdown` | `Mode`, `ApplySetID`, System/Tenant/動的作成ランタイム NS 一覧, CRD 別ライブ CR 数, 証明書期限, Controller Pod 健全性, `verificationScope`, 直近 Events（`--events`）, 停止診断を表示 |
-| `apislice list` | `--kubeconfig`, `--context`, `--json`, `--markdown` | `apislice-system` 配下の全管理スライスのモード・フェーズ・経過時間・TTL・証明書期限・対象 API Group を一覧表示 |
-| `apislice delete` | `--id`（必須）, `--timeout`（`90s`）, `--keep-record`, `--kubeconfig`, `--context`, `--json` | 2 段階・7 ステージの順序付き撤去（`shard` 時は `preview-id` 限定 CR 削除＆共有 CRD 保護）。停止時は非ゼロ終了＋`DeleteStalled` 診断 |
-| `apislice gc` | `--ttl`（`24h`）, `--stalled-ttl`（`0s`）, `--include-stalled`（`true`）, `--dry-run`, `--timeout`（`90s`）, `--fail-on-stalled`, `--metrics-file`, `--webhook-url`, `--json`, `--markdown`, `--kubeconfig`, `--context` | 期限切れ・`DeleteStalled` スライスを検知し順序付き撤去を実行（`PreviewSlice` 管理下は CR 削除へ委譲し split-brain を防止。Prometheus メトリクス原子書き出し・Webhook アラート通知対応） |
-| `apislice extend` | `--id`（必須）, `--ttl`（必須）, `--json`, `--kubeconfig`, `--context` | 稼働中スライスの TTL を延長（`PreviewRecord.TTL` 更新＋`PreviewSlice.spec.ttl` 同期パッチ） |
-| `apislice logs` | `--id`（必須）, `--tail`（`100`）, `--since`, `--previous`, `--follow`, `--kubeconfig`, `--context` | `as-<id>-system` 配下のスライス Controller Pod ログを取得・追従（カスタム `operator.deploymentName` 対応） |
-| `apislice doctor` | `--source`（`examples/app-operator`）, `--controller-gen`, `--cert-issuer`, `--kubeconfig`（省略時はオフライン検査のみ）, `--context`, `--json`, `--markdown` | ローカルツール・`apislice.yaml` 契約・（クラスタ指定時は）`apislice-system` / 4 種 VAP / `PreviewSlice` CRD・Operator・`cert-manager`（CRD / Issuer Ready）健全性を一括診断 |
+| `apislice render` | `--id`（必須）, `--out`（必須）, `--source`（`.`）, `--platform-namespace`, `--mode`（`auto`）, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝`--ttl`+6h 自動, 最低 24h）, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--emit-cr`, `--image`, `--tenant-namespaces`（`team-alpha,team-beta`）, `--controller-gen` | クラスタ不要のモード判定・オフライン書き換え・二重監査・guardrail 検証・マニフェスト出力（`--cert-issuer` / PSA `restricted` / `NetworkPolicy` 連携、`--emit-cr` 指定時は `previewslice-bundle-cm.yaml` / `previewslice-cr.yaml` / `previewslice.yaml` も生成） |
+| `apislice diff` | `--id`（必須）, `--source`（`.`）, `--platform-namespace`, `--mode`（`auto`）, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--json`, `--markdown` | 一時ディレクトリ自動削除付きのオフライン dry-run プラン表示（mode / API Group / TLS モード / API Proxy / PSA・NetworkPolicy / 置換件数 / ApplySet メンバー） |
+| `apislice apply` | `--id`（必須）, `--source`（`.`）, `--platform-namespace`, `--mode`（`auto`）, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝自動）, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--controller-gen`, `--kubeconfig`, `--context`, `--work-dir` | モード判定・（`group` 時）書き換え/監査・guardrail・イメージビルド/ロード・順序付き Apply・ApplySet 差分 prune |
+| `apislice wait` | `--id`（必須）, `--platform-namespace`, `--from-previewslice`, `--timeout`（`120s`）, `--kubeconfig`, `--context`, `--json` | 全 CRD・完全ロールアウト・EndpointSlice・Tenant NS での全 CRD `DryRun=All` プローブ完了を待機（`--from-previewslice` 時は `PreviewSlice.status.phase` をポーリング） |
+| `apislice status` | `--id`（必須）, `--platform-namespace`, `--from-previewslice`, `--events`, `--kubeconfig`, `--context`, `--json`, `--markdown` | `Mode`, `ApplySetID`, System/Tenant/動的作成ランタイム NS 一覧, CRD 別ライブ CR 数, 証明書期限, API Proxy, Controller Pod 健全性, `verificationScope`, 直近 Events（`--events`）, 停止診断を表示 |
+| `apislice list` | `--platform-namespace`, `--kubeconfig`, `--context`, `--json`, `--markdown` | プラットフォーム Namespace（デフォルト `apislice-system`）配下の全管理スライスのモード・フェーズ・経過時間・TTL・証明書期限・対象 API Group を一覧表示 |
+| `apislice delete` | `--id`（必須）, `--platform-namespace`, `--timeout`（`90s`）, `--keep-record`, `--direct`, `--kubeconfig`, `--context`, `--json` | 2 段階・7 ステージの順序付き撤去（`shard` 時は `preview-id` 限定 CR 削除＆共有 CRD 保護）。停止時は非ゼロ終了＋`DeleteStalled` 診断 |
+| `apislice gc` | `--platform-namespace`, `--ttl`（`24h`）, `--stalled-ttl`（`0s`）, `--include-stalled`（`true`）, `--dry-run`, `--timeout`（`90s`）, `--fail-on-stalled`, `--metrics-file`, `--webhook-url`, `--json`, `--markdown`, `--kubeconfig`, `--context` | 期限切れ・`DeleteStalled` スライス（孤立 `Failed`/`Pending` `PreviewSlice` CR 含む）を検知し順序付き撤去を実行（`0644` モード Prometheus メトリクス出力・Webhook アラート対応） |
+| `apislice extend` | `--id`（必須）, `--platform-namespace`, `--ttl`（必須）, `--json`, `--kubeconfig`, `--context` | 稼働中スライスの TTL を延長（`PreviewRecord` 更新が `Forbidden` の低権限 CI submitter でも `PreviewSlice.spec.ttl` 同期で成功） |
+| `apislice logs` | `--id`（必須）, `--platform-namespace`, `--container`（`manager`\|`apislice-apiproxy`\|`all`）, `--tail`（`100`）, `--since`, `--previous`, `--follow`, `--kubeconfig`, `--context` | `as-<id>-system` 配下のスライス Controller / `apiproxy` サイドカーログを取得・追従 |
+| `apislice doctor` | `--source`（`.`）, `--platform-namespace`, `--controller-gen`, `--cert-issuer`, `--kubeconfig`（省略時はオフライン検査のみ）, `--context`, `--json`, `--markdown` | ローカルツール・`apislice.yaml` 契約・（クラスタ指定時は）プラットフォーム NS / 5 種 VAP / `PreviewSlice` CRD・Operator・`cert-manager` `ClusterIssuer` 健全性を一括診断 |
 | `apislice init` | `--source`（`.`）, `--out`（`-` で標準出力）, `--name`, `--force` | 既存の Kubebuilder / Operator SDK リポジトリから `apislice.yaml` を自動生成 |
 | `apislice apiproxy` | `--listen`（`127.0.0.1:16443`）, `--health-addr`, `--mode`（`shard`\|`main`\|`group`）, `--group`, `--preview-id`, `--managed-namespace-prefix`, `--rewrite-namespaces`, `--tls-cert`, `--tls-key` | プロダクションコード変更ゼロで `labelSelector` 注入・ストリーミング `watch`・単体 `GET` 404 分離・任意 Namespace プレフィックス変換を行うループバックリバースプロキシネイティブサイドカー |
 | `apislice inject-proxy` | `--input`（必須）, `--output`, `--namespace`, `--group`（必須）, `--proxy-image`, `--proxy-port`（`16443`）, `--cert-ttl` | staging 用 `main` Deployment へ `apiproxy --mode=main` サイドカー・localhost TLS Secret / CA ConfigMap および Webhook `objectSelector` 除外をオフライン注入 |
@@ -567,7 +575,7 @@ kubectl -n apislice-system apply -f .tmp/op-render/previewslice.yaml
 `apislice-operator` は `BundleConfigMap` 更新を Watch し、投入されたマニフェスト（RBAC / Webhook / Deployment Pod Security `restricted`）に対してゼロトラストの `guardrail.ValidateBundle` を再検証してからリソースを作成します。定常時は `appliedDigest` で不要な書き込みを抑止しつつ、`events.k8s.io/v1` Events（`Applied` / `Ready` / `GuardrailRejected` / `ApplyError` / `DeleteStalled` / `TTLExpired` / `Deleted`）の発行、TLS 証明書の発行・ローテーション（または `spec.certIssuerRef` / `--cert-issuer` 指定による `cert-manager` 委譲）、TTL 期限切れ削除、および `DeleteStalled` 時の自動リキュー完了までを自律的に実行します。
 
 - `make test` は **`go test -race`** で競合検査を含め、`internal/state`（`Save`/`Load`/`List`/`Delete`・ApplySet 親メタデータ・`StallDiagnostics`）および `cmd/apislice`（`version`・`render --emit-cr`・`doctor`・`extend` / `logs`・フラグ検証）までカバーしています。
-- 既存 Operator プロジェクトへの導入手順は [docs/onboarding.md](docs/onboarding.md)、脅威モデルと 11 シナリオの多層防御マトリクスは [docs/threat-model.md](docs/threat-model.md) を参照してください。
+- 既存 Operator プロジェクトへの導入手順は [docs/onboarding.ja.md](docs/onboarding.ja.md)（[English](docs/onboarding.md)）、脅威モデルと 13 シナリオの多層防御マトリクス（K8s VAP 自己評価免除含む）は [docs/threat-model.ja.md](docs/threat-model.ja.md)（[English](docs/threat-model.md)）を参照してください。
 - CLI 配布テンプレート: Krew プラグイン（[`packaging/krew/apislice.yaml`](packaging/krew/apislice.yaml)） / Homebrew Formula（[`packaging/homebrew/apislice.rb`](packaging/homebrew/apislice.rb)）。リリース時に実ハッシュ入りの `apislice.krew.yaml` / `apislice.rb` を自動生成します。
 - 監視アセット: Helm `operator.prometheusRule.enabled=true`（`PrometheusRule` 5 アラート）＋ [`deploy/monitoring/grafana-dashboard.json`](deploy/monitoring/grafana-dashboard.json)。
 

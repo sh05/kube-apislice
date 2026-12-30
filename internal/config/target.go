@@ -54,9 +54,6 @@ const (
 	// LabelShardMode records whether a slice runs in group isolation or shared-CRD label shard mode.
 	LabelShardMode = "apislice.sh05.dev/mode"
 
-	// LabelWorkloadNamespace opts a namespace into shared staging policies and controllers.
-	LabelWorkloadNamespace = "staging.example.io/workload-namespace"
-
 	// WebhookServiceName is the Service name serving a slice's admission/conversion webhook.
 	WebhookServiceName = "app-operator-webhook"
 

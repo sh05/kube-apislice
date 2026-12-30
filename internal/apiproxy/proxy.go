@@ -832,6 +832,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
 	}
+	fmt.Fprintf(os.Stderr, "apiproxy listening on %s (mode=%s group=%s previewID=%s rewriteNamespaces=%v)\n",
+		rawLn.Addr().String(), cfg.Mode, cfg.Group, cfg.PreviewID, cfg.RewriteNamespaces)
 
 	apiSrv := &http.Server{
 		Handler: h,

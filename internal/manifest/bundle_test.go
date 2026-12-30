@@ -541,8 +541,9 @@ func TestBuildBundleWebhooklessVanillaOperatorPreservesDefaults(t *testing.T) {
 	if envMap["APISLICE_PREVIEW_ID"] != "pr-van" || envMap["APISLICE_MODE"] != "group" || envMap["APISLICE_TARGET_GROUP"] != "pr-van.widgets.example.io" {
 		t.Fatalf("expected APISLICE_* env vars injected, got %+v", envMap)
 	}
-	if _, leaked := bundle.SystemNamespace.Labels[config.LabelWorkloadNamespace]; leaked {
-		t.Fatalf("demo label %s must not be hardcoded on vanilla namespace", config.LabelWorkloadNamespace)
+	const demoWorkloadNamespaceLabel = "staging.example.io/workload-namespace"
+	if _, leaked := bundle.SystemNamespace.Labels[demoWorkloadNamespaceLabel]; leaked {
+		t.Fatalf("demo label %s must not be hardcoded on vanilla namespace", demoWorkloadNamespaceLabel)
 	}
 }
 

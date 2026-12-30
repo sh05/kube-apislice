@@ -804,3 +804,108 @@ func TestRenderReleasePackagesScript(t *testing.T) {
 		t.Fatalf("expected render_release_packages.py to fail on missing platform checksums, output:\n%s", string(badOut))
 	}
 }
+
+func TestBilingualDocsParityAndCIHygiene(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Every standalone EN doc must have a non-empty *.ja.md counterpart with bidirectional links.
+	docPairs := [][2]string{
+		{"README.md", "README.ja.md"},
+		{filepath.Join("docs", "onboarding.md"), filepath.Join("docs", "onboarding.ja.md")},
+		{filepath.Join("docs", "threat-model.md"), filepath.Join("docs", "threat-model.ja.md")},
+		{"SECURITY.md", "SECURITY.ja.md"},
+		{"CONTRIBUTING.md", "CONTRIBUTING.ja.md"},
+		{"CODE_OF_CONDUCT.md", "CODE_OF_CONDUCT.ja.md"},
+	}
+	for _, pair := range docPairs {
+		enBytes, err := os.ReadFile(filepath.Join(repoRoot, pair[0]))
+		if err != nil || len(bytes.TrimSpace(enBytes)) == 0 {
+			t.Fatalf("missing or empty EN doc %s: err=%v", pair[0], err)
+		}
+		jaBytes, err := os.ReadFile(filepath.Join(repoRoot, pair[1]))
+		if err != nil || len(bytes.TrimSpace(jaBytes)) == 0 {
+			t.Fatalf("missing or empty JA doc %s: err=%v", pair[1], err)
+		}
+		enBase := filepath.Base(pair[0])
+		jaBase := filepath.Base(pair[1])
+		if !strings.Contains(string(enBytes), jaBase) {
+			t.Fatalf("%s missing link to Japanese counterpart %s", pair[0], jaBase)
+		}
+		if !strings.Contains(string(jaBytes), enBase) {
+			t.Fatalf("%s missing link to English counterpart %s", pair[1], enBase)
+		}
+	}
+
+	// 2. Threat model EN & JA invariants: 5 VAPs, T13, allowedProxyImages, ClusterIssuer, VAP self-evaluation exemption.
+	vaps := []string{"apislice-routing-label-guard", "apislice-namespace-fencing", "apislice-workload-fencing", "apislice-platform-gc-guard", "apislice-state-guard"}
+	for _, tc := range []struct {
+		rel      string
+		exemptKW string
+	}{
+		{filepath.Join("docs", "threat-model.md"), "self-evaluation"},
+		{filepath.Join("docs", "threat-model.ja.md"), "自己評価"},
+	} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot, tc.rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(raw)
+		for _, vap := range vaps {
+			if !strings.Contains(s, vap) {
+				t.Fatalf("%s missing VAP %q", tc.rel, vap)
+			}
+		}
+		for _, want := range []string{"T13", "--allowed-proxy-images", "ClusterIssuer", "validatingadmissionpolicies", tc.exemptKW} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("%s missing %q", tc.rel, want)
+			}
+		}
+	}
+
+	// 3. SECURITY EN & JA must reflect 5 VAPs in deploy/base/vaps.yaml (not stale "Four platform" / "4 種").
+	for _, rel := range []string{"SECURITY.md", "SECURITY.ja.md"} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(raw)
+		for _, want := range []string{"apislice-state-guard", "deploy/base/vaps.yaml"} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("%s missing %q", rel, want)
+			}
+		}
+		if strings.Contains(s, "Four platform") || strings.Contains(s, "4 種の VAP") {
+			t.Fatalf("%s contains stale 4-VAP wording", rel)
+		}
+	}
+
+	// 4. CI must pin golangci-lint (no version: latest) and lint e2e; Makefile test must not run go mod tidy.
+	ciRaw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "ci.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciStr := string(ciRaw)
+	if strings.Contains(ciStr, "version: latest") {
+		t.Fatal("ci.yaml must pin golangci-lint version instead of 'version: latest'")
+	}
+	if !strings.Contains(ciStr, "--build-tags=e2e") {
+		t.Fatal("ci.yaml must run golangci-lint with --build-tags=e2e")
+	}
+	mkRaw, err := os.ReadFile(filepath.Join(repoRoot, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkStr := string(mkRaw)
+	if idx := strings.Index(mkStr, "\ntest:"); idx >= 0 {
+		rest := mkStr[idx+1:]
+		if end := strings.Index(rest, "\n\n"); end >= 0 {
+			rest = rest[:end]
+		}
+		if strings.Contains(rest, "go mod tidy") {
+			t.Fatal("Makefile test target must not run go mod tidy (use dedicated tidy target)")
+		}
+	}
+}
