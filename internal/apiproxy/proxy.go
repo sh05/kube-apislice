@@ -147,6 +147,106 @@ type handler struct {
 	transport        http.RoundTripper
 	proxy            *httputil.ReverseProxy
 	requiredSelector string
+	nsMu             sync.RWMutex
+	rewrittenNS      map[string]string
+}
+
+var protectedSystemNamespaces = map[string]bool{
+	"default":          true,
+	"kube-system":      true,
+	"kube-public":      true,
+	"kube-node-lease":  true,
+	"apislice-system":  true,
+}
+
+func (h *handler) recordRewrittenNS(logical, prefixed string) {
+	if logical == "" || prefixed == "" || logical == prefixed {
+		return
+	}
+	h.nsMu.Lock()
+	if h.rewrittenNS == nil {
+		h.rewrittenNS = map[string]string{}
+	}
+	h.rewrittenNS[logical] = prefixed
+	h.nsMu.Unlock()
+}
+
+func (h *handler) lookupRewrittenNS(ns string) (string, bool) {
+	h.nsMu.RLock()
+	prefixed, ok := h.rewrittenNS[ns]
+	h.nsMu.RUnlock()
+	return prefixed, ok
+}
+
+func extractNamespaceFromPath(cleanPath string) (ns string, idx int, parts []string, ok bool) {
+	trimmed := strings.Trim(cleanPath, "/")
+	if trimmed == "" {
+		return "", 0, nil, false
+	}
+	parts = strings.Split(trimmed, "/")
+	// /api/v1/namespaces/<ns>[/...]
+	if len(parts) >= 4 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "namespaces" {
+		return parts[3], 3, parts, true
+	}
+	// /apis/<group>/<version>/namespaces/<ns>[/...]
+	if len(parts) >= 5 && parts[0] == "apis" && parts[3] == "namespaces" {
+		return parts[4], 4, parts, true
+	}
+	return "", 0, nil, false
+}
+
+func (h *handler) rewriteNamespacePathIfNeeded(ctx context.Context, r *http.Request, cleanPath string) string {
+	if !h.cfg.RewriteNamespaces || h.cfg.ManagedNamespacePrefix == "" {
+		return cleanPath
+	}
+	ns, idx, parts, ok := extractNamespaceFromPath(cleanPath)
+	if !ok || ns == "" || strings.HasPrefix(ns, h.cfg.ManagedNamespacePrefix) || protectedSystemNamespaces[ns] {
+		return cleanPath
+	}
+	target, known := h.lookupRewrittenNS(ns)
+	if !known {
+		// Probe upstream to handle proxy restarts or pre-existing slice-created namespaces transparently.
+		candidate := h.cfg.ManagedNamespacePrefix + ns
+		checkURL := url.URL{
+			Scheme: h.upstream.Scheme,
+			Host:   h.upstream.Host,
+			Path:   singleJoiningSlash(h.upstream.Path, "/api/v1/namespaces/"+candidate),
+		}
+		probeReq, err := http.NewRequestWithContext(ctx, http.MethodGet, checkURL.String(), nil)
+		if err == nil {
+			copyRequestHeaders(probeReq.Header, r.Header)
+			probeReq.Header.Del("Accept-Encoding")
+			probeReq.Header.Del("Content-Type")
+			probeReq.Header.Del("Content-Length")
+			probeReq.Header.Set("Accept", "application/json")
+			if resp, rerr := h.transport.RoundTrip(probeReq); rerr == nil {
+				func() {
+					defer func() { _ = resp.Body.Close() }()
+					if resp.StatusCode != http.StatusOK {
+						return
+					}
+					body, berr := readInspectBody(resp)
+					if berr != nil {
+						return
+					}
+					var partial struct {
+						Metadata *itemMetadata `json:"metadata"`
+					}
+					if json.Unmarshal(body, &partial) == nil && partial.Metadata != nil &&
+						partial.Metadata.Labels[config.LabelPreviewID] == h.cfg.PreviewID {
+						target = candidate
+						known = true
+						h.recordRewrittenNS(ns, candidate)
+					}
+				}()
+			}
+		}
+	}
+	if !known {
+		return cleanPath
+	}
+	parts[idx] = target
+	return "/" + strings.Join(parts, "/")
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -160,13 +260,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.cfg.RewriteNamespaces && h.cfg.ManagedNamespacePrefix != "" &&
-		r.Method == http.MethodPost && cleanPath == "/api/v1/namespaces" {
-		if err := h.rewriteNamespaceCreate(w, r); err != nil {
+	if h.cfg.RewriteNamespaces && h.cfg.ManagedNamespacePrefix != "" {
+		if r.Method == http.MethodPost && cleanPath == "/api/v1/namespaces" {
+			if err := h.rewriteNamespaceCreate(w, r); err != nil {
+				return
+			}
+			h.proxy.ServeHTTP(w, r)
 			return
 		}
-		h.proxy.ServeHTTP(w, r)
-		return
+		if rewritten := h.rewriteNamespacePathIfNeeded(r.Context(), r, cleanPath); rewritten != cleanPath {
+			cleanPath = rewritten
+			r.URL.Path = cleanPath
+			r.URL.RawPath = ""
+		}
 	}
 
 	if h.cfg.Group != "" && (h.cfg.Mode == "shard" || h.cfg.Mode == "main") {
@@ -323,7 +429,11 @@ func (h *handler) rewriteNamespaceCreate(w http.ResponseWriter, r *http.Request)
 		obj["metadata"] = meta
 	}
 	if name, ok := meta["name"].(string); ok && name != "" && !strings.HasPrefix(name, h.cfg.ManagedNamespacePrefix) {
-		meta["name"] = h.cfg.ManagedNamespacePrefix + name
+		prefixed := h.cfg.ManagedNamespacePrefix + name
+		meta["name"] = prefixed
+		h.recordRewrittenNS(name, prefixed)
+	} else if genName, ok := meta["generateName"].(string); ok && genName != "" && !strings.HasPrefix(genName, h.cfg.ManagedNamespacePrefix) {
+		meta["generateName"] = h.cfg.ManagedNamespacePrefix + genName
 	}
 	labels, _ := meta["labels"].(map[string]any)
 	if labels == nil {
@@ -339,6 +449,7 @@ func (h *handler) rewriteNamespaceCreate(w http.ResponseWriter, r *http.Request)
 		return err
 	}
 	r.Body = io.NopCloser(bytes.NewReader(rewritten))
+	r.TransferEncoding = nil
 	r.ContentLength = int64(len(rewritten))
 	r.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
 	return nil

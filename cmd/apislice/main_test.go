@@ -255,6 +255,16 @@ func TestStatusFromPreviewSlice(t *testing.T) {
 	if !strings.Contains(md, "<!-- apislice-status:pr-ps -->") || !strings.Contains(md, "as-pr-ps-rt-1") {
 		t.Fatalf("unexpected markdown from PreviewSlice status:\n%s", md)
 	}
+	// When Status.TargetGroup is empty, CRD name must fall back to Spec.TargetGroup (never "widgets.").
+	ps.Status.TargetGroup = ""
+	ps.Spec.APIProxy = &platformv1alpha1.PreviewSliceAPIProxy{Enabled: true, Image: "ghcr.io/sh05/kube-apislice:v0.1.0", RewriteNamespaces: true}
+	repFallback := statusFromPreviewSlice(ps)
+	if repFallback.Record.CRDs[0].Name != "widgets.pr-ps.widgets.example.io" {
+		t.Fatalf("expected fallback CRD name widgets.pr-ps.widgets.example.io, got %q", repFallback.Record.CRDs[0].Name)
+	}
+	if repFallback.Record.APIProxy == nil || !repFallback.Record.APIProxy.Enabled || repFallback.Record.APIProxy.Port != config.DefaultProxyPort {
+		t.Fatalf("expected APIProxy populated with default port, got %+v", repFallback.Record.APIProxy)
+	}
 }
 
 func TestCmdRenderGroupModePassesResidualAudit(t *testing.T) {

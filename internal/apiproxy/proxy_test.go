@@ -636,3 +636,78 @@ func TestSingleItemSecurityHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestNamespacePathRewriteAndGenerateName(t *testing.T) {
+	var seenPaths []string
+	var seenBody string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/namespaces" {
+			b, _ := io.ReadAll(r.Body)
+			seenBody = string(b)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, seenBody)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/as-pr-a-restart-ns" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"metadata":{"name":"as-pr-a-restart-ns","labels":{"apislice.sh05.dev/preview-id":"pr-a","apislice.sh05.dev/created-by":"preview-controller"}}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	u, _ := url.Parse(upstream.URL)
+
+	h, err := NewHandler(Config{
+		Mode:                   "shard",
+		Group:                  "widgets.example.io",
+		PreviewID:              "pr-a",
+		ManagedNamespacePrefix: "as-pr-a-",
+		RewriteNamespaces:      true,
+	}, u, upstream.Client().Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// 1) POST with generateName gets prefixed cleanly.
+	resp, err := http.Post(srv.URL+"/api/v1/namespaces", "application/json", strings.NewReader(`{"metadata":{"generateName":"tenant-"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !strings.Contains(seenBody, `"generateName":"as-pr-a-tenant-"`) {
+		t.Fatalf("expected prefixed generateName, got %s", seenBody)
+	}
+
+	// 2) Upstream probe on cache miss rewrites path after proxy restart.
+	resp, err = http.Get(srv.URL + "/api/v1/namespaces/restart-ns/configmaps/foo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	foundRewritten := false
+	for _, p := range seenPaths {
+		if p == "GET /api/v1/namespaces/as-pr-a-restart-ns/configmaps/foo" {
+			foundRewritten = true
+		}
+	}
+	if !foundRewritten {
+		t.Fatalf("expected rewritten namespace path in upstream requests, got %v", seenPaths)
+	}
+
+	// 3) System namespace kube-system is never rewritten.
+	seenPaths = nil
+	resp, err = http.Get(srv.URL + "/api/v1/namespaces/kube-system/configmaps/bar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if len(seenPaths) != 1 || seenPaths[0] != "GET /api/v1/namespaces/kube-system/configmaps/bar" {
+		t.Fatalf("expected kube-system untouched, got %v", seenPaths)
+	}
+}

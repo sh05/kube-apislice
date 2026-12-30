@@ -8,7 +8,11 @@ metadata:
     app.kubernetes.io/name: apislice-operator
     {{- include "kube-apislice.labels" . | nindent 4 }}
 spec:
+  {{- if not (kindIs "invalid" .Values.operator.podDisruptionBudget.maxUnavailable) }}
+  maxUnavailable: {{ .Values.operator.podDisruptionBudget.maxUnavailable }}
+  {{- else }}
   minAvailable: {{ .Values.operator.podDisruptionBudget.minAvailable }}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: apislice-operator

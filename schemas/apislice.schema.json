@@ -37,6 +37,7 @@
     "baseGroup": {
       "type": "string",
       "minLength": 1,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$",
       "description": "Original API group owned by the operator (e.g. workloads.example.io)."
     },
     "version": {
@@ -45,6 +46,7 @@
     },
     "plural": {
       "type": "string",
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
       "description": "Legacy single-CRD plural resource name."
     },
     "crds": {
@@ -62,11 +64,13 @@
         "properties": {
           "kind": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "^[A-Z][A-Za-z0-9]*$"
           },
           "plural": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
           },
           "versions": {
             "type": "array",
@@ -137,16 +141,20 @@
       "additionalProperties": false,
       "properties": {
         "serviceAccountName": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
         },
         "deploymentName": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
         },
         "webhookServiceName": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
         },
         "webhookTLSSecretName": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
         },
         "args": {
           "type": "array",
@@ -157,6 +165,7 @@
         },
         "webhookCertDir": {
           "type": "string",
+          "pattern": "^/[^\\s]+$",
           "description": "Absolute directory path where webhook TLS certificates are mounted (default /tmp/k8s-webhook-server/serving-certs)."
         },
         "webhookPort": {
@@ -214,6 +223,7 @@
         "image": {
           "type": "string",
           "minLength": 1,
+          "pattern": "^[^\\s]+$",
           "description": "Container image providing `apislice apiproxy` (defaults to ghcr.io/sh05/kube-apislice:latest or APISLICE_PROXY_IMAGE)."
         },
         "port": {

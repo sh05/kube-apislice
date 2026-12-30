@@ -63,6 +63,7 @@ type Options struct {
 	SourceDir         string
 	ControllerGenPath string
 	CertIssuer        *config.CertIssuerRef
+	PlatformNamespace string
 	Clients           *kube.Clients
 	LookPath          func(string) (string, error)
 }
@@ -182,19 +183,21 @@ func Run(ctx context.Context, opts Options) Report {
 		}
 	}
 
+	platNS := config.ResolvePlatformNamespace(opts.PlatformNamespace)
+
 	// 6. platform-namespace
-	if _, err := opts.Clients.Kube.CoreV1().Namespaces().Get(ctx, config.PlatformNamespace, metav1.GetOptions{}); err != nil {
+	if _, err := opts.Clients.Kube.CoreV1().Namespaces().Get(ctx, platNS, metav1.GetOptions{}); err != nil {
 		add(Check{
 			Name:        "platform-namespace",
 			Status:      StatusFail,
-			Message:     fmt.Sprintf("Namespace %s not accessible: %v", config.PlatformNamespace, err),
-			Remediation: "Install kube-apislice via Helm (`helm upgrade --install kube-apislice ./charts/kube-apislice --namespace " + config.PlatformNamespace + " --create-namespace`).",
+			Message:     fmt.Sprintf("Namespace %s not accessible: %v", platNS, err),
+			Remediation: "Install kube-apislice via Helm (`helm upgrade --install kube-apislice ./charts/kube-apislice --namespace " + platNS + " --create-namespace`).",
 		})
 	} else {
 		add(Check{
 			Name:    "platform-namespace",
 			Status:  StatusPass,
-			Message: fmt.Sprintf("Namespace %s exists", config.PlatformNamespace),
+			Message: fmt.Sprintf("Namespace %s exists", platNS),
 		})
 	}
 
@@ -210,7 +213,7 @@ func Run(ctx context.Context, opts Options) Report {
 			Name:        "platform-vaps",
 			Status:      StatusFail,
 			Message:     fmt.Sprintf("missing platform ValidatingAdmissionPolicy(s): %s", strings.Join(missingVAPs, ", ")),
-			Remediation: "Install or upgrade the Helm chart (`helm upgrade --install kube-apislice ./charts/kube-apislice --namespace " + config.PlatformNamespace + " --create-namespace`).",
+			Remediation: "Install or upgrade the Helm chart (`helm upgrade --install kube-apislice ./charts/kube-apislice --namespace " + platNS + " --create-namespace`).",
 		})
 	} else {
 		add(Check{
@@ -246,35 +249,35 @@ func Run(ctx context.Context, opts Options) Report {
 	}
 
 	// 9. operator-deployment (optional for CLI-only mode)
-	dep, err := opts.Clients.Kube.AppsV1().Deployments(config.PlatformNamespace).Get(ctx, operatorDeploymentName, metav1.GetOptions{})
+	dep, err := opts.Clients.Kube.AppsV1().Deployments(platNS).Get(ctx, operatorDeploymentName, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			add(Check{
 				Name:        "operator-deployment",
 				Status:      StatusWarn,
-				Message:     fmt.Sprintf("Deployment %s/%s not installed (optional for CLI-only mode)", config.PlatformNamespace, operatorDeploymentName),
+				Message:     fmt.Sprintf("Deployment %s/%s not installed (optional for CLI-only mode)", platNS, operatorDeploymentName),
 				Remediation: "Run `kubectl apply -k deploy/operator` to enable PreviewSlice GitOps/Operator mode.",
 			})
 		} else {
 			add(Check{
 				Name:        "operator-deployment",
 				Status:      StatusWarn,
-				Message:     fmt.Sprintf("unable to check Deployment %s/%s: %v", config.PlatformNamespace, operatorDeploymentName, err),
-				Remediation: "Verify RBAC permissions to read deployments in apislice-system.",
+				Message:     fmt.Sprintf("unable to check Deployment %s/%s: %v", platNS, operatorDeploymentName, err),
+				Remediation: fmt.Sprintf("Verify RBAC permissions to read deployments in %s.", platNS),
 			})
 		}
 	} else if dep.Status.AvailableReplicas < 1 {
 		add(Check{
 			Name:        "operator-deployment",
 			Status:      StatusWarn,
-			Message:     fmt.Sprintf("Deployment %s/%s has %d available replica(s)", config.PlatformNamespace, operatorDeploymentName, dep.Status.AvailableReplicas),
-			Remediation: fmt.Sprintf("Inspect pods in %s with `kubectl -n %s get pods`.", config.PlatformNamespace, config.PlatformNamespace),
+			Message:     fmt.Sprintf("Deployment %s/%s has %d available replica(s)", platNS, operatorDeploymentName, dep.Status.AvailableReplicas),
+			Remediation: fmt.Sprintf("Inspect pods in %s with `kubectl -n %s get pods`.", platNS, platNS),
 		})
 	} else {
 		add(Check{
 			Name:    "operator-deployment",
 			Status:  StatusPass,
-			Message: fmt.Sprintf("Deployment %s/%s is available (%d replica(s))", config.PlatformNamespace, operatorDeploymentName, dep.Status.AvailableReplicas),
+			Message: fmt.Sprintf("Deployment %s/%s is available (%d replica(s))", platNS, operatorDeploymentName, dep.Status.AvailableReplicas),
 		})
 	}
 
@@ -348,18 +351,30 @@ func Run(ctx context.Context, opts Options) Report {
 						break
 					}
 				}
-				if readyStatus == "False" {
-					add(Check{
-						Name:        "cert-manager-issuer",
-						Status:      StatusWarn,
-						Message:     fmt.Sprintf("%s is not Ready: %s", norm.String(), readyMsg),
-						Remediation: "Inspect cert-manager controller logs and issuer conditions.",
-					})
-				} else {
+				switch readyStatus {
+				case "True":
 					add(Check{
 						Name:    "cert-manager-issuer",
 						Status:  StatusPass,
 						Message: fmt.Sprintf("%s is present and ready", norm.String()),
+					})
+				case "False":
+					add(Check{
+						Name:        "cert-manager-issuer",
+						Status:      StatusFail,
+						Message:     fmt.Sprintf("%s is not Ready: %s", norm.String(), readyMsg),
+						Remediation: "Inspect cert-manager controller logs and issuer conditions.",
+					})
+				default:
+					statusText := readyStatus
+					if statusText == "" {
+						statusText = "missing"
+					}
+					add(Check{
+						Name:        "cert-manager-issuer",
+						Status:      StatusWarn,
+						Message:     fmt.Sprintf("%s Ready condition is %s: %s", norm.String(), statusText, readyMsg),
+						Remediation: "Wait for cert-manager to reconcile the ClusterIssuer or inspect cert-manager logs.",
 					})
 				}
 			}

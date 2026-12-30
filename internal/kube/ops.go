@@ -42,8 +42,9 @@ type ExtendResult struct {
 	UpdatedPreviewSlice bool      `json:"updatedPreviewSlice"`
 }
 
-// ExtendTTL updates a slice's TTL (and refreshes UpdatedAt) on PreviewRecord and, when a matching
-// PreviewSlice CR exists in apislice-system, patches spec.ttl to keep operator mode in sync.
+// ExtendTTL patches PreviewSlice.spec.{ttl,extendedAt} (when present) and updates PreviewRecord.
+// Low-privilege CI submitters blocked from PreviewRecord ConfigMaps by apislice-state-guard still succeed
+// when the PreviewSlice CR patch succeeds (apislice-operator syncs PreviewRecord).
 func ExtendTTL(ctx context.Context, clients *Clients, opts ExtendOptions) (*ExtendResult, error) {
 	if err := config.ValidatePreviewID(opts.PreviewID); err != nil {
 		return nil, err
@@ -52,46 +53,56 @@ func ExtendTTL(ctx context.Context, clients *Clients, opts ExtendOptions) (*Exte
 		return nil, fmt.Errorf("TTL must be > 0 (got %s)", opts.TTL)
 	}
 
-	rec, err := state.Load(ctx, clients.Kube, opts.PreviewID)
-	if err != nil {
-		return nil, fmt.Errorf("load PreviewRecord for %s: %w", opts.PreviewID, err)
-	}
-	prevTTL := rec.TTL
+	now := time.Now().UTC()
 	ttlStr := opts.TTL.String()
-	rec.TTL = ttlStr
-	if err := state.Save(ctx, clients.Kube, rec); err != nil {
-		return nil, fmt.Errorf("save extended PreviewRecord for %s: %w", opts.PreviewID, err)
-	}
-
 	updatedPS := false
 	patchBytes, err := json.Marshal(map[string]any{
 		"spec": map[string]any{
 			"ttl":        ttlStr,
-			"extendedAt": rec.UpdatedAt.UTC().Format(time.RFC3339),
+			"extendedAt": now.Format(time.RFC3339),
 		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal PreviewSlice TTL patch: %w", err)
 	}
-	_, patchErr := clients.Dynamic.Resource(previewSliceGVR).Namespace(config.PlatformNamespace).Patch(
-		ctx,
-		opts.PreviewID,
-		types.MergePatchType,
-		patchBytes,
-		metav1.PatchOptions{},
-	)
-	if patchErr == nil {
-		updatedPS = true
-	} else if !apierrors.IsNotFound(patchErr) && !meta.IsNoMatchError(patchErr) {
-		return nil, fmt.Errorf("patch PreviewSlice %s/%s spec.ttl: %w", config.PlatformNamespace, opts.PreviewID, patchErr)
+	if clients.Dynamic != nil {
+		_, patchErr := clients.Dynamic.Resource(previewSliceGVR).Namespace(config.PlatformNamespace).Patch(
+			ctx,
+			opts.PreviewID,
+			types.MergePatchType,
+			patchBytes,
+			metav1.PatchOptions{},
+		)
+		if patchErr == nil {
+			updatedPS = true
+		} else if !apierrors.IsNotFound(patchErr) && !meta.IsNoMatchError(patchErr) {
+			return nil, fmt.Errorf("patch PreviewSlice %s/%s spec.ttl: %w", config.PlatformNamespace, opts.PreviewID, patchErr)
+		}
+	}
+
+	var prevTTL string
+	updatedAt := now
+	rec, loadErr := state.Load(ctx, clients.Kube, opts.PreviewID)
+	if loadErr == nil {
+		prevTTL = rec.TTL
+		rec.TTL = ttlStr
+		if saveErr := state.Save(ctx, clients.Kube, rec); saveErr != nil {
+			if !updatedPS || !apierrors.IsForbidden(saveErr) {
+				return nil, fmt.Errorf("save extended PreviewRecord for %s: %w", opts.PreviewID, saveErr)
+			}
+		} else {
+			updatedAt = rec.UpdatedAt
+		}
+	} else if !updatedPS || (!apierrors.IsForbidden(loadErr) && !apierrors.IsNotFound(loadErr)) {
+		return nil, fmt.Errorf("load PreviewRecord for %s: %w", opts.PreviewID, loadErr)
 	}
 
 	return &ExtendResult{
-		PreviewID:           rec.PreviewID,
+		PreviewID:           opts.PreviewID,
 		PreviousTTL:         prevTTL,
 		TTL:                 ttlStr,
-		UpdatedAt:           rec.UpdatedAt,
-		ExpiresAt:           rec.UpdatedAt.Add(opts.TTL).UTC(),
+		UpdatedAt:           updatedAt,
+		ExpiresAt:           updatedAt.Add(opts.TTL).UTC(),
 		UpdatedPreviewSlice: updatedPS,
 	}, nil
 }
@@ -99,6 +110,7 @@ func ExtendTTL(ctx context.Context, clients *Clients, opts ExtendOptions) (*Exte
 // LogsOptions configures StreamControllerLogs.
 type LogsOptions struct {
 	PreviewID string
+	Container string
 	TailLines int64
 	Since     time.Duration
 	Previous  bool
@@ -153,10 +165,13 @@ func StreamControllerLogs(ctx context.Context, clients *Clients, opts LogsOption
 		targets = []corev1.Pod{selected}
 	}
 
+	containerName := opts.Container
+	if containerName == "" {
+		containerName = "manager"
+	}
 	logOpts := &corev1.PodLogOptions{
-		Container: "manager",
-		Previous:  opts.Previous,
-		Follow:    opts.Follow,
+		Previous: opts.Previous,
+		Follow:   opts.Follow,
 	}
 	if opts.TailLines > 0 {
 		tail := opts.TailLines
@@ -174,22 +189,38 @@ func StreamControllerLogs(ctx context.Context, clients *Clients, opts LogsOption
 	}
 
 	for _, pod := range targets {
-		if len(targets) > 1 {
-			if _, err := fmt.Fprintf(out, "==> %s/%s <==\n", pod.Namespace, pod.Name); err != nil {
-				return err
+		containers := []string{containerName}
+		if containerName == "all" {
+			containers = nil
+			for _, ic := range pod.Spec.InitContainers {
+				if ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+					containers = append(containers, ic.Name)
+				}
+			}
+			for _, c := range pod.Spec.Containers {
+				containers = append(containers, c.Name)
 			}
 		}
-		stream, err := clients.Kube.CoreV1().Pods(rec.SystemNamespace).GetLogs(pod.Name, logOpts).Stream(ctx)
-		if err != nil {
-			return fmt.Errorf("stream logs from %s/%s: %w", rec.SystemNamespace, pod.Name, err)
-		}
-		_, copyErr := io.Copy(out, stream)
-		closeErr := stream.Close()
-		if copyErr != nil {
-			return fmt.Errorf("read logs from %s/%s: %w", rec.SystemNamespace, pod.Name, copyErr)
-		}
-		if closeErr != nil {
-			return fmt.Errorf("close log stream for %s/%s: %w", rec.SystemNamespace, pod.Name, closeErr)
+		for _, cn := range containers {
+			if len(targets) > 1 || len(containers) > 1 {
+				if _, err := fmt.Fprintf(out, "==> %s/%s (%s) <==\n", pod.Namespace, pod.Name, cn); err != nil {
+					return err
+				}
+			}
+			perContainerOpts := logOpts.DeepCopy()
+			perContainerOpts.Container = cn
+			stream, err := clients.Kube.CoreV1().Pods(rec.SystemNamespace).GetLogs(pod.Name, perContainerOpts).Stream(ctx)
+			if err != nil {
+				return fmt.Errorf("stream logs from %s/%s (%s): %w", rec.SystemNamespace, pod.Name, cn, err)
+			}
+			_, copyErr := io.Copy(out, stream)
+			closeErr := stream.Close()
+			if copyErr != nil {
+				return fmt.Errorf("read logs from %s/%s (%s): %w", rec.SystemNamespace, pod.Name, cn, copyErr)
+			}
+			if closeErr != nil {
+				return fmt.Errorf("close log stream for %s/%s (%s): %w", rec.SystemNamespace, pod.Name, cn, closeErr)
+			}
 		}
 	}
 	return nil

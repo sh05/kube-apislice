@@ -104,8 +104,59 @@ const (
 )
 
 // PlatformNamespace stores PreviewRecord / ApplySet parent ConfigMaps for lifecycle tracking.
-// Override via APISLICE_NAMESPACE (or apislice-operator --namespace).
+// Override via APISLICE_NAMESPACE (or apislice-operator --namespace / CLI --platform-namespace).
 var PlatformNamespace = envOrDefault("APISLICE_NAMESPACE", DefaultPlatformNamespace)
+
+// ResolvePlatformNamespace returns the effective platform namespace using override,
+// APISLICE_NAMESPACE, or DefaultPlatformNamespace (in precedence order).
+func ResolvePlatformNamespace(override string) string {
+	if v := strings.TrimSpace(override); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("APISLICE_NAMESPACE")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(PlatformNamespace); v != "" {
+		return v
+	}
+	return DefaultPlatformNamespace
+}
+
+// ParseAllowedProxyImagesFlag parses comma-separated allowed proxy image prefixes.
+func ParseAllowedProxyImagesFlag(raw string) []string {
+	var out []string
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry != "" {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// ValidateProxyImageAllowed verifies that a CI-requested spec.apiProxy.image is permitted
+// by the operator's allowlist (or defaults strictly to defaultImg and official kube-apislice images).
+func ValidateProxyImageAllowed(requested, defaultImg string, allowedPrefixes []string) error {
+	req := strings.TrimSpace(requested)
+	if req == "" {
+		return nil
+	}
+	if def := strings.TrimSpace(defaultImg); def != "" && req == def {
+		return nil
+	}
+	if len(allowedPrefixes) == 0 {
+		if req == DefaultProxyImage || strings.HasPrefix(req, "ghcr.io/sh05/kube-apislice:") || strings.HasPrefix(req, "ghcr.io/sh05/kube-apislice@sha256:") {
+			return nil
+		}
+		return fmt.Errorf("spec.apiProxy.image %q is not allowed (omit to use operator --proxy-image, or configure --allowed-proxy-images)", req)
+	}
+	for _, prefix := range allowedPrefixes {
+		if prefix != "" && strings.HasPrefix(req, prefix) {
+			return nil
+		}
+	}
+	return fmt.Errorf("spec.apiProxy.image %q does not match any allowed prefix in --allowed-proxy-images (%s)", req, strings.Join(allowedPrefixes, ", "))
+}
 
 func envOrDefault(key, def string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
@@ -523,8 +574,26 @@ func (c *TargetConfig) normalize() {
 	}
 }
 
-// Validate checks required fields and consistency of TargetConfig.
+// Validate checks required fields and consistency of TargetConfig including source repo file lists.
 func (c *TargetConfig) Validate() error {
+	var errs []string
+	if err := c.ValidateCore(); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if len(c.GoReferenceFiles) == 0 {
+		errs = append(errs, "goReferenceFiles must not be empty")
+	}
+	if len(c.ManifestDirs) == 0 {
+		errs = append(errs, "manifestDirs must not be empty")
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// ValidateCore checks contract fields shared by both CLI apislice.yaml and in-cluster PreviewSlice CRs.
+func (c *TargetConfig) ValidateCore() error {
 	var errs []string
 	if strings.TrimSpace(c.Name) == "" {
 		errs = append(errs, "name is required")
@@ -576,12 +645,6 @@ func (c *TargetConfig) Validate() error {
 	}
 	if err := ValidateAPIProxyConfig(c.APIProxy); err != nil {
 		errs = append(errs, err.Error())
-	}
-	if len(c.GoReferenceFiles) == 0 {
-		errs = append(errs, "goReferenceFiles must not be empty")
-	}
-	if len(c.ManifestDirs) == 0 {
-		errs = append(errs, "manifestDirs must not be empty")
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("%s", strings.Join(errs, "; "))

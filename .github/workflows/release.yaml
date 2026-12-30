@@ -21,9 +21,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Compute lowercase repository name
+      - name: Compute lowercase repository name and prerelease flag
         id: meta
-        run: echo "repo_lower=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "repo_lower=${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "cli_tags=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "op_tags=ghcr.io/${GITHUB_REPOSITORY,,}-operator:${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "cli_tags<<EOF"
+              echo "ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME}"
+              echo "ghcr.io/${GITHUB_REPOSITORY,,}:latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "op_tags<<EOF"
+              echo "ghcr.io/${GITHUB_REPOSITORY,,}-operator:${GITHUB_REF_NAME}"
+              echo "ghcr.io/${GITHUB_REPOSITORY,,}-operator:latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -131,9 +151,7 @@ jobs:
           push: true
           sbom: true
           provenance: mode=max
-          tags: |
-            ghcr.io/${{ steps.meta.outputs.repo_lower }}:${{ github.ref_name }}
-            ghcr.io/${{ steps.meta.outputs.repo_lower }}:latest
+          tags: ${{ steps.meta.outputs.cli_tags }}
 
       - name: Build and push apislice-operator image
         id: push-operator
@@ -145,9 +163,7 @@ jobs:
           push: true
           sbom: true
           provenance: mode=max
-          tags: |
-            ghcr.io/${{ steps.meta.outputs.repo_lower }}-operator:${{ github.ref_name }}
-            ghcr.io/${{ steps.meta.outputs.repo_lower }}-operator:latest
+          tags: ${{ steps.meta.outputs.op_tags }}
 
       - name: Push Helm chart to GHCR OCI
         run: |
@@ -183,4 +199,5 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
           files: dist/*

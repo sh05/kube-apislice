@@ -88,6 +88,11 @@ func FormatStatusMarkdown(rep StatusReport) string {
 	fmt.Fprintf(&b, "| Controller Pods | %s |\n", podSummary)
 	fmt.Fprintf(&b, "| TTL | `%s` |\n", ttl)
 	fmt.Fprintf(&b, "| TLS Mode | `%s` |\n", tlsMode)
+	if rec.APIProxy != nil && rec.APIProxy.Enabled {
+		fmt.Fprintf(&b, "| API Proxy | `enabled` (`%s`, port=%d, rewriteNS=%v) |\n", rec.APIProxy.Image, rec.APIProxy.Port, rec.APIProxy.RewriteNamespaces)
+	} else {
+		b.WriteString("| API Proxy | `disabled` |\n")
+	}
 	fmt.Fprintf(&b, "| Cert Expires At | `%s` |\n", certExpiry)
 	fmt.Fprintf(&b, "| Updated At | `%s` |\n\n", updated)
 
@@ -222,6 +227,7 @@ type DiffPlan struct {
 	ManifestCount        int                  `json:"manifestCount"`
 	EnforcePSARestricted bool                 `json:"enforcePSARestricted,omitempty"`
 	NetworkPolicy        bool                 `json:"networkPolicy,omitempty"`
+	APIProxy             *config.APIProxyConfig `json:"apiProxy,omitempty"`
 	CRDs                 []state.CRDRecord    `json:"crds,omitempty"`
 	Members              []applyset.MemberRef `json:"members,omitempty"`
 	GuardrailPassed      bool                 `json:"guardrailPassed"`
@@ -258,6 +264,11 @@ func FormatDiffMarkdown(plan DiffPlan) string {
 	fmt.Fprintf(&b, "| Manifests | `%d` |\n", plan.ManifestCount)
 	fmt.Fprintf(&b, "| PSA Restricted | `%v` |\n", plan.EnforcePSARestricted)
 	fmt.Fprintf(&b, "| System NetworkPolicy | `%v` |\n", plan.NetworkPolicy)
+	if plan.APIProxy != nil && plan.APIProxy.Enabled {
+		fmt.Fprintf(&b, "| API Proxy | `enabled` (`%s`, port=%d, rewriteNS=%v) |\n", plan.APIProxy.Image, plan.APIProxy.Port, plan.APIProxy.RewriteNamespaces)
+	} else {
+		b.WriteString("| API Proxy | `disabled` |\n")
+	}
 	fmt.Fprintf(&b, "| Guardrails | **`%s`** |\n\n", guardrail)
 
 	if len(plan.ChangedAPIFiles) > 0 {
