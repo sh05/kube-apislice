@@ -2,6 +2,7 @@ package apiproxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -17,6 +18,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sh05/kube-apislice/internal/config"
@@ -149,6 +151,8 @@ type handler struct {
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cleanPath := path.Clean("/" + r.URL.Path)
+	r.URL.Path = cleanPath
+	r.URL.RawPath = ""
 	if r.Method == http.MethodGet && cleanPath == "/healthz" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -167,18 +171,37 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if h.cfg.Group != "" && (h.cfg.Mode == "shard" || h.cfg.Mode == "main") {
 		info := parseTargetGroupPath(cleanPath, h.cfg.Group)
-		if info.matched && info.kind != pathDiscovery && r.Method == http.MethodGet {
+		if info.matched && info.kind != pathDiscovery {
 			q := r.URL.Query()
-			if info.kind == pathCollection {
-				merged := mergeLabelSelector(q.Get("labelSelector"), h.requiredSelector)
-				q.Set("labelSelector", merged)
-				r.URL.RawQuery = q.Encode()
-				h.proxy.ServeHTTP(w, r)
+			watchVal := strings.ToLower(strings.TrimSpace(q.Get("watch")))
+			isWatch := watchVal == "true" || watchVal == "1"
+			switch r.Method {
+			case http.MethodGet:
+				if info.kind == pathCollection || isWatch {
+					if h.cfg.Mode == "shard" && h.cfg.ManagedNamespacePrefix != "" &&
+						info.namespace != "" && !strings.HasPrefix(info.namespace, h.cfg.ManagedNamespacePrefix) {
+						writeNotFound(w, info)
+						return
+					}
+					merged := mergeLabelSelector(q.Get("labelSelector"), h.requiredSelector)
+					q.Set("labelSelector", merged)
+					r.URL.RawQuery = q.Encode()
+					h.proxy.ServeHTTP(w, r)
+					return
+				}
+				h.handleItemGet(w, r, info, false)
 				return
-			}
-			if info.kind == pathItem && q.Get("watch") == "" {
-				h.handleItemGet(w, r, info)
-				return
+			case http.MethodHead:
+				if info.kind == pathItem {
+					h.handleItemGet(w, r, info, true)
+					return
+				}
+			case http.MethodPut, http.MethodPatch, http.MethodDelete:
+				if info.kind == pathItem {
+					if !h.authorizeItemMutation(w, r, info) {
+						return
+					}
+				}
 			}
 		}
 	}
@@ -200,6 +223,7 @@ type targetPathInfo struct {
 	namespace string
 	resource  string
 	name      string
+	itemPath  string
 }
 
 func parseTargetGroupPath(cleanPath, group string) targetPathInfo {
@@ -214,12 +238,29 @@ func parseTargetGroupPath(cleanPath, group string) targetPathInfo {
 	if len(parts) <= 3 {
 		return targetPathInfo{matched: true, kind: pathDiscovery}
 	}
+	// Legacy watch endpoints: /apis/<group>/<version>/watch/...
+	if parts[3] == "watch" {
+		if len(parts) >= 7 && parts[4] == "namespaces" {
+			return targetPathInfo{matched: true, kind: pathCollection, namespace: parts[5], resource: parts[6]}
+		}
+		if len(parts) >= 5 {
+			return targetPathInfo{matched: true, kind: pathCollection, resource: parts[4]}
+		}
+		return targetPathInfo{matched: true, kind: pathCollection}
+	}
 	if parts[3] == "namespaces" {
 		switch {
 		case len(parts) == 6:
 			return targetPathInfo{matched: true, kind: pathCollection, namespace: parts[4], resource: parts[5]}
 		case len(parts) >= 7:
-			return targetPathInfo{matched: true, kind: pathItem, namespace: parts[4], resource: parts[5], name: parts[6]}
+			return targetPathInfo{
+				matched:   true,
+				kind:      pathItem,
+				namespace: parts[4],
+				resource:  parts[5],
+				name:      parts[6],
+				itemPath:  "/" + strings.Join(parts[:7], "/"),
+			}
 		default:
 			return targetPathInfo{matched: true, kind: pathDiscovery}
 		}
@@ -227,7 +268,13 @@ func parseTargetGroupPath(cleanPath, group string) targetPathInfo {
 	if len(parts) == 4 {
 		return targetPathInfo{matched: true, kind: pathCollection, resource: parts[3]}
 	}
-	return targetPathInfo{matched: true, kind: pathItem, resource: parts[3], name: parts[4]}
+	return targetPathInfo{
+		matched:  true,
+		kind:     pathItem,
+		resource: parts[3],
+		name:     parts[4],
+		itemPath: "/" + strings.Join(parts[:5], "/"),
+	}
 }
 
 func mergeLabelSelector(existing, required string) string {
@@ -297,10 +344,70 @@ func (h *handler) rewriteNamespaceCreate(w http.ResponseWriter, r *http.Request)
 	return nil
 }
 
-func (h *handler) handleItemGet(w http.ResponseWriter, r *http.Request, info targetPathInfo) {
+type itemMetadata struct {
+	Namespace string            `json:"namespace"`
+	Labels    map[string]string `json:"labels"`
+}
+
+func acceptAllowsJSON(accept string) bool {
+	trimmed := strings.TrimSpace(strings.ToLower(accept))
+	if strings.Contains(trimmed, "as=table") {
+		return false
+	}
+	if trimmed == "" {
+		return true
+	}
+	return strings.Contains(trimmed, "application/json") || strings.Contains(trimmed, "*/*")
+}
+
+func readInspectBody(resp *http.Response) ([]byte, error) {
+	reader := io.Reader(resp.Body)
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		zr, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("open gzip upstream response: %w", err)
+		}
+		defer func() { _ = zr.Close() }()
+		reader = zr
+	}
+	body, err := io.ReadAll(io.LimitReader(reader, maxInspectBodyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read upstream response: %w", err)
+	}
+	if len(body) > maxInspectBodyBytes {
+		return nil, fmt.Errorf("upstream item response exceeded inspection size limit")
+	}
+	return body, nil
+}
+
+func (h *handler) itemVisible(meta *itemMetadata) bool {
+	previewLabel := meta.Labels[config.LabelPreviewID]
+	switch h.cfg.Mode {
+	case "shard":
+		if previewLabel != h.cfg.PreviewID {
+			return false
+		}
+		if h.cfg.ManagedNamespacePrefix != "" &&
+			meta.Namespace != "" &&
+			!strings.HasPrefix(meta.Namespace, h.cfg.ManagedNamespacePrefix) {
+			return false
+		}
+		return true
+	case "main":
+		return previewLabel == ""
+	default:
+		return true
+	}
+}
+
+func (h *handler) handleItemGet(w http.ResponseWriter, r *http.Request, info targetPathInfo, headOnly bool) {
 	if h.cfg.Mode == "shard" && h.cfg.ManagedNamespacePrefix != "" &&
 		info.namespace != "" && !strings.HasPrefix(info.namespace, h.cfg.ManagedNamespacePrefix) {
 		writeNotFound(w, info)
+		return
+	}
+	if !acceptAllowsJSON(r.Header.Get("Accept")) {
+		writeStatusJSON(w, http.StatusNotAcceptable, "NotAcceptable", "apiproxy requires JSON item responses for shard isolation")
 		return
 	}
 
@@ -308,12 +415,15 @@ func (h *handler) handleItemGet(w http.ResponseWriter, r *http.Request, info tar
 	outURL.Scheme = h.upstream.Scheme
 	outURL.Host = h.upstream.Host
 	outURL.Path = singleJoiningSlash(h.upstream.Path, r.URL.Path)
+	outURL.RawPath = ""
 	outReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, outURL.String(), nil)
 	if err != nil {
 		writeStatusJSON(w, http.StatusBadGateway, "ServiceUnavailable", fmt.Sprintf("build upstream request: %v", err))
 		return
 	}
 	copyRequestHeaders(outReq.Header, r.Header)
+	outReq.Header.Del("Accept-Encoding")
+	outReq.Header.Set("Accept", "application/json")
 
 	resp, err := h.transport.RoundTrip(outReq)
 	if err != nil {
@@ -325,52 +435,104 @@ func (h *handler) handleItemGet(w http.ResponseWriter, r *http.Request, info tar
 	if resp.StatusCode != http.StatusOK {
 		copyResponseHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, resp.Body)
+		if !headOnly {
+			_, _ = io.Copy(w, resp.Body)
+		}
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxInspectBodyBytes+1))
+	body, err := readInspectBody(resp)
 	if err != nil {
-		writeStatusJSON(w, http.StatusBadGateway, "ServiceUnavailable", fmt.Sprintf("read upstream response: %v", err))
-		return
-	}
-	if len(body) > maxInspectBodyBytes {
-		writeStatusJSON(w, http.StatusBadGateway, "ServiceUnavailable", "upstream item response exceeded inspection size limit")
+		writeStatusJSON(w, http.StatusBadGateway, "ServiceUnavailable", err.Error())
 		return
 	}
 
 	var partial struct {
-		Metadata *struct {
-			Namespace string            `json:"namespace"`
-			Labels    map[string]string `json:"labels"`
-		} `json:"metadata"`
+		Kind     string        `json:"kind"`
+		Metadata *itemMetadata `json:"metadata"`
 	}
-	if err := json.Unmarshal(body, &partial); err == nil && partial.Metadata != nil {
-		previewLabel := partial.Metadata.Labels[config.LabelPreviewID]
-		switch h.cfg.Mode {
-		case "shard":
-			if previewLabel != h.cfg.PreviewID {
-				writeNotFound(w, info)
-				return
-			}
-			if h.cfg.ManagedNamespacePrefix != "" &&
-				partial.Metadata.Namespace != "" &&
-				!strings.HasPrefix(partial.Metadata.Namespace, h.cfg.ManagedNamespacePrefix) {
-				writeNotFound(w, info)
-				return
-			}
-		case "main":
-			if previewLabel != "" {
-				writeNotFound(w, info)
-				return
-			}
-		}
+	if err := json.Unmarshal(body, &partial); err != nil || partial.Kind == "Table" || partial.Metadata == nil {
+		writeStatusJSON(w, http.StatusBadGateway, "ServiceUnavailable", "failed to inspect upstream item metadata for shard isolation")
+		return
+	}
+	if !h.itemVisible(partial.Metadata) {
+		writeNotFound(w, info)
+		return
 	}
 
 	copyResponseHeaders(w.Header(), resp.Header)
+	w.Header().Del("Content-Encoding")
+	if headOnly {
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(resp.StatusCode)
+		return
+	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(body)
+}
+
+func (h *handler) authorizeItemMutation(w http.ResponseWriter, r *http.Request, info targetPathInfo) bool {
+	if h.cfg.Mode == "shard" && h.cfg.ManagedNamespacePrefix != "" &&
+		info.namespace != "" && !strings.HasPrefix(info.namespace, h.cfg.ManagedNamespacePrefix) {
+		writeNotFound(w, info)
+		return false
+	}
+	checkURL := url.URL{
+		Scheme: h.upstream.Scheme,
+		Host:   h.upstream.Host,
+		Path:   singleJoiningSlash(h.upstream.Path, info.itemPath),
+	}
+	outReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, checkURL.String(), nil)
+	if err != nil {
+		writeStatusJSON(w, http.StatusBadGateway, "ServiceUnavailable", fmt.Sprintf("build preflight request: %v", err))
+		return false
+	}
+	copyRequestHeaders(outReq.Header, r.Header)
+	outReq.Header.Del("Accept-Encoding")
+	outReq.Header.Del("Content-Type")
+	outReq.Header.Del("Content-Length")
+	outReq.Header.Set("Accept", "application/json")
+
+	resp, err := h.transport.RoundTrip(outReq)
+	if err != nil {
+		writeStatusJSON(w, http.StatusBadGateway, "ServiceUnavailable", fmt.Sprintf("preflight upstream request failed: %v", err))
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotFound {
+		if r.Method == http.MethodPut {
+			return true
+		}
+		writeNotFound(w, info)
+		return false
+	}
+	if resp.StatusCode != http.StatusOK {
+		copyResponseHeaders(w.Header(), resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+		return false
+	}
+
+	body, err := readInspectBody(resp)
+	if err != nil {
+		writeStatusJSON(w, http.StatusBadGateway, "ServiceUnavailable", err.Error())
+		return false
+	}
+	var partial struct {
+		Kind     string        `json:"kind"`
+		Metadata *itemMetadata `json:"metadata"`
+	}
+	if err := json.Unmarshal(body, &partial); err != nil || partial.Kind == "Table" || partial.Metadata == nil {
+		writeStatusJSON(w, http.StatusBadGateway, "ServiceUnavailable", "failed to inspect upstream item metadata for mutation isolation")
+		return false
+	}
+	if !h.itemVisible(partial.Metadata) {
+		writeNotFound(w, info)
+		return false
+	}
+	return true
 }
 
 func singleJoiningSlash(a, b string) string {
@@ -440,6 +602,75 @@ func writeStatusJSON(w http.ResponseWriter, code int, reason, msg string) {
 	_, _ = w.Write(b)
 }
 
+type tlsCertReloader struct {
+	certFile  string
+	keyFile   string
+	mu        sync.RWMutex
+	cert      *tls.Certificate
+	certMtime time.Time
+	keyMtime  time.Time
+	lastCheck time.Time
+}
+
+func newTLSCertReloader(certFile, keyFile string) (*tlsCertReloader, error) {
+	r := &tlsCertReloader{certFile: certFile, keyFile: keyFile}
+	if err := r.reload(time.Now()); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *tlsCertReloader) reload(now time.Time) error {
+	certInfo, err := os.Stat(r.certFile)
+	if err != nil {
+		return fmt.Errorf("stat server TLS cert: %w", err)
+	}
+	keyInfo, err := os.Stat(r.keyFile)
+	if err != nil {
+		return fmt.Errorf("stat server TLS key: %w", err)
+	}
+	srvCert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	if err != nil {
+		return fmt.Errorf("load server TLS keypair: %w", err)
+	}
+	r.mu.Lock()
+	r.cert = &srvCert
+	r.certMtime = certInfo.ModTime()
+	r.keyMtime = keyInfo.ModTime()
+	r.lastCheck = now
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *tlsCertReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	now := time.Now()
+	r.mu.RLock()
+	cur := r.cert
+	lastCheck := r.lastCheck
+	certMtime := r.certMtime
+	keyMtime := r.keyMtime
+	r.mu.RUnlock()
+
+	if now.Sub(lastCheck) >= 5*time.Second {
+		certInfo, cerr := os.Stat(r.certFile)
+		keyInfo, kerr := os.Stat(r.keyFile)
+		if cerr == nil && kerr == nil {
+			if !certInfo.ModTime().Equal(certMtime) || !keyInfo.ModTime().Equal(keyMtime) {
+				if err := r.reload(now); err == nil {
+					r.mu.RLock()
+					cur = r.cert
+					r.mu.RUnlock()
+				}
+			} else {
+				r.mu.Lock()
+				r.lastCheck = now
+				r.mu.Unlock()
+			}
+		}
+	}
+	return cur, nil
+}
+
 // Run starts the TLS reverse proxy listener (and optional HTTP /healthz listener)
 // and blocks until ctx is canceled or a server fails.
 func Run(ctx context.Context, cfg Config) error {
@@ -482,21 +713,22 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 
-	srvCert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
+	reloader, err := newTLSCertReloader(cfg.TLSCertFile, cfg.TLSKeyFile)
 	if err != nil {
-		return fmt.Errorf("load server TLS keypair: %w", err)
+		return err
 	}
 	rawLn, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
 	}
-	tlsLn := tls.NewListener(rawLn, &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{srvCert},
-	})
 
 	apiSrv := &http.Server{
-		Handler:           h,
+		Handler: h,
+		TLSConfig: &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			NextProtos:     []string{"h2", "http/1.1"},
+			GetCertificate: reloader.GetCertificate,
+		},
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       0,
 		WriteTimeout:      0,
@@ -505,7 +737,7 @@ func Run(ctx context.Context, cfg Config) error {
 
 	errCh := make(chan error, 2)
 	go func() {
-		if err := apiSrv.Serve(tlsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := apiSrv.ServeTLS(rawLn, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("apiproxy TLS server: %w", err)
 		}
 	}()

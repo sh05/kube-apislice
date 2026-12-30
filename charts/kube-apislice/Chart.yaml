@@ -2,6 +2,7 @@ apiVersion: v2
 name: kube-apislice
 description: Carve out isolated API-group slices on a shared multi-tenant Kubernetes cluster for PR previews.
 type: application
+kubeVersion: ">=1.30.0-0"
 version: 0.1.0
 appVersion: "0.1.0"
 home: https://github.com/sh05/kube-apislice

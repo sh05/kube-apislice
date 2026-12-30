@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -63,6 +64,35 @@ type PreviewSliceReconciler struct {
 	DefaultProxyImage       string
 	Now                     func() time.Time
 	Recorder                events.EventRecorder
+
+	quotaMu  sync.Mutex
+	admitted map[string]bool
+}
+
+func (r *PreviewSliceReconciler) releaseAdmitted(name string) {
+	r.quotaMu.Lock()
+	defer r.quotaMu.Unlock()
+	if r.admitted != nil {
+		delete(r.admitted, name)
+	}
+}
+
+func (r *PreviewSliceReconciler) tryAdmitSlice(ctx context.Context, name string, alreadyPersisted bool) (bool, int, error) {
+	r.quotaMu.Lock()
+	defer r.quotaMu.Unlock()
+	if r.admitted == nil {
+		r.admitted = map[string]bool{}
+	}
+	alreadyAdmitted := alreadyPersisted || r.admitted[name]
+	otherActive, err := r.countOtherActiveSlicesLocked(ctx, name)
+	if err != nil {
+		return false, 0, err
+	}
+	if !alreadyAdmitted && otherActive >= r.MaxActiveSlices {
+		return false, otherActive, nil
+	}
+	r.admitted[name] = true
+	return true, otherActive + 1, nil
 }
 
 func isActiveSlicePhase(phase string) bool {
@@ -75,20 +105,31 @@ func isActiveSlicePhase(phase string) bool {
 }
 
 func (r *PreviewSliceReconciler) countOtherActiveSlices(ctx context.Context, excludeName string) (int, error) {
+	r.quotaMu.Lock()
+	defer r.quotaMu.Unlock()
+	return r.countOtherActiveSlicesLocked(ctx, excludeName)
+}
+
+func (r *PreviewSliceReconciler) countOtherActiveSlicesLocked(ctx context.Context, excludeName string) (int, error) {
 	var list platformv1alpha1.PreviewSliceList
 	if err := r.List(ctx, &list, client.InNamespace(config.PlatformNamespace)); err != nil {
 		return 0, err
 	}
-	count := 0
+	seen := map[string]bool{}
 	for _, s := range list.Items {
 		if s.Name == excludeName {
 			continue
 		}
 		if isActiveSlicePhase(s.Status.Phase) {
-			count++
+			seen[s.Name] = true
 		}
 	}
-	return count, nil
+	for name := range r.admitted {
+		if name != excludeName {
+			seen[name] = true
+		}
+	}
+	return len(seen), nil
 }
 
 func (r *PreviewSliceReconciler) refreshActiveSlicesMetric(ctx context.Context) {
@@ -108,6 +149,7 @@ func computeBundleDigest(
 	docs map[string][]byte,
 	tlsBundle *certs.Bundle,
 	proxyTLS *certs.Bundle,
+	proxyImage string,
 	certIssuer *config.CertIssuerRef,
 	certTTL time.Duration,
 ) string {
@@ -141,6 +183,10 @@ func computeBundleDigest(
 		proxySum := sha256.Sum256(proxyTLS.ServerCert)
 		_, _ = h.Write([]byte("proxy-tls:"))
 		_, _ = h.Write(proxySum[:])
+	}
+	if proxyImage != "" {
+		_, _ = h.Write([]byte("proxy-image:"))
+		_, _ = h.Write([]byte(proxyImage))
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
@@ -217,19 +263,19 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		parsedCertTTL = cttl
 	}
 
+	if err := config.ValidatePreviewID(ps.Spec.PreviewID); err != nil {
+		return r.markFailed(ctx, &ps, "InvalidPreviewID", err.Error())
+	}
+	if ps.Name != ps.Spec.PreviewID {
+		return r.markFailed(ctx, &ps, "PreviewIDMismatch", fmt.Sprintf("PreviewSlice metadata.name %q must equal spec.previewID %q", ps.Name, ps.Spec.PreviewID))
+	}
+
 	if !controllerutil.ContainsFinalizer(&ps, FinalizerName) {
 		controllerutil.AddFinalizer(&ps, FinalizerName)
 		if err := r.Update(ctx, &ps); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-	}
-
-	if err := config.ValidatePreviewID(ps.Spec.PreviewID); err != nil {
-		return r.markFailed(ctx, &ps, "InvalidPreviewID", err.Error())
-	}
-	if ps.Name != ps.Spec.PreviewID {
-		return r.markFailed(ctx, &ps, "PreviewIDMismatch", fmt.Sprintf("PreviewSlice metadata.name %q must equal spec.previewID %q", ps.Name, ps.Spec.PreviewID))
 	}
 
 	mode, err := config.ParseSliceMode(ps.Spec.Mode)
@@ -254,10 +300,11 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	// Load submitted bundle ConfigMap (must reside in config.PlatformNamespace).
+	// Use PhasePending while waiting so missing submissions do not consume active quota slots.
 	var bundleCM corev1.ConfigMap
 	if err := r.Get(ctx, types.NamespacedName{Namespace: config.PlatformNamespace, Name: ps.Spec.BundleConfigMapName}, &bundleCM); err != nil {
 		if apierrors.IsNotFound(err) {
-			return r.markApplying(ctx, &ps, fmt.Sprintf("waiting for BundleConfigMap %s/%s", config.PlatformNamespace, ps.Spec.BundleConfigMapName), 3*time.Second)
+			return r.markPending(ctx, &ps, "WaitingForBundle", fmt.Sprintf("waiting for BundleConfigMap %s/%s", config.PlatformNamespace, ps.Spec.BundleConfigMapName), 3*time.Second)
 		}
 		return ctrl.Result{}, err
 	}
@@ -385,7 +432,14 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
-	digest := computeBundleDigest(&ps, docs, digestTLS, proxyTLS, certIssuerRef, certTTL)
+	if proxyTLS != nil && !proxyTLS.NotAfter.IsZero() {
+		proxyExp := proxyTLS.NotAfter.UTC().Truncate(time.Second)
+		if certNotAfter.IsZero() || proxyExp.Before(certNotAfter) {
+			certNotAfter = proxyExp
+		}
+	}
+
+	digest := computeBundleDigest(&ps, docs, digestTLS, proxyTLS, proxyImage, certIssuerRef, certTTL)
 	crdRecords := state.NewCRDRecords(target, targetGroup)
 	var crdNames []string
 	for _, c := range bundle.CRDs {
@@ -442,18 +496,15 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if r.MaxActiveSlices > 0 {
-		alreadyActive := prevErr == nil || ps.Status.Phase == PhaseApplying || ps.Status.Phase == PhaseReady
-		otherActive, listErr := r.countOtherActiveSlices(ctx, ps.Name)
+		alreadyPersisted := prevErr == nil || ps.Status.Phase == PhaseApplying || ps.Status.Phase == PhaseReady
+		admitted, totalActive, listErr := r.tryAdmitSlice(ctx, ps.Name, alreadyPersisted)
 		if listErr != nil {
 			return ctrl.Result{}, listErr
 		}
-		totalActive := otherActive
-		if alreadyActive {
-			totalActive++
-		}
-		recordActiveSlices(totalActive)
-		if !alreadyActive && otherActive >= r.MaxActiveSlices {
+		if !admitted {
+			otherActive := totalActive
 			msg := fmt.Sprintf("waiting for cluster capacity (%d/%d active slices)", otherActive, r.MaxActiveSlices)
+			recordActiveSlices(otherActive)
 			ps.Status.ObservedGeneration = ps.Generation
 			ps.Status.Phase = PhasePending
 			ps.Status.Message = msg
@@ -471,6 +522,7 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			recordSlicePhase(ps.Spec.PreviewID, string(mode), PhasePending)
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
+		recordActiveSlices(totalActive)
 	}
 
 	needsApply := prevErr != nil ||
@@ -603,11 +655,14 @@ func (r *PreviewSliceReconciler) reconcileDelete(ctx context.Context, ps *platfo
 		}
 	}
 
-	// Remove the submitted BundleConfigMap only if its preview-id label matches this slice.
-	if ps.Spec.BundleConfigMapName != "" {
+	// Remove the submitted BundleConfigMap ONLY when metadata.name == spec.previewID,
+	// name carries the apislice-bundle- prefix, and ownership labels match this slice.
+	if ps.Name == ps.Spec.PreviewID &&
+		strings.HasPrefix(ps.Spec.BundleConfigMapName, "apislice-bundle-") {
 		var cm corev1.ConfigMap
 		if err := r.Get(ctx, types.NamespacedName{Namespace: config.PlatformNamespace, Name: ps.Spec.BundleConfigMapName}, &cm); err == nil {
-			if cm.Labels[config.LabelPreviewID] == ps.Spec.PreviewID {
+			if cm.Labels[config.LabelPreviewID] == ps.Spec.PreviewID &&
+				cm.Labels[config.LabelManagedBy] == config.LabelManagedByValue {
 				_ = r.Delete(ctx, &cm)
 			}
 		}
@@ -617,6 +672,7 @@ func (r *PreviewSliceReconciler) reconcileDelete(ctx context.Context, ps *platfo
 	if err := r.Update(ctx, ps); err != nil {
 		return ctrl.Result{}, err
 	}
+	r.releaseAdmitted(ps.Name)
 	r.emitEvent(ps, corev1.EventTypeNormal, "Deleted", "Teardown", "slice deleted cleanly")
 	recordReconcileResult("deleted")
 	clearSliceMetrics(ps.Spec.PreviewID, ps.Spec.Mode)
@@ -624,9 +680,16 @@ func (r *PreviewSliceReconciler) reconcileDelete(ctx context.Context, ps *platfo
 	return ctrl.Result{}, nil
 }
 
-func (r *PreviewSliceReconciler) loadOrGenerateTLS(ctx context.Context, systemNS string, op config.OperatorConfig, certTTL time.Duration) (*certs.Bundle, error) {
+func (r *PreviewSliceReconciler) loadOrGenerateTLSBundle(
+	ctx context.Context,
+	systemNS string,
+	secretName string,
+	certTTL time.Duration,
+	generate func(time.Duration) (*certs.Bundle, error),
+) (*certs.Bundle, error) {
 	var prevCA []byte
-	sec, err := r.KubeClients.Kube.CoreV1().Secrets(systemNS).Get(ctx, op.WebhookTLSSecretName, metav1.GetOptions{})
+	now := r.now()
+	sec, err := r.KubeClients.Kube.CoreV1().Secrets(systemNS).Get(ctx, secretName, metav1.GetOptions{})
 	if err == nil {
 		ca := sec.Data["ca.crt"]
 		prevCA = ca
@@ -634,10 +697,10 @@ func (r *PreviewSliceReconciler) loadOrGenerateTLS(ctx context.Context, systemNS
 		key := sec.Data["tls.key"]
 		if len(ca) > 0 && len(crt) > 0 && len(key) > 0 {
 			if notAfter, parseErr := certs.ParseLeafNotAfter(crt); parseErr == nil {
-				remaining := notAfter.Sub(r.now())
-				minRemaining := certTTL / 5
-				if minRemaining > time.Hour {
-					minRemaining = time.Hour
+				remaining := notAfter.Sub(now)
+				minRemaining := certTTL / 3
+				if minRemaining > 8*time.Hour {
+					minRemaining = 8 * time.Hour
 				}
 				if remaining > minRemaining {
 					return &certs.Bundle{
@@ -652,44 +715,27 @@ func (r *PreviewSliceReconciler) loadOrGenerateTLS(ctx context.Context, systemNS
 	} else if !apierrors.IsNotFound(err) {
 		return nil, err
 	}
-	next, genErr := certs.GenerateWebhookTLSWithTTL(op.WebhookServiceName, systemNS, certTTL)
+	next, genErr := generate(certTTL)
 	if genErr != nil {
 		return nil, genErr
 	}
 	// Dual-CA overlap avoids x509 outages during rolling update / secret propagation.
 	if len(prevCA) > 0 {
-		next.CABundle = certs.MergeCABundles(prevCA, next.CABundle)
+		next.CABundle = certs.MergeCABundlesAt(prevCA, next.CABundle, now)
 	}
 	return next, nil
 }
 
+func (r *PreviewSliceReconciler) loadOrGenerateTLS(ctx context.Context, systemNS string, op config.OperatorConfig, certTTL time.Duration) (*certs.Bundle, error) {
+	return r.loadOrGenerateTLSBundle(ctx, systemNS, op.WebhookTLSSecretName, certTTL, func(ttl time.Duration) (*certs.Bundle, error) {
+		return certs.GenerateWebhookTLSWithTTL(op.WebhookServiceName, systemNS, ttl)
+	})
+}
+
 func (r *PreviewSliceReconciler) loadOrGenerateProxyTLS(ctx context.Context, systemNS string, certTTL time.Duration) (*certs.Bundle, error) {
-	sec, err := r.KubeClients.Kube.CoreV1().Secrets(systemNS).Get(ctx, config.ProxyTLSSecretName, metav1.GetOptions{})
-	if err == nil {
-		ca := sec.Data["ca.crt"]
-		crt := sec.Data["tls.crt"]
-		key := sec.Data["tls.key"]
-		if len(ca) > 0 && len(crt) > 0 && len(key) > 0 {
-			if notAfter, parseErr := certs.ParseLeafNotAfter(crt); parseErr == nil {
-				remaining := notAfter.Sub(r.now())
-				minRemaining := certTTL / 5
-				if minRemaining > time.Hour {
-					minRemaining = time.Hour
-				}
-				if remaining > minRemaining {
-					return &certs.Bundle{
-						CABundle:   ca,
-						ServerCert: crt,
-						ServerKey:  key,
-						NotAfter:   notAfter,
-					}, nil
-				}
-			}
-		}
-	} else if !apierrors.IsNotFound(err) {
-		return nil, err
-	}
-	return certs.GenerateLocalhostTLSWithTTL(systemNS, certTTL)
+	return r.loadOrGenerateTLSBundle(ctx, systemNS, config.ProxyTLSSecretName, certTTL, func(ttl time.Duration) (*certs.Bundle, error) {
+		return certs.GenerateLocalhostTLSWithTTL(systemNS, ttl)
+	})
 }
 
 func (r *PreviewSliceReconciler) countLiveCRs(ctx context.Context, rec *state.PreviewRecord) int {
@@ -705,6 +751,19 @@ func (r *PreviewSliceReconciler) countLiveCRs(ctx context.Context, rec *state.Pr
 		}
 	}
 	return total
+}
+
+func (r *PreviewSliceReconciler) markPending(ctx context.Context, ps *platformv1alpha1.PreviewSlice, reason, msg string, requeueAfter time.Duration) (ctrl.Result, error) {
+	ps.Status.ObservedGeneration = ps.Generation
+	ps.Status.Phase = PhasePending
+	ps.Status.Message = msg
+	setCondition(&ps.Status.Conditions, ps.Generation, "Ready", metav1.ConditionFalse, reason, msg)
+	if err := r.Status().Update(ctx, ps); err != nil {
+		return ctrl.Result{}, err
+	}
+	recordReconcileResult("pending")
+	recordSlicePhase(ps.Spec.PreviewID, ps.Spec.Mode, PhasePending)
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 func (r *PreviewSliceReconciler) markApplying(ctx context.Context, ps *platformv1alpha1.PreviewSlice, msg string, requeueAfter time.Duration) (ctrl.Result, error) {
@@ -724,6 +783,7 @@ func (r *PreviewSliceReconciler) markApplying(ctx context.Context, ps *platformv
 }
 
 func (r *PreviewSliceReconciler) markFailed(ctx context.Context, ps *platformv1alpha1.PreviewSlice, reason, msg string) (ctrl.Result, error) {
+	r.releaseAdmitted(ps.Name)
 	ps.Status.ObservedGeneration = ps.Generation
 	ps.Status.Phase = PhaseFailed
 	ps.Status.Message = msg

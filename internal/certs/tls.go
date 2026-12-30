@@ -227,8 +227,59 @@ func truncateCN(s string, maxLen int) string {
 	return s[:maxLen]
 }
 
-// MergeCABundles concatenates newCA and prevCA for zero-downtime CA rotation overlap.
+// MergeCABundles concatenates non-expired certs from newCA and prevCA for zero-downtime CA rotation overlap.
 func MergeCABundles(prevCA, newCA []byte) []byte {
+	return MergeCABundlesAt(prevCA, newCA, time.Now().UTC())
+}
+
+// MergeCABundlesAt merges newCA (first) and prevCA, pruning expired certificates relative to now
+// and deduplicating identical raw DER blocks. If all parsed certificates are expired or unparseable,
+// falls back to concatenating trimmed newCA and prevCA bytes without dropping them unexpectedly.
+func MergeCABundlesAt(prevCA, newCA []byte, now time.Time) []byte {
+	seen := map[string]bool{}
+	var out bytes.Buffer
+	parsedAny := false
+
+	appendPEM := func(raw []byte) {
+		rest := bytes.TrimSpace(raw)
+		for len(rest) > 0 {
+			block, next := pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			rest = next
+			if block.Type != "CERTIFICATE" {
+				continue
+			}
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				continue
+			}
+			parsedAny = true
+			if cert.NotAfter.Before(now) {
+				continue
+			}
+			key := string(block.Bytes)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			_ = pem.Encode(&out, block)
+		}
+	}
+
+	appendPEM(newCA)
+	appendPEM(prevCA)
+	if out.Len() > 0 {
+		return out.Bytes()
+	}
+	if parsedAny {
+		// All certs were expired; still keep trimmed newCA so callers never get an empty bundle.
+		if trimmed := bytes.TrimSpace(newCA); len(trimmed) > 0 {
+			return append(append([]byte(nil), trimmed...), '\n')
+		}
+		return append([]byte(nil), prevCA...)
+	}
 	prev := bytes.TrimSpace(prevCA)
 	cur := bytes.TrimSpace(newCA)
 	if len(prev) == 0 {
@@ -240,7 +291,6 @@ func MergeCABundles(prevCA, newCA []byte) []byte {
 	if bytes.Equal(prev, cur) || bytes.Contains(cur, prev) {
 		return append([]byte(nil), newCA...)
 	}
-	var out bytes.Buffer
 	out.Write(cur)
 	out.WriteByte('\n')
 	out.Write(prev)

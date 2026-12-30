@@ -66,21 +66,50 @@ func InjectMainProxyYAML(rawYAML []byte, opts MainProxyInjectOptions) ([]byte, e
 		rawDocs = append(rawDocs, m)
 	}
 
-	ns := strings.TrimSpace(opts.Namespace)
-	if ns == "" {
+	const defaultStagingMainCertTTL = 8760 * time.Hour // 365d avoids a 24h expiry on long-lived staging main deployments.
+	certTTL := opts.CertTTL
+	if certTTL <= 0 {
+		certTTL = defaultStagingMainCertTTL
+	}
+
+	var defaultNS string
+	if strings.TrimSpace(opts.Namespace) != "" {
+		defaultNS = strings.TrimSpace(opts.Namespace)
+	} else {
 		for _, m := range rawDocs {
 			u := &unstructured.Unstructured{Object: m}
 			if u.GetKind() == "Deployment" && u.GetNamespace() != "" {
-				ns = u.GetNamespace()
+				defaultNS = u.GetNamespace()
 				break
 			}
 		}
 	}
-	if ns == "" {
-		ns = "default"
+	if defaultNS == "" {
+		defaultNS = "default"
 	}
 
-	proxyTLS, err := certs.GenerateLocalhostTLSWithTTL(ns, opts.CertTTL)
+	// Collect unique target namespaces across all Deployments so multi-NS streams get Secret/ConfigMap in each NS.
+	var targetNSOrder []string
+	seenNS := map[string]bool{}
+	for _, m := range rawDocs {
+		u := &unstructured.Unstructured{Object: m}
+		if u.GetKind() != "Deployment" {
+			continue
+		}
+		depNS := u.GetNamespace()
+		if depNS == "" {
+			depNS = defaultNS
+		}
+		if !seenNS[depNS] {
+			seenNS[depNS] = true
+			targetNSOrder = append(targetNSOrder, depNS)
+		}
+	}
+	if len(targetNSOrder) == 0 {
+		targetNSOrder = []string{defaultNS}
+	}
+
+	proxyTLS, err := certs.GenerateLocalhostTLSWithTTL(targetNSOrder[0], certTTL)
 	if err != nil {
 		return nil, fmt.Errorf("generate main proxy localhost TLS: %w", err)
 	}
@@ -89,46 +118,16 @@ func InjectMainProxyYAML(rawYAML []byte, opts MainProxyInjectOptions) ([]byte, e
 		config.LabelManagedBy: config.LabelManagedByValue,
 		config.LabelShardMode: "main",
 	}
-	secretObj := &corev1.Secret{
-		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      config.ProxyTLSSecretName,
-			Namespace: ns,
-			Labels:    labels,
-		},
-		Type: corev1.SecretTypeTLS,
-		Data: map[string][]byte{
-			"ca.crt":  proxyTLS.CABundle,
-			"tls.crt": proxyTLS.ServerCert,
-			"tls.key": proxyTLS.ServerKey,
-		},
-	}
-	cmObj := &corev1.ConfigMap{
-		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      config.ProxyCAConfigMapName,
-			Namespace: ns,
-			Labels:    labels,
-		},
-		Data: map[string]string{
-			"ca.crt": string(proxyTLS.CABundle),
-		},
-	}
 
-	var outDocs [][]byte
-	appendObj := func(obj any) error {
+	var nsDocs [][]byte
+	var otherDocs [][]byte
+	appendTo := func(dst *[][]byte, obj any) error {
 		b, err := yaml.Marshal(obj)
 		if err != nil {
 			return err
 		}
-		outDocs = append(outDocs, b)
+		*dst = append(*dst, b)
 		return nil
-	}
-	if err := appendObj(secretObj); err != nil {
-		return nil, err
-	}
-	if err := appendObj(cmObj); err != nil {
-		return nil, err
 	}
 
 	proxyOpts := proxySidecarOpts{
@@ -148,16 +147,18 @@ func InjectMainProxyYAML(rawYAML []byte, opts MainProxyInjectOptions) ([]byte, e
 		}
 		u := &unstructured.Unstructured{Object: m}
 		switch u.GetKind() {
+		case "Namespace":
+			nsDocs = append(nsDocs, docBytes)
 		case "Deployment":
 			var dep appsv1.Deployment
 			if err := yaml.Unmarshal(docBytes, &dep); err != nil {
 				return nil, fmt.Errorf("parse Deployment %s: %w", u.GetName(), err)
 			}
 			if dep.Namespace == "" {
-				dep.Namespace = ns
+				dep.Namespace = defaultNS
 			}
 			injectProxySidecar(&dep, proxyOpts)
-			if err := appendObj(&dep); err != nil {
+			if err := appendTo(&otherDocs, &dep); err != nil {
 				return nil, err
 			}
 		case "ValidatingWebhookConfiguration":
@@ -168,7 +169,7 @@ func InjectMainProxyYAML(rawYAML []byte, opts MainProxyInjectOptions) ([]byte, e
 			for i := range vwc.Webhooks {
 				vwc.Webhooks[i].ObjectSelector = addPreviewIDExclusion(vwc.Webhooks[i].ObjectSelector)
 			}
-			if err := appendObj(&vwc); err != nil {
+			if err := appendTo(&otherDocs, &vwc); err != nil {
 				return nil, err
 			}
 		case "MutatingWebhookConfiguration":
@@ -179,13 +180,51 @@ func InjectMainProxyYAML(rawYAML []byte, opts MainProxyInjectOptions) ([]byte, e
 			for i := range mwc.Webhooks {
 				mwc.Webhooks[i].ObjectSelector = addPreviewIDExclusion(mwc.Webhooks[i].ObjectSelector)
 			}
-			if err := appendObj(&mwc); err != nil {
+			if err := appendTo(&otherDocs, &mwc); err != nil {
 				return nil, err
 			}
 		default:
-			outDocs = append(outDocs, docBytes)
+			otherDocs = append(otherDocs, docBytes)
 		}
 	}
+
+	// Emit Namespaces first, then Secret/ConfigMap pairs per Deployment namespace, then remaining manifests.
+	outDocs := make([][]byte, 0, len(nsDocs)+len(targetNSOrder)*2+len(otherDocs))
+	outDocs = append(outDocs, nsDocs...)
+	for _, ns := range targetNSOrder {
+		secretObj := &corev1.Secret{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      config.ProxyTLSSecretName,
+				Namespace: ns,
+				Labels:    labels,
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{
+				"ca.crt":  proxyTLS.CABundle,
+				"tls.crt": proxyTLS.ServerCert,
+				"tls.key": proxyTLS.ServerKey,
+			},
+		}
+		cmObj := &corev1.ConfigMap{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      config.ProxyCAConfigMapName,
+				Namespace: ns,
+				Labels:    labels,
+			},
+			Data: map[string]string{
+				"ca.crt": string(proxyTLS.CABundle),
+			},
+		}
+		if err := appendTo(&outDocs, secretObj); err != nil {
+			return nil, err
+		}
+		if err := appendTo(&outDocs, cmObj); err != nil {
+			return nil, err
+		}
+	}
+	outDocs = append(outDocs, otherDocs...)
 
 	var buf bytes.Buffer
 	for i, d := range outDocs {

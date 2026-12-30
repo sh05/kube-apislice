@@ -56,13 +56,13 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: apislice-platform
-    namespace: {{ .Values.namespace }}
+    namespace: {{ include "kube-apislice.namespace" . }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: apislice-platform-operator-leases
-  namespace: {{ .Values.namespace }}
+  namespace: {{ include "kube-apislice.namespace" . }}
   labels:
     {{- include "kube-apislice.labels" . | nindent 4 }}
 rules:
@@ -74,7 +74,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: apislice-platform-operator-leases
-  namespace: {{ .Values.namespace }}
+  namespace: {{ include "kube-apislice.namespace" . }}
   labels:
     {{- include "kube-apislice.labels" . | nindent 4 }}
 roleRef:
@@ -84,14 +84,14 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: apislice-platform
-    namespace: {{ .Values.namespace }}
+    namespace: {{ include "kube-apislice.namespace" . }}
 {{- if .Values.operator.metrics.enabled }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: apislice-operator-metrics
-  namespace: {{ .Values.namespace }}
+  namespace: {{ include "kube-apislice.namespace" . }}
   labels:
     app.kubernetes.io/name: apislice-operator
     {{- include "kube-apislice.labels" . | nindent 4 }}
@@ -109,7 +109,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: apislice-operator
-  namespace: {{ .Values.namespace }}
+  namespace: {{ include "kube-apislice.namespace" . }}
   labels:
     app.kubernetes.io/name: apislice-operator
     {{- include "kube-apislice.labels" . | nindent 4 }}
@@ -160,7 +160,7 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           args:
-            - --namespace={{ .Values.namespace }}
+            - --namespace={{ include "kube-apislice.namespace" . }}
             - --health-probe-bind-address=:8081
             - --metrics-bind-address={{ if .Values.operator.metrics.enabled }}:{{ .Values.operator.metrics.port }}{{ else }}0{{ end }}
             - --delete-timeout={{ .Values.operator.deleteTimeout }}
@@ -171,9 +171,7 @@ spec:
             {{- if .Values.operator.allowedExtraResources }}
             - --allowed-extra-resources={{ join "," .Values.operator.allowedExtraResources }}
             {{- end }}
-            {{- if .Values.operator.proxyImage }}
-            - --proxy-image={{ .Values.operator.proxyImage }}
-            {{- end }}
+            - --proxy-image={{ include "kube-apislice.proxyImage" . }}
             {{- if .Values.operator.leaderElect }}
             - --leader-elect=true
             {{- end }}

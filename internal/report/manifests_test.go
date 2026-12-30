@@ -519,10 +519,22 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			t.Fatalf("helm template failed: err=%v\n%s", err, string(out))
 		}
 		tmplStr := string(out)
-		for _, want := range []string{"ghcr-creds", "LOG_LEVEL", "nodeSelector:", "tolerations:", "affinity:", "example.io/scrape", "APISLICE_NAMESPACE", "apislice-state-guard", "--max-concurrent-reconciles=6", "--allowed-extra-resources=batch:jobs", "--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`} {
+		for _, want := range []string{"ghcr-creds", "LOG_LEVEL", "nodeSelector:", "tolerations:", "affinity:", "example.io/scrape", "APISLICE_NAMESPACE", "apislice-state-guard", "--max-concurrent-reconciles=6", "--allowed-extra-resources=batch:jobs", "--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`, "< 14400", `"*/*"`, `"statefulsets"`, `"certificates"`} {
 			if !strings.Contains(tmplStr, want) {
 				t.Fatalf("helm template missing %q", want)
 			}
+		}
+		if strings.Contains(tmplStr, "kind: Namespace\n") {
+			t.Fatalf("default helm template must not render kind: Namespace (createNamespace defaults to false)")
+		}
+		nsCmd := exec.CommandContext(context.Background(), helmBin, "template", "kube-apislice", chartDir, "--namespace", "custom-apislice")
+		nsOut, nsErr := nsCmd.CombinedOutput()
+		if nsErr != nil {
+			t.Fatalf("helm template --namespace custom-apislice failed: %v\n%s", nsErr, string(nsOut))
+		}
+		nsStr := string(nsOut)
+		if !strings.Contains(nsStr, "namespace: custom-apislice") || strings.Contains(nsStr, "namespace: apislice-system") {
+			t.Fatalf("expected Release.Namespace custom-apislice honored across chart templates")
 		}
 
 		// Verify values.schema.json rejects unknown fields.

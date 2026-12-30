@@ -3,7 +3,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: apislice-operator
-  namespace: {{ .Values.namespace }}
+  namespace: {{ include "kube-apislice.namespace" . }}
   labels:
     app.kubernetes.io/name: apislice-operator
     {{- include "kube-apislice.labels" . | nindent 4 }}

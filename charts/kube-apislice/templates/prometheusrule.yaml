@@ -3,7 +3,7 @@ apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
   name: apislice-operator
-  namespace: {{ .Values.namespace }}
+  namespace: {{ include "kube-apislice.namespace" . }}
   labels:
     app.kubernetes.io/name: apislice-operator
     {{- include "kube-apislice.labels" . | nindent 4 }}
@@ -31,13 +31,13 @@ spec:
             summary: "PreviewSlice {{`{{ $labels.preview_id }}`}} teardown stalled"
             description: "Slice {{`{{ $labels.preview_id }}`}} (mode={{`{{ $labels.mode }}`}}) has remained in DeleteStalled for over 15 minutes."
         - alert: APISliceWebhookCertExpiringSoon
-          expr: (apislice_operator_cert_expiry_timestamp_seconds - time()) < 21600
+          expr: (apislice_operator_cert_expiry_timestamp_seconds - time()) < 14400
           for: 5m
           labels:
             severity: critical
           annotations:
-            summary: "Webhook TLS certificate expiring soon for {{`{{ $labels.preview_id }}`}}"
-            description: "Slice {{`{{ $labels.preview_id }}`}} webhook certificate expires in less than 6 hours."
+            summary: "TLS certificate expiring soon for {{`{{ $labels.preview_id }}`}}"
+            description: "Slice {{`{{ $labels.preview_id }}`}} webhook or proxy TLS certificate expires in less than 4 hours."
         - alert: APISliceOperatorReconcileErrors
           expr: increase(apislice_operator_reconcile_total{result="failed"}[15m]) > 0
           for: 5m

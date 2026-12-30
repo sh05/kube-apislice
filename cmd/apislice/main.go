@@ -128,6 +128,14 @@ type preparedSlice struct {
 	RenderedFiles  map[string][]byte
 	Record         *state.PreviewRecord
 	CertTTL        time.Duration
+	APIProxySpec   *config.APIProxyConfig
+}
+
+func validateProxyPortFlag(port int) (int32, error) {
+	if port != 0 && (port < 1024 || port > 65534) {
+		return 0, fmt.Errorf("invalid --proxy-port %d (must be within 1024..65534)", port)
+	}
+	return int32(port), nil
 }
 
 func parseTenants(raw string) []string {
@@ -268,6 +276,14 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	if opts.APIProxyPort > 0 {
 		apiProxyPort = opts.APIProxyPort
 	}
+	// Preserve empty image when neither CLI nor apislice.yaml explicitly set one so operator --proxy-image wins.
+	explicitProxyImage := ""
+	if target.APIProxy != nil {
+		explicitProxyImage = strings.TrimSpace(target.APIProxy.Image)
+	}
+	if strings.TrimSpace(opts.APIProxyImage) != "" {
+		explicitProxyImage = strings.TrimSpace(opts.APIProxyImage)
+	}
 	if err := config.ValidateAPIProxyConfig(&config.APIProxyConfig{
 		Enabled:           apiProxyEnabled,
 		Image:             apiProxyImage,
@@ -275,6 +291,12 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		RewriteNamespaces: apiProxyRewriteNS,
 	}); err != nil {
 		return nil, fmt.Errorf("invalid apiProxy config: %w", err)
+	}
+	apiProxySpec := &config.APIProxyConfig{
+		Enabled:           apiProxyEnabled && (mode == config.ModeShard || apiProxyRewriteNS),
+		Image:             explicitProxyImage,
+		Port:              apiProxyPort,
+		RewriteNamespaces: apiProxyRewriteNS,
 	}
 
 	injectProxy := apiProxyEnabled && (mode == config.ModeShard || apiProxyRewriteNS)
@@ -408,6 +430,7 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		RenderedFiles:  rendered,
 		Record:         rec,
 		CertTTL:        certTTL,
+		APIProxySpec:   apiProxySpec,
 	}, nil
 }
 
@@ -478,6 +501,10 @@ func cmdRender(ctx context.Context, args []string) error {
 		proxyRewritePtr = proxyRewriteNS
 	}
 
+	validatedProxyPort, err := validateProxyPortFlag(*proxyPort)
+	if err != nil {
+		return err
+	}
 	prep, err := prepareSlice(ctx, prepareOptions{
 		ID:                        *id,
 		SourceDir:                 *source,
@@ -495,7 +522,7 @@ func cmdRender(ctx context.Context, args []string) error {
 		NetworkPolicy:             *networkPolicy,
 		APIProxyEnabled:           apiProxyPtr,
 		APIProxyImage:             *proxyImage,
-		APIProxyPort:              int32(*proxyPort),
+		APIProxyPort:              validatedProxyPort,
 		APIProxyRewriteNamespaces: proxyRewritePtr,
 	})
 	if err != nil {
@@ -540,7 +567,9 @@ func cmdRender(ctx context.Context, args []string) error {
 		return err
 	}
 	if *emitCR {
-		cm, ps, err := manifest.BuildPreviewSliceSubmission(prep.Bundle, prep.Record, prep.Target, prep.CertTTL)
+		cm, ps, err := manifest.BuildPreviewSliceSubmissionWithOptions(prep.Bundle, prep.Record, prep.Target, prep.CertTTL, manifest.SubmissionOptions{
+			APIProxy: prep.APIProxySpec,
+		})
 		if err != nil {
 			return fmt.Errorf("build PreviewSlice submission: %w", err)
 		}
@@ -644,6 +673,10 @@ func cmdDiff(ctx context.Context, args []string) error {
 		proxyRewritePtr = proxyRewriteNS
 	}
 
+	validatedProxyPort, err := validateProxyPortFlag(*proxyPort)
+	if err != nil {
+		return err
+	}
 	prep, err := prepareSlice(ctx, prepareOptions{
 		ID:                        *id,
 		SourceDir:                 *source,
@@ -661,7 +694,7 @@ func cmdDiff(ctx context.Context, args []string) error {
 		NetworkPolicy:             *networkPolicy,
 		APIProxyEnabled:           apiProxyPtr,
 		APIProxyImage:             *proxyImage,
-		APIProxyPort:              int32(*proxyPort),
+		APIProxyPort:              validatedProxyPort,
 		APIProxyRewriteNamespaces: proxyRewritePtr,
 	})
 	if err != nil {
@@ -790,6 +823,10 @@ func cmdApply(ctx context.Context, args []string) error {
 		proxyRewritePtr = proxyRewriteNS
 	}
 
+	validatedProxyPort, err := validateProxyPortFlag(*proxyPort)
+	if err != nil {
+		return err
+	}
 	prep, err := prepareSlice(ctx, prepareOptions{
 		ID:                        *id,
 		SourceDir:                 *source,
@@ -807,7 +844,7 @@ func cmdApply(ctx context.Context, args []string) error {
 		NetworkPolicy:             *networkPolicy,
 		APIProxyEnabled:           apiProxyPtr,
 		APIProxyImage:             *proxyImage,
-		APIProxyPort:              int32(*proxyPort),
+		APIProxyPort:              validatedProxyPort,
 		APIProxyRewriteNamespaces: proxyRewritePtr,
 	})
 	if err != nil {
@@ -1555,11 +1592,15 @@ func cmdInjectProxy(args []string) error {
 	if err != nil {
 		return fmt.Errorf("read input: %w", err)
 	}
+	validatedProxyPort, err := validateProxyPortFlag(*proxyPort)
+	if err != nil {
+		return err
+	}
 	out, err := manifest.InjectMainProxyYAML(raw, manifest.MainProxyInjectOptions{
 		Namespace:  *namespace,
 		Group:      *group,
 		ProxyImage: *proxyImage,
-		ProxyPort:  int32(*proxyPort),
+		ProxyPort:  validatedProxyPort,
 		CertTTL:    *certTTL,
 	})
 	if err != nil {

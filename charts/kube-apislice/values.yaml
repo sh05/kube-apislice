@@ -1,5 +1,5 @@
-namespace: apislice-system
-createNamespace: true
+namespace: ""
+createNamespace: false
 imagePullSecrets: []
 
 serviceAccount:
@@ -16,7 +16,7 @@ operator:
   maxActiveSlices: 0
   maxConcurrentReconciles: 4
   allowedExtraResources: []
-  proxyImage: ghcr.io/sh05/kube-apislice:latest
+  proxyImage: ""
   podAnnotations: {}
   extraEnv: []
   nodeSelector: {}
