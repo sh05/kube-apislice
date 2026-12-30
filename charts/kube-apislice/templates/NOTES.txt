@@ -2,6 +2,7 @@ kube-apislice has been installed into namespace "{{ include "kube-apislice.names
 
 1. Verify cluster prerequisites with apislice doctor:
      apislice doctor --source /path/to/your-operator \
+       --platform-namespace {{ include "kube-apislice.namespace" . }} \
        --kubeconfig /path/to/kubeconfig --context <ctx>
 
 {{- if and .Values.operator.enabled .Values.operator.metrics.enabled }}
@@ -13,6 +14,12 @@ kube-apislice has been installed into namespace "{{ include "kube-apislice.names
 {{- if .Values.operator.enabled }}
 3. Submit a preview slice via low-privilege CI ServiceAccount (apislice-ci-submitter):
      apislice render --id pr-123 --mode auto --source /path/to/your-operator \
+       --platform-namespace {{ include "kube-apislice.namespace" . }} \
+       --image ghcr.io/<org>/<operator>:pr-123 \
        --enforce-psa-restricted --network-policy --emit-cr --out .tmp/op-render
+     # (Or pass --build --push to build and push the rewritten group-mode image.)
      kubectl --namespace {{ include "kube-apislice.namespace" . }} apply --server-side --force-conflicts -f .tmp/op-render/previewslice.yaml
+     apislice wait --id pr-123 --from-previewslice \
+       --platform-namespace {{ include "kube-apislice.namespace" . }} \
+       --kubeconfig /path/to/kubeconfig --context <ctx>
 {{- end }}

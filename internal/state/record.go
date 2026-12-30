@@ -158,9 +158,10 @@ type PreviewRecord struct {
 	Phase             Phase                `json:"phase"`
 	AppliedDigest     string               `json:"appliedDigest,omitempty"`
 	TTL               string               `json:"ttl,omitempty"`
-	CertExpiresAt     time.Time            `json:"certExpiresAt,omitempty"`
+	CertExpiresAt     time.Time             `json:"certExpiresAt,omitempty"`
 	CertIssuerRef     *config.CertIssuerRef `json:"certIssuerRef,omitempty"`
-	CreatedAt         time.Time            `json:"createdAt,omitempty"`
+	APIProxy          *config.APIProxyConfig `json:"apiProxy,omitempty"`
+	CreatedAt         time.Time             `json:"createdAt,omitempty"`
 	UpdatedAt         time.Time            `json:"updatedAt"`
 	Members           []applyset.MemberRef `json:"members,omitempty"`
 	OwnedResources    OwnedResources       `json:"ownedResources"`

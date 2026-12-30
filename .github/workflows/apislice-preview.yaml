@@ -15,7 +15,12 @@ on:
         description: "Path to operator directory containing apislice.yaml"
         required: false
         type: string
-        default: examples/app-operator
+        default: "."
+      platform-namespace:
+        description: "Namespace where kube-apislice control plane runs"
+        required: false
+        type: string
+        default: apislice-system
       image:
         description: "Pre-built operator container image tag"
         required: false
@@ -116,6 +121,26 @@ on:
         required: false
         type: boolean
         default: false
+      api-proxy:
+        description: "Pass --api-proxy to apislice render/apply"
+        required: false
+        type: boolean
+        default: false
+      proxy-image:
+        description: "Override container image providing apislice apiproxy sidecar"
+        required: false
+        type: string
+        default: ""
+      proxy-port:
+        description: "Override loopback HTTPS port for apiproxy sidecar"
+        required: false
+        type: string
+        default: ""
+      proxy-rewrite-namespaces:
+        description: "Pass --proxy-rewrite-namespaces to apislice render/apply"
+        required: false
+        type: boolean
+        default: false
       include-events:
         description: "Pass --events to apislice status outputs"
         required: false
@@ -171,11 +196,15 @@ jobs:
       - name: Install apislice CLI and controller-gen
         env:
           APISLICE_VERSION: ${{ inputs.apislice-version }}
+          ACTION: ${{ inputs.action }}
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           BIN_DIR="${RUNNER_TEMP}/apislice-bin"
           mkdir -p "${BIN_DIR}"
-          GOBIN="${BIN_DIR}" go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
+          if [ "$ACTION" != "delete" ] && [ "$MODE" != "shard" ]; then
+            GOBIN="${BIN_DIR}" go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
+          fi
           if [ -n "$APISLICE_VERSION" ]; then
             RAW_ARCH="$(uname -m)"
             case "$RAW_ARCH" in
@@ -215,6 +244,7 @@ jobs:
         env:
           PREVIEW_ID: ${{ inputs.preview-id }}
           SOURCE_DIR: ${{ inputs.source-dir }}
+          PLATFORM_NS: ${{ inputs.platform-namespace }}
           IMAGE: ${{ inputs.image }}
           MODE: ${{ inputs.mode }}
           BASE_REF: ${{ inputs.base-ref }}
@@ -230,15 +260,29 @@ jobs:
           PLATFORM: ${{ inputs.platform }}
           ENFORCE_PSA_RESTRICTED: ${{ inputs.enforce-psa-restricted }}
           NETWORK_POLICY: ${{ inputs.network-policy }}
+          API_PROXY: ${{ inputs.api-proxy }}
+          PROXY_IMAGE: ${{ inputs.proxy-image }}
+          PROXY_PORT: ${{ inputs.proxy-port }}
+          PROXY_REWRITE_NS: ${{ inputs.proxy-rewrite-namespaces }}
           KUBE_CONTEXT: ${{ inputs.kube-context }}
         run: |
+          set -euo pipefail
+          if [ "$MODE" = "group" ] && [ "$SKIP_BUILD" = "true" ] && [ -z "$IMAGE" ]; then
+            echo "image is required when mode=group and skip-build=true (or set skip-build=false to build/push the rewritten image)." >&2
+            exit 1
+          fi
           KCFG="${RUNNER_TEMP}/apislice-kubeconfig.yaml"
           APISLICE_BIN="${RUNNER_TEMP}/apislice-bin/apislice"
           CONTROLLER_GEN_BIN="${RUNNER_TEMP}/apislice-bin/controller-gen"
+          CG_ARGS=()
+          if [ -x "$CONTROLLER_GEN_BIN" ]; then
+            CG_ARGS+=(--controller-gen "$CONTROLLER_GEN_BIN")
+          fi
           CTX_ARGS=()
           if [ -n "$KUBE_CONTEXT" ]; then
             CTX_ARGS+=(--context "$KUBE_CONTEXT")
           fi
+          PLATFORM_ARGS=(--platform-namespace "$PLATFORM_NS")
           BUILD_ARGS=()
           if [ "$SKIP_BUILD" = "true" ]; then
             BUILD_ARGS+=(--skip-build)
@@ -287,6 +331,19 @@ jobs:
           if [ "$NETWORK_POLICY" = "true" ]; then
             SEC_ARGS+=(--network-policy)
           fi
+          PROXY_ARGS=()
+          if [ "$API_PROXY" = "true" ]; then
+            PROXY_ARGS+=(--api-proxy)
+          fi
+          if [ -n "$PROXY_IMAGE" ]; then
+            PROXY_ARGS+=(--proxy-image "$PROXY_IMAGE")
+          fi
+          if [ -n "$PROXY_PORT" ]; then
+            PROXY_ARGS+=(--proxy-port "$PROXY_PORT")
+          fi
+          if [ "$PROXY_REWRITE_NS" = "true" ]; then
+            PROXY_ARGS+=(--proxy-rewrite-namespaces)
+          fi
           if [ "$USE_OPERATOR" = "true" ]; then
             "$APISLICE_BIN" render \
               --id "$PREVIEW_ID" \
@@ -295,46 +352,23 @@ jobs:
               --base-ref "$BASE_REF" \
               --tenant-namespaces "$TENANTS" \
               --ttl "$TTL" \
-              --controller-gen "$CONTROLLER_GEN_BIN" \
               --emit-cr \
               --out "${RUNNER_TEMP}/apislice-render" \
+              "${PLATFORM_ARGS[@]}" \
+              "${CG_ARGS[@]}" \
               "${RENDER_BUILD_ARGS[@]}" \
               "${IMG_ARGS[@]}" \
               "${CERT_ARGS[@]}" \
-              "${SEC_ARGS[@]}"
-            kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system apply --server-side --force-conflicts -f "${RUNNER_TEMP}/apislice-render/previewslice.yaml"
-            DEADLINE_SEC=$(python3 - <<'PY'
-          import os, re, time
-          raw = os.environ.get("WAIT_TIMEOUT", "").strip()
-          total = 0
-          if raw.isdigit():
-              total = int(raw)
-          elif raw:
-              m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", raw)
-              if m:
-                  total = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
-          if total <= 0:
-              total = 180
-          print(int(time.time()) + total)
-          PY
-            )
-            while true; do
-              PHASE=$(kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system get previewslice "$PREVIEW_ID" -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
-              if [ "$PHASE" = "Ready" ]; then
-                echo "PreviewSlice ${PREVIEW_ID} is Ready"
-                break
-              fi
-              if [ "$PHASE" = "Failed" ]; then
-                MSG=$(kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system get previewslice "$PREVIEW_ID" -o jsonpath='{.status.message}' 2>/dev/null || echo "")
-                echo "PreviewSlice ${PREVIEW_ID} Failed: ${MSG}" >&2
-                exit 1
-              fi
-              if [ "$(date +%s)" -ge "$DEADLINE_SEC" ]; then
-                echo "Timed out waiting for PreviewSlice ${PREVIEW_ID} Ready (last phase=${PHASE})" >&2
-                exit 1
-              fi
-              sleep 3
-            done
+              "${SEC_ARGS[@]}" \
+              "${PROXY_ARGS[@]}"
+            kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n "$PLATFORM_NS" apply --server-side --force-conflicts -f "${RUNNER_TEMP}/apislice-render/previewslice.yaml"
+            "$APISLICE_BIN" wait \
+              --id "$PREVIEW_ID" \
+              --from-previewslice \
+              --timeout "$WAIT_TIMEOUT" \
+              --kubeconfig "$KCFG" \
+              "${PLATFORM_ARGS[@]}" \
+              "${CTX_ARGS[@]}"
           else
             "$APISLICE_BIN" apply \
               --id "$PREVIEW_ID" \
@@ -343,17 +377,20 @@ jobs:
               --base-ref "$BASE_REF" \
               --tenant-namespaces "$TENANTS" \
               --ttl "$TTL" \
-              --controller-gen "$CONTROLLER_GEN_BIN" \
               --kubeconfig "$KCFG" \
+              "${PLATFORM_ARGS[@]}" \
+              "${CG_ARGS[@]}" \
               "${CTX_ARGS[@]}" \
               "${BUILD_ARGS[@]}" \
               "${IMG_ARGS[@]}" \
               "${CERT_ARGS[@]}" \
-              "${SEC_ARGS[@]}"
+              "${SEC_ARGS[@]}" \
+              "${PROXY_ARGS[@]}"
             "$APISLICE_BIN" wait \
               --id "$PREVIEW_ID" \
               --timeout "$WAIT_TIMEOUT" \
               --kubeconfig "$KCFG" \
+              "${PLATFORM_ARGS[@]}" \
               "${CTX_ARGS[@]}"
           fi
 
@@ -362,6 +399,7 @@ jobs:
         if: always() && inputs.action == 'apply'
         env:
           PREVIEW_ID: ${{ inputs.preview-id }}
+          PLATFORM_NS: ${{ inputs.platform-namespace }}
           USE_OPERATOR: ${{ inputs.use-operator }}
           INCLUDE_EVENTS: ${{ inputs.include-events }}
           KUBE_CONTEXT: ${{ inputs.kube-context }}
@@ -372,13 +410,15 @@ jobs:
           if [ -n "$KUBE_CONTEXT" ]; then
             CTX_ARGS+=(--context "$KUBE_CONTEXT")
           fi
+          PLATFORM_ARGS=(--platform-namespace "$PLATFORM_NS")
           STATUS_ARGS=()
           if [ "$USE_OPERATOR" = "true" ]; then
             STATUS_ARGS+=(--from-previewslice)
-          elif [ "$INCLUDE_EVENTS" = "true" ]; then
+          fi
+          if [ "$INCLUDE_EVENTS" = "true" ]; then
             STATUS_ARGS+=(--events)
           fi
-          if "$APISLICE_BIN" status --id "$PREVIEW_ID" --json --kubeconfig "$KCFG" "${CTX_ARGS[@]}" "${STATUS_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.json"; then
+          if "$APISLICE_BIN" status --id "$PREVIEW_ID" --json --kubeconfig "$KCFG" "${PLATFORM_ARGS[@]}" "${CTX_ARGS[@]}" "${STATUS_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.json"; then
             jq -r '
               "preview-id=" + .record.previewID,
               "mode=" + (.record.mode // "group"),
@@ -387,7 +427,7 @@ jobs:
               "applyset-id=" + .record.applySetID
             ' "${RUNNER_TEMP}/apislice-status.json" >> "$GITHUB_OUTPUT"
           fi
-          if "$APISLICE_BIN" status --id "$PREVIEW_ID" --markdown --kubeconfig "$KCFG" "${CTX_ARGS[@]}" "${STATUS_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.md"; then
+          if "$APISLICE_BIN" status --id "$PREVIEW_ID" --markdown --kubeconfig "$KCFG" "${PLATFORM_ARGS[@]}" "${CTX_ARGS[@]}" "${STATUS_ARGS[@]}" > "${RUNNER_TEMP}/apislice-status.md"; then
             cat "${RUNNER_TEMP}/apislice-status.md" >> "$GITHUB_STEP_SUMMARY"
           fi
 
@@ -417,10 +457,12 @@ jobs:
         if: inputs.action == 'delete'
         env:
           PREVIEW_ID: ${{ inputs.preview-id }}
+          PLATFORM_NS: ${{ inputs.platform-namespace }}
           DELETE_TIMEOUT: ${{ inputs.delete-timeout }}
           USE_OPERATOR: ${{ inputs.use-operator }}
           KUBE_CONTEXT: ${{ inputs.kube-context }}
         run: |
+          set -euo pipefail
           KCFG="${RUNNER_TEMP}/apislice-kubeconfig.yaml"
           APISLICE_BIN="${RUNNER_TEMP}/apislice-bin/apislice"
           CTX_ARGS=()
@@ -428,10 +470,11 @@ jobs:
             CTX_ARGS+=(--context "$KUBE_CONTEXT")
           fi
           if [ "$USE_OPERATOR" = "true" ]; then
-            kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n apislice-system delete previewslice "$PREVIEW_ID" --wait=true --timeout="$DELETE_TIMEOUT"
+            kubectl --kubeconfig "$KCFG" "${CTX_ARGS[@]}" -n "$PLATFORM_NS" delete previewslice "$PREVIEW_ID" --ignore-not-found=true --wait=true --timeout="$DELETE_TIMEOUT"
           else
             "$APISLICE_BIN" delete \
               --id "$PREVIEW_ID" \
+              --platform-namespace "$PLATFORM_NS" \
               --timeout "$DELETE_TIMEOUT" \
               --json \
               --kubeconfig "$KCFG" \

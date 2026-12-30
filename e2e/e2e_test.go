@@ -125,13 +125,7 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	}
 
 	// Deploy shared staging infrastructure and platform admission guardrails.
-	for _, f := range []string{
-		"deploy/staging/platform-namespace.yaml",
-		"deploy/staging/staging-vap.yaml",
-		"deploy/staging/staging-policy-controller.yaml",
-	} {
-		runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext, "apply", "-f", f)
-	}
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext, "apply", "-k", "deploy/staging")
 	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
 		"-n", "staging-system", "rollout", "status", "deployment/staging-policy-controller", "--timeout=120s")
 
@@ -859,7 +853,7 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	if err := buildAPISliceImage(ctx, repoRoot, apisliceImg, kindCluster); err != nil {
 		t.Fatalf("build apislice GC image: %v", err)
 	}
-	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext, "apply", "-f", "deploy/platform/gc-cronjob.yaml")
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext, "apply", "-k", "deploy/platform")
 	patchCJ := fmt.Sprintf(`{"spec":{"jobTemplate":{"spec":{"template":{"spec":{"containers":[{"name":"apislice-gc","image":%q,"args":["gc","--ttl=10m","--stalled-ttl=0s","--timeout=20s","--json"]}]}}}}}}`, apisliceImg)
 	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
 		"-n", config.PlatformNamespace, "patch", "cronjob", "apislice-gc", "--type=strategic", "-p", patchCJ)
@@ -1853,7 +1847,7 @@ func verifyPlatformGCGuardVAP(t *testing.T, ctx context.Context, clients *kube.C
 	}
 	kubeconfig := os.Getenv("APISLICE_KUBECONFIG")
 	kubeContext := os.Getenv("APISLICE_CONTEXT")
-	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext, "apply", "-f", "deploy/platform/gc-cronjob.yaml")
+	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext, "apply", "-k", "deploy/platform")
 
 	impCfg := rest.CopyConfig(clients.Config)
 	impCfg.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:apislice-system:apislice-platform"}

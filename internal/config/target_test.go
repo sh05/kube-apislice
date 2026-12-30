@@ -355,3 +355,54 @@ manifestDirs: [config]
 		})
 	}
 }
+
+func TestAllowedProxyImagesAndResolveSliceConfig(t *testing.T) {
+	prefixes := ParseAllowedProxyImagesFlag("ghcr.io/my-org/, example.local/apislice:")
+	if len(prefixes) != 2 {
+		t.Fatalf("expected 2 prefixes, got %v", prefixes)
+	}
+	if err := ValidateProxyImageAllowed("", "ghcr.io/sh05/kube-apislice:v0.1.0", prefixes); err != nil {
+		t.Fatalf("empty requested image should be allowed: %v", err)
+	}
+	if err := ValidateProxyImageAllowed("ghcr.io/sh05/kube-apislice:v0.1.0", "ghcr.io/sh05/kube-apislice:v0.1.0", prefixes); err != nil {
+		t.Fatalf("matching default image should be allowed: %v", err)
+	}
+	if err := ValidateProxyImageAllowed("ghcr.io/my-org/proxy:v1", "ghcr.io/sh05/kube-apislice:v0.1.0", prefixes); err != nil {
+		t.Fatalf("matching prefix should be allowed: %v", err)
+	}
+	if err := ValidateProxyImageAllowed("evil.example.com/proxy:latest", "ghcr.io/sh05/kube-apislice:v0.1.0", prefixes); err == nil {
+		t.Fatal("expected unapproved proxy image rejected")
+	}
+
+	// Empty allowlist falls back to rejecting anything other than defaultImg.
+	if err := ValidateProxyImageAllowed("ghcr.io/other/proxy:v1", "ghcr.io/sh05/kube-apislice:v0.1.0", nil); err == nil {
+		t.Fatal("expected unapproved image rejected when allowlist empty")
+	}
+
+	t.Setenv("APISLICE_NAMESPACE", "env-apislice")
+	if got := ResolvePlatformNamespace(""); got != "env-apislice" {
+		t.Fatalf("expected APISLICE_NAMESPACE env-apislice, got %q", got)
+	}
+	if got := ResolvePlatformNamespace("flag-apislice"); got != "flag-apislice" {
+		t.Fatalf("expected override flag-apislice, got %q", got)
+	}
+
+	target := &TargetConfig{
+		Name:      "demo",
+		BaseGroup: "widgets.example.io",
+		CRDs:      []CRDConfig{{Kind: "Widget", Plural: "widgets", Versions: []string{"v1alpha1"}}},
+	}
+	resolved, err := ResolveSliceConfig(t.Context(), ResolveSliceConfigInput{
+		PreviewID:         "pr-res",
+		Target:            target,
+		RequestedMode:     ModeShard,
+		TTL:               "12h",
+		DefaultProxyImage: "ghcr.io/sh05/kube-apislice:v0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("ResolveSliceConfig failed: %v", err)
+	}
+	if resolved.TargetGroup != "widgets.example.io" || resolved.SystemNamespace != "as-pr-res-system" || resolved.PlatformNamespace != "env-apislice" || resolved.ExplicitAPIProxyImage != "" || resolved.APIProxy.Image != "ghcr.io/sh05/kube-apislice:v0.1.0" {
+		t.Fatalf("unexpected ResolvedSliceConfig: %+v", resolved)
+	}
+}

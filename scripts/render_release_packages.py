@@ -34,8 +34,22 @@ def render_packages(
     krew_src = (repo_root / "packaging" / "krew" / "apislice.yaml").read_text(encoding="utf-8")
     brew_src = (repo_root / "packaging" / "homebrew" / "apislice.rb").read_text(encoding="utf-8")
 
-    krew = krew_src.replace("v0.1.0", tag)
-    brew = brew_src.replace('version "0.1.0"', f'version "{chart_ver}"')
+    krew, n_ver = re.subn(r'(version:\s*")v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?(")', rf"\g<1>{tag}\g<2>", krew_src, count=1)
+    if n_ver != 1:
+        raise ValueError(f"expected exactly 1 Krew version field, got {n_ver}")
+    krew = re.sub(
+        r"/releases/download/v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?/apislice-v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+?)?-(linux|darwin)-",
+        rf"/releases/download/{tag}/apislice-{tag}-\g<1>-",
+        krew,
+    )
+    brew, n_brew_ver = re.subn(
+        r'(version\s+")\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?(")',
+        rf"\g<1>{chart_ver}\g<2>",
+        brew_src,
+        count=1,
+    )
+    if n_brew_ver != 1:
+        raise ValueError(f"expected exactly 1 Homebrew version field, got {n_brew_ver}")
 
     krew_subs = 0
     brew_subs = 0

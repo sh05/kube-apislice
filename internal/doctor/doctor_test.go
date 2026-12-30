@@ -243,4 +243,46 @@ func TestDoctorClusterChecks(t *testing.T) {
 			t.Fatalf("expected cert-manager-issuer fail, got %+v", c)
 		}
 	})
+
+	t.Run("custom PlatformNamespace and ClusterIssuer Ready=Unknown warn", func(t *testing.T) {
+		objs := []runtime.Object{
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "custom-platform"}},
+		}
+		objs = append(objs, makeVAPs(requiredPlatformVAPs...)...)
+		listKinds := map[schema.GroupVersionResource]string{
+			{Group: "cert-manager.io", Version: "v1", Resource: "clusterissuers"}: "ClusterIssuerList",
+		}
+		issuerObj := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "cert-manager.io/v1",
+				"kind":       "ClusterIssuer",
+				"metadata":   map[string]any{"name": "pending-ca"},
+				"status": map[string]any{
+					"conditions": []any{
+						map[string]any{"type": "Ready", "status": "Unknown"},
+					},
+				},
+			},
+		}
+		clients := &kube.Clients{
+			Kube: kubefake.NewClientset(objs...),
+			APIExt: apiextfake.NewSimpleClientset(&apiextensionsv1.CustomResourceDefinition{
+				ObjectMeta: metav1.ObjectMeta{Name: certManagerCRDName},
+			}),
+			Dynamic: dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, issuerObj),
+		}
+		rep := Run(context.Background(), Options{
+			SourceDir:         srcDir,
+			PlatformNamespace: "custom-platform",
+			CertIssuer:        &config.CertIssuerRef{Name: "pending-ca", Kind: "ClusterIssuer", Group: "cert-manager.io"},
+			Clients:           clients,
+			LookPath:          fakeLookPath,
+		})
+		if c := checkByName(t, rep, "platform-namespace"); c.Status != StatusPass || !strings.Contains(c.Message, "custom-platform") {
+			t.Fatalf("expected platform-namespace pass for custom-platform, got %+v", c)
+		}
+		if c := checkByName(t, rep, "cert-manager-issuer"); c.Status != StatusWarn {
+			t.Fatalf("expected cert-manager-issuer warn on Ready=Unknown, got %+v", c)
+		}
+	})
 }

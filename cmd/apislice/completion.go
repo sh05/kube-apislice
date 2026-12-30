@@ -25,17 +25,17 @@ var allSubcommands = []string{
 }
 
 var subcommandFlags = map[string][]string{
-	"render":       {"--id", "--out", "--source", "--base-source", "--base-ref", "--mode", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--api-proxy", "--proxy-image", "--proxy-port", "--proxy-rewrite-namespaces", "--image", "--build", "--push", "--kind-cluster", "--dockerfile", "--main-pkg", "--binary-rel", "--platform", "--tenant-namespaces", "--controller-gen", "--emit-cr"},
+	"render":       {"--id", "--out", "--source", "--base-source", "--base-ref", "--mode", "--platform-namespace", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--api-proxy", "--proxy-image", "--proxy-port", "--proxy-rewrite-namespaces", "--image", "--build", "--push", "--kind-cluster", "--dockerfile", "--main-pkg", "--binary-rel", "--platform", "--tenant-namespaces", "--controller-gen", "--emit-cr"},
 	"diff":         {"--id", "--source", "--base-source", "--base-ref", "--mode", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--api-proxy", "--proxy-image", "--proxy-port", "--proxy-rewrite-namespaces", "--image", "--tenant-namespaces", "--controller-gen", "--json", "--markdown"},
-	"apply":        {"--id", "--source", "--base-source", "--base-ref", "--mode", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--api-proxy", "--proxy-image", "--proxy-port", "--proxy-rewrite-namespaces", "--image", "--tenant-namespaces", "--kind-cluster", "--skip-build", "--push", "--dockerfile", "--main-pkg", "--binary-rel", "--platform", "--controller-gen", "--kubeconfig", "--context", "--work-dir"},
-	"wait":         {"--id", "--timeout", "--kubeconfig", "--context", "--json"},
-	"status":       {"--id", "--events", "--from-previewslice", "--kubeconfig", "--context", "--json", "--markdown"},
-	"list":         {"--kubeconfig", "--context", "--json", "--markdown"},
-	"delete":       {"--id", "--timeout", "--keep-record", "--direct", "--kubeconfig", "--context", "--json"},
-	"gc":           {"--ttl", "--stalled-ttl", "--include-stalled", "--dry-run", "--timeout", "--fail-on-stalled", "--metrics-file", "--webhook-url", "--kubeconfig", "--context", "--json", "--markdown"},
-	"extend":       {"--id", "--ttl", "--kubeconfig", "--context", "--json"},
-	"logs":         {"--id", "--tail", "--since", "--previous", "--follow", "--kubeconfig", "--context"},
-	"doctor":       {"--source", "--controller-gen", "--cert-issuer", "--kubeconfig", "--context", "--json", "--markdown"},
+	"apply":        {"--id", "--source", "--base-source", "--base-ref", "--mode", "--platform-namespace", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--api-proxy", "--proxy-image", "--proxy-port", "--proxy-rewrite-namespaces", "--image", "--tenant-namespaces", "--kind-cluster", "--skip-build", "--push", "--dockerfile", "--main-pkg", "--binary-rel", "--platform", "--controller-gen", "--kubeconfig", "--context", "--work-dir"},
+	"wait":         {"--id", "--timeout", "--platform-namespace", "--from-previewslice", "--kubeconfig", "--context", "--json"},
+	"status":       {"--id", "--events", "--platform-namespace", "--from-previewslice", "--kubeconfig", "--context", "--json", "--markdown"},
+	"list":         {"--platform-namespace", "--kubeconfig", "--context", "--json", "--markdown"},
+	"delete":       {"--id", "--timeout", "--platform-namespace", "--keep-record", "--direct", "--kubeconfig", "--context", "--json"},
+	"gc":           {"--ttl", "--stalled-ttl", "--include-stalled", "--dry-run", "--timeout", "--fail-on-stalled", "--metrics-file", "--webhook-url", "--platform-namespace", "--kubeconfig", "--context", "--json", "--markdown"},
+	"extend":       {"--id", "--ttl", "--platform-namespace", "--kubeconfig", "--context", "--json"},
+	"logs":         {"--id", "--container", "--tail", "--since", "--previous", "--follow", "--platform-namespace", "--kubeconfig", "--context"},
+	"doctor":       {"--source", "--controller-gen", "--cert-issuer", "--platform-namespace", "--kubeconfig", "--context", "--json", "--markdown"},
 	"init":         {"--source", "--out", "--name", "--force"},
 	"apiproxy":     {"--listen", "--health-addr", "--mode", "--group", "--preview-id", "--managed-namespace-prefix", "--rewrite-namespaces", "--tls-cert", "--tls-key", "--upstream", "--upstream-ca"},
 	"inject-proxy": {"--input", "--output", "--namespace", "--group", "--proxy-image", "--proxy-port", "--cert-ttl"},
@@ -65,7 +65,11 @@ _apislice_completions() {
     return 0
   fi
   if [[ "${COMP_WORDS[COMP_CWORD-1]}" == "--mode" ]]; then
-    COMPREPLY=( $(compgen -W "auto group shard" -- "${cur}") )
+    if [[ "${COMP_WORDS[1]}" == "apiproxy" ]]; then
+      COMPREPLY=( $(compgen -W "shard main group" -- "${cur}") )
+    else
+      COMPREPLY=( $(compgen -W "auto group shard" -- "${cur}") )
+    fi
     return 0
   fi
   case "${COMP_WORDS[1]}" in
@@ -96,7 +100,11 @@ _apislice() {
   elif [[ "${words[2]}" == "completion" && CURRENT == 3 ]]; then
     compadd bash zsh fish
   elif [[ "${words[CURRENT-1]}" == "--mode" ]]; then
-    compadd auto group shard
+    if [[ "${words[2]}" == "apiproxy" ]]; then
+      compadd shard main group
+    else
+      compadd auto group shard
+    fi
   else
     case "${words[2]}" in
 %s    esac
@@ -116,6 +124,8 @@ _apislice "$@"
 			}
 		}
 		lines = append(lines, "complete -c apislice -f -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'")
+		lines = append(lines, "complete -c apislice -f -n '__fish_seen_subcommand_from apiproxy; and __fish_prev_arg_in --mode' -a 'shard main group'")
+		lines = append(lines, "complete -c apislice -f -n '__fish_seen_subcommand_from render diff apply; and __fish_prev_arg_in --mode' -a 'auto group shard'")
 		return strings.Join(lines, "\n") + "\n", nil
 
 	default:

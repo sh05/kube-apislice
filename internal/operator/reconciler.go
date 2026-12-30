@@ -61,7 +61,9 @@ type PreviewSliceReconciler struct {
 	MaxActiveSlices         int
 	MaxConcurrentReconciles int
 	AllowedExtraResources   []config.AllowedResourceRule
+	AllowedProxyImages      []string
 	DefaultProxyImage       string
+	PlatformNamespace       string
 	Now                     func() time.Time
 	Recorder                events.EventRecorder
 
@@ -283,6 +285,14 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return r.markFailed(ctx, &ps, "InvalidMode", fmt.Sprintf("invalid PreviewSlice mode %q", ps.Spec.Mode))
 	}
 
+	targetGroup := ps.Spec.BaseGroup
+	if mode == config.ModeGroup {
+		targetGroup = config.TargetGroup(ps.Spec.PreviewID, ps.Spec.BaseGroup)
+	}
+	if strings.TrimSpace(ps.Spec.TargetGroup) != "" && ps.Spec.TargetGroup != targetGroup {
+		return r.markFailed(ctx, &ps, "InvalidTargetGroup", fmt.Sprintf("spec.targetGroup %q must equal %q for mode %s", ps.Spec.TargetGroup, targetGroup, mode))
+	}
+
 	target, err := buildTargetConfig(&ps)
 	if err != nil {
 		return r.markFailed(ctx, &ps, "InvalidSpec", err.Error())
@@ -353,6 +363,22 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if proxyPort <= 0 {
 			proxyPort = config.DefaultProxyPort
 		}
+		if err := config.ValidateAPIProxyConfig(&config.APIProxyConfig{
+			Enabled:           true,
+			Image:             ps.Spec.APIProxy.Image,
+			Port:              proxyPort,
+			RewriteNamespaces: proxyRewriteNS,
+		}); err != nil {
+			return r.markFailed(ctx, &ps, "InvalidAPIProxy", err.Error())
+		}
+		if err := config.ValidateProxyImageAllowed(ps.Spec.APIProxy.Image, r.DefaultProxyImage, r.AllowedProxyImages); err != nil {
+			recordGuardrailRejection()
+			recordReconcileResult("guardrail_rejected")
+			recordSlicePhase(ps.Spec.PreviewID, string(mode), PhaseFailed)
+			r.emitEvent(&ps, corev1.EventTypeWarning, "GuardrailRejected", "Validate", err.Error())
+			setCondition(&ps.Status.Conditions, ps.Generation, "GuardrailPassed", metav1.ConditionFalse, "GuardrailRejected", err.Error())
+			return r.markFailed(ctx, &ps, "GuardrailRejected", err.Error())
+		}
 		proxyImage = strings.TrimSpace(ps.Spec.APIProxy.Image)
 		if proxyImage == "" {
 			proxyImage = strings.TrimSpace(r.DefaultProxyImage)
@@ -383,14 +409,10 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		APIProxyImage:             proxyImage,
 		APIProxyPort:              proxyPort,
 		APIProxyRewriteNamespaces: proxyRewriteNS,
+		PlatformNamespace:         config.ResolvePlatformNamespace(r.PlatformNamespace),
 	}, docs)
 	if err != nil {
 		return r.markFailed(ctx, &ps, "BundleBuildFailed", err.Error())
-	}
-
-	targetGroup := ps.Spec.BaseGroup
-	if mode == config.ModeGroup {
-		targetGroup = config.TargetGroup(ps.Spec.PreviewID, ps.Spec.BaseGroup)
 	}
 
 	// Zero-trust in-cluster guardrail check before creating ANY resource.
@@ -441,29 +463,16 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	digest := computeBundleDigest(&ps, docs, digestTLS, proxyTLS, proxyImage, certIssuerRef, certTTL)
 	crdRecords := state.NewCRDRecords(target, targetGroup)
-	var crdNames []string
-	for _, c := range bundle.CRDs {
-		crdNames = append(crdNames, c.Name)
-	}
 	primary := target.PrimaryCRD()
-	owned := state.NewOwnedResourcesWithOperator(ps.Spec.PreviewID, mode, opCfg, crdNames, bundle.ValidatingWebhook != nil, bundle.MutatingWebhook != nil, bundle.TenantNSNames)
-	if bundle.Service == nil {
-		owned.Service = ""
-	}
-	if bundle.Secret == nil && bundle.Certificate == nil {
-		owned.TLSSecret = ""
-		owned.TLSCertificate = ""
-	} else if certIssuerRef != nil {
-		owned.TLSCertificate = opCfg.WebhookTLSSecretName
-	}
-	if bundle.ProxyTLSSecret != nil {
-		owned.ProxyTLSSecret = bundle.ProxyTLSSecret.Name
-	}
-	if bundle.ProxyCAConfigMap != nil {
-		owned.ProxyCAConfigMap = bundle.ProxyCAConfigMap.Name
-	}
-	if bundle.NetworkPolicy != nil {
-		owned.NetworkPolicy = config.SystemNetworkPolicyName
+	owned := manifest.OwnedResourcesFromBundle(bundle, opCfg, certIssuerRef)
+	var apiProxyRec *config.APIProxyConfig
+	if apiProxyRequested {
+		apiProxyRec = &config.APIProxyConfig{
+			Enabled:           true,
+			Image:             proxyImage,
+			Port:              proxyPort,
+			RewriteNamespaces: proxyRewriteNS,
+		}
 	}
 	rec := &state.PreviewRecord{
 		PreviewID:         ps.Spec.PreviewID,
@@ -485,6 +494,7 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		TTL:               ps.Spec.TTL,
 		CertExpiresAt:     certNotAfter,
 		CertIssuerRef:     certIssuerRef,
+		APIProxy:          apiProxyRec,
 		Members:           bundle.MemberRefs(),
 		OwnedResources:    owned,
 		VerificationScope: state.NewVerificationScope(mode, target.BaseGroup, targetGroup, crdRecords),
@@ -910,13 +920,25 @@ func buildTargetConfig(ps *platformv1alpha1.PreviewSlice) (*config.TargetConfig,
 			Resources: append([]string(nil), e.Resources...),
 		})
 	}
-	return &config.TargetConfig{
+	target := &config.TargetConfig{
 		Name:                  ps.Spec.PreviewID,
 		BaseGroup:             ps.Spec.BaseGroup,
 		CRDs:                  crds,
 		Operator:              op,
 		ExtraAllowedResources: extra,
-	}, nil
+	}
+	if ps.Spec.APIProxy != nil {
+		target.APIProxy = &config.APIProxyConfig{
+			Enabled:           ps.Spec.APIProxy.Enabled,
+			Image:             ps.Spec.APIProxy.Image,
+			Port:              ps.Spec.APIProxy.Port,
+			RewriteNamespaces: ps.Spec.APIProxy.RewriteNamespaces,
+		}
+	}
+	if err := target.ValidateCore(); err != nil {
+		return nil, err
+	}
+	return target, nil
 }
 
 func (r *PreviewSliceReconciler) mapConfigMapToPreviewSlices(ctx context.Context, obj client.Object) []reconcile.Request {

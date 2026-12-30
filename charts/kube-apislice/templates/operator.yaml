@@ -155,7 +155,7 @@ spec:
           imagePullPolicy: {{ .Values.operator.image.pullPolicy }}
           env:
             - name: APISLICE_NAMESPACE
-              value: {{ .Values.namespace | quote }}
+              value: {{ include "kube-apislice.namespace" . | quote }}
             {{- with .Values.operator.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -170,6 +170,9 @@ spec:
             {{- end }}
             {{- if .Values.operator.allowedExtraResources }}
             - --allowed-extra-resources={{ join "," .Values.operator.allowedExtraResources }}
+            {{- end }}
+            {{- if .Values.operator.allowedProxyImages }}
+            - --allowed-proxy-images={{ join "," .Values.operator.allowedProxyImages }}
             {{- end }}
             - --proxy-image={{ include "kube-apislice.proxyImage" . }}
             {{- if .Values.operator.leaderElect }}

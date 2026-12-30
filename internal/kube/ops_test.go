@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -16,6 +17,7 @@ import (
 	apiextfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	dynfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	platformv1alpha1 "github.com/sh05/kube-apislice/api/v1alpha1"
 	"github.com/sh05/kube-apislice/internal/config"
@@ -185,5 +187,46 @@ func TestRecentSliceEventsSortingAndLimit(t *testing.T) {
 	}
 	if len(evs) != 2 || evs[0].Reason != "Ready" || evs[1].Reason != "QuotaExceeded" {
 		t.Fatalf("expected newest 2 events [Ready, QuotaExceeded], got %+v", evs)
+	}
+}
+
+func TestExtendTTLSucceedsWhenStateSaveForbidden(t *testing.T) {
+	kubeClient := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: config.PlatformNamespace}})
+	rec := &state.PreviewRecord{
+		PreviewID:       "pr-ciext",
+		Mode:            config.ModeShard,
+		BaseGroup:       "widgets.example.io",
+		TargetGroup:     "widgets.example.io",
+		SystemNamespace: "as-pr-ciext-system",
+		Phase:           state.PhaseReady,
+		TTL:             "1h",
+		UpdatedAt:       time.Now().UTC(),
+	}
+	if err := state.Save(t.Context(), kubeClient, rec); err != nil {
+		t.Fatal(err)
+	}
+	kubeClient.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "apislice-pr-ciext", nil)
+	})
+	listKinds := map[schema.GroupVersionResource]string{
+		previewSliceGVR: "PreviewSliceList",
+	}
+	dynClient := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": platformv1alpha1.GroupVersion.String(),
+			"kind":       "PreviewSlice",
+			"metadata":   map[string]any{"name": "pr-ciext", "namespace": config.PlatformNamespace},
+			"spec":       map[string]any{"previewID": "pr-ciext", "ttl": "1h"},
+		},
+	})
+	res, err := ExtendTTL(t.Context(), &Clients{Kube: kubeClient, Dynamic: dynClient}, ExtendOptions{
+		PreviewID: "pr-ciext",
+		TTL:       12 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("expected ExtendTTL to succeed for CI submitter when state.Save is Forbidden, got %v", err)
+	}
+	if !res.UpdatedPreviewSlice || res.TTL != "12h0m0s" {
+		t.Fatalf("unexpected ExtendResult: %+v", res)
 	}
 }

@@ -44,7 +44,7 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	var err error
 	switch os.Args[1] {
 	case "render":
@@ -80,15 +80,26 @@ func main() {
 	case "version", "-v", "--version":
 		err = cmdVersion(os.Args[2:])
 	case "-h", "--help", "help":
+		stop()
 		usage()
 		return
 	default:
+		stop()
 		usage()
 		os.Exit(2)
 	}
+	stop()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+func withPlatformNamespace(ns string) func() {
+	prev := config.PlatformNamespace
+	config.PlatformNamespace = config.ResolvePlatformNamespace(ns)
+	return func() {
+		config.PlatformNamespace = prev
 	}
 }
 
@@ -102,7 +113,7 @@ commands:
   wait    Wait until CRD(s), controller rollout, webhook endpoints, and tenant DryRun probes are ready
   delete  Two-phase teardown (owned CRs + runtime NSs -> webhooks -> workload -> CRDs [group only] -> namespaces -> parent)
   status  Show mode, ApplySet ID, system/tenant/runtime namespaces, CR count, pod health, and verification scope
-  list    List all managed slices in apislice-system with mode, phase, age, TTL, and certificate expiry
+  list    List all managed slices in the platform namespace with mode, phase, age, TTL, and certificate expiry
   gc      Reclaim expired or DeleteStalled slices via ordered two-phase teardown
   extend  Extend an active slice's TTL (syncs PreviewSlice.spec.ttl if present)
   logs    Stream logs from a slice's controller pod(s) in its system namespace
@@ -172,32 +183,38 @@ type prepareOptions struct {
 	APIProxyImage             string
 	APIProxyPort              int32
 	APIProxyRewriteNamespaces *bool
+	PlatformNamespace         string
 }
 
 func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, error) {
-	if err := config.ValidatePreviewID(opts.ID); err != nil {
-		return nil, err
-	}
-	var parsedTTL time.Duration
-	if opts.TTL != "" {
-		var err error
-		parsedTTL, err = time.ParseDuration(opts.TTL)
-		if err != nil {
-			return nil, fmt.Errorf("invalid --ttl %q: %w", opts.TTL, err)
-		}
-	}
 	target, err := config.LoadTargetConfig(opts.SourceDir)
 	if err != nil {
 		return nil, err
 	}
-	requestedMode := opts.Mode
-	if requestedMode == "" {
-		requestedMode = target.EffectiveDefaultMode()
-	}
-	mode, modeReason, changedFiles, err := config.ResolveMode(ctx, requestedMode, opts.SourceDir, opts.BaseSourceDir, opts.BaseRef, target)
+	resolved, err := config.ResolveSliceConfig(ctx, config.ResolveSliceConfigInput{
+		PreviewID:                 opts.ID,
+		Target:                    target,
+		SourceDir:                 opts.SourceDir,
+		BaseSourceDir:             opts.BaseSourceDir,
+		BaseRef:                   opts.BaseRef,
+		RequestedMode:             opts.Mode,
+		TTL:                       opts.TTL,
+		CertTTL:                   opts.CertTTL,
+		CertIssuer:                opts.CertIssuer,
+		EnforcePSARestricted:      opts.EnforcePSARestricted,
+		NetworkPolicy:             opts.NetworkPolicy,
+		APIProxyEnabled:           opts.APIProxyEnabled,
+		APIProxyImage:             opts.APIProxyImage,
+		APIProxyPort:              opts.APIProxyPort,
+		APIProxyRewriteNamespaces: opts.APIProxyRewriteNamespaces,
+		PlatformNamespace:         opts.PlatformNamespace,
+	})
 	if err != nil {
 		return nil, err
 	}
+	mode := resolved.Mode
+	modeReason := resolved.ModeReason
+	changedFiles := resolved.ChangedFiles
 
 	var (
 		rwRes          *rewrite.RewriteResult
@@ -237,17 +254,13 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	}
 
 	opCfg := target.EffectiveOperator()
-	systemNS := config.SystemNamespace(opts.ID)
-	certTTL := certs.EffectiveCertTTL(opts.CertTTL, parsedTTL)
+	systemNS := resolved.SystemNamespace
+	certTTL := certs.EffectiveCertTTL(resolved.CertTTL, resolved.SliceTTL)
 	var (
 		tlsBundle    *certs.Bundle
 		certNotAfter time.Time
 	)
-	if opts.CertIssuer != nil {
-		if err := config.ValidateCertIssuerRef(opts.CertIssuer); err != nil {
-			return nil, fmt.Errorf("invalid cert-issuer: %w", err)
-		}
-	} else {
+	if resolved.CertIssuer == nil {
 		var err error
 		tlsBundle, err = certs.GenerateWebhookTLSWithTTL(opCfg.WebhookServiceName, systemNS, certTTL)
 		if err != nil {
@@ -256,50 +269,16 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		certNotAfter = tlsBundle.NotAfter
 	}
 
-	enforcePSA := opts.EnforcePSARestricted || target.EnforcePSARestricted()
-	networkPolicy := opts.NetworkPolicy || target.NetworkPolicyEnabled()
-
-	apiProxyEff := target.EffectiveAPIProxy()
-	apiProxyEnabled := apiProxyEff.Enabled
-	if opts.APIProxyEnabled != nil {
-		apiProxyEnabled = *opts.APIProxyEnabled
-	}
-	apiProxyRewriteNS := apiProxyEff.RewriteNamespaces
-	if opts.APIProxyRewriteNamespaces != nil {
-		apiProxyRewriteNS = *opts.APIProxyRewriteNamespaces
-	}
-	apiProxyImage := apiProxyEff.Image
-	if strings.TrimSpace(opts.APIProxyImage) != "" {
-		apiProxyImage = strings.TrimSpace(opts.APIProxyImage)
-	}
-	apiProxyPort := apiProxyEff.Port
-	if opts.APIProxyPort > 0 {
-		apiProxyPort = opts.APIProxyPort
-	}
-	// Preserve empty image when neither CLI nor apislice.yaml explicitly set one so operator --proxy-image wins.
-	explicitProxyImage := ""
-	if target.APIProxy != nil {
-		explicitProxyImage = strings.TrimSpace(target.APIProxy.Image)
-	}
-	if strings.TrimSpace(opts.APIProxyImage) != "" {
-		explicitProxyImage = strings.TrimSpace(opts.APIProxyImage)
-	}
-	if err := config.ValidateAPIProxyConfig(&config.APIProxyConfig{
-		Enabled:           apiProxyEnabled,
-		Image:             apiProxyImage,
-		Port:              apiProxyPort,
-		RewriteNamespaces: apiProxyRewriteNS,
-	}); err != nil {
-		return nil, fmt.Errorf("invalid apiProxy config: %w", err)
-	}
+	enforcePSA := resolved.EnforcePSARestricted
+	networkPolicy := resolved.NetworkPolicy
+	injectProxy := resolved.InjectAPIProxy
 	apiProxySpec := &config.APIProxyConfig{
-		Enabled:           apiProxyEnabled && (mode == config.ModeShard || apiProxyRewriteNS),
-		Image:             explicitProxyImage,
-		Port:              apiProxyPort,
-		RewriteNamespaces: apiProxyRewriteNS,
+		Enabled:           injectProxy,
+		Image:             resolved.ExplicitAPIProxyImage,
+		Port:              resolved.APIProxy.Port,
+		RewriteNamespaces: resolved.APIProxy.RewriteNamespaces,
 	}
 
-	injectProxy := apiProxyEnabled && (mode == config.ModeShard || apiProxyRewriteNS)
 	var proxyTLS *certs.Bundle
 	if injectProxy {
 		var err error
@@ -317,15 +296,16 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		Image:                     opts.Image,
 		TLS:                       tlsBundle,
 		ProxyTLS:                  proxyTLS,
-		CertIssuer:                opts.CertIssuer,
+		CertIssuer:                resolved.CertIssuer,
 		CertTTL:                   certTTL,
 		TenantNamespaces:          opts.Tenants,
 		EnforcePSARestricted:      enforcePSA,
 		NetworkPolicyEnabled:      networkPolicy,
 		APIProxyEnabled:           injectProxy,
-		APIProxyImage:             apiProxyImage,
-		APIProxyPort:              apiProxyPort,
-		APIProxyRewriteNamespaces: apiProxyRewriteNS,
+		APIProxyImage:             resolved.APIProxy.Image,
+		APIProxyPort:              resolved.APIProxy.Port,
+		APIProxyRewriteNamespaces: resolved.APIProxy.RewriteNamespaces,
+		PlatformNamespace:         resolved.PlatformNamespace,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build bundle: %w", err)
@@ -341,7 +321,7 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		DeploymentName:        opCfg.DeploymentName,
 		WebhookServiceName:    opCfg.WebhookServiceName,
 		WebhookTLSSecretName:  opCfg.WebhookTLSSecretName,
-		CertManagerEnabled:    opts.CertIssuer != nil,
+		CertManagerEnabled:    resolved.CertIssuer != nil,
 		EnforcePSARestricted:  enforcePSA,
 		NetworkPolicyEnabled:  networkPolicy,
 		APIProxyEnabled:       injectProxy,
@@ -367,29 +347,16 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	}
 
 	crdRecords := state.NewCRDRecords(target, targetGroup)
-	var crdNames []string
-	for _, c := range bundle.CRDs {
-		crdNames = append(crdNames, c.Name)
-	}
 	primary := target.PrimaryCRD()
-	owned := state.NewOwnedResourcesWithOperator(opts.ID, mode, opCfg, crdNames, bundle.ValidatingWebhook != nil, bundle.MutatingWebhook != nil, bundle.TenantNSNames)
-	if bundle.Service == nil {
-		owned.Service = ""
-	}
-	if bundle.Secret == nil && bundle.Certificate == nil {
-		owned.TLSSecret = ""
-		owned.TLSCertificate = ""
-	} else if opts.CertIssuer != nil {
-		owned.TLSCertificate = opCfg.WebhookTLSSecretName
-	}
-	if bundle.NetworkPolicy != nil {
-		owned.NetworkPolicy = config.SystemNetworkPolicyName
-	}
-	if bundle.ProxyTLSSecret != nil {
-		owned.ProxyTLSSecret = bundle.ProxyTLSSecret.Name
-	}
-	if bundle.ProxyCAConfigMap != nil {
-		owned.ProxyCAConfigMap = bundle.ProxyCAConfigMap.Name
+	owned := manifest.OwnedResourcesFromBundle(bundle, opCfg, resolved.CertIssuer)
+	var apiProxyRec *config.APIProxyConfig
+	if injectProxy {
+		apiProxyRec = &config.APIProxyConfig{
+			Enabled:           true,
+			Image:             resolved.APIProxy.Image,
+			Port:              resolved.APIProxy.Port,
+			RewriteNamespaces: resolved.APIProxy.RewriteNamespaces,
+		}
 	}
 
 	rec := &state.PreviewRecord{
@@ -410,7 +377,8 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		Phase:             state.PhaseApplying,
 		TTL:               opts.TTL,
 		CertExpiresAt:     certNotAfter,
-		CertIssuerRef:     opts.CertIssuer,
+		CertIssuerRef:     resolved.CertIssuer,
+		APIProxy:          apiProxyRec,
 		Members:           bundle.MemberRefs(),
 		OwnedResources:    owned,
 		VerificationScope: state.NewVerificationScope(mode, target.BaseGroup, targetGroup, crdRecords),
@@ -437,7 +405,8 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 func cmdRender(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("render", flag.ContinueOnError)
 	id := fs.String("id", "", "Slice ID (DNS-1123 label, 1..20 chars)")
-	source := fs.String("source", "examples/app-operator", "Source operator directory")
+	source := fs.String("source", ".", "Source operator directory")
+	platformNS := fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)")
 	baseSource := fs.String("base-source", "", "Optional baseline operator directory for --mode=auto diff detection")
 	baseRef := fs.String("base-ref", "", "Optional git ref (e.g. origin/main) for --mode=auto diff detection")
 	modeFlag := fs.String("mode", "", "Slice mode: auto, group, or shard (defaults to apislice.yaml defaultMode, or group)")
@@ -524,6 +493,7 @@ func cmdRender(ctx context.Context, args []string) error {
 		APIProxyImage:             *proxyImage,
 		APIProxyPort:              validatedProxyPort,
 		APIProxyRewriteNamespaces: proxyRewritePtr,
+		PlatformNamespace:         *platformNS,
 	})
 	if err != nil {
 		return err
@@ -607,7 +577,8 @@ func cmdRender(ctx context.Context, args []string) error {
 func cmdDiff(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 	id := fs.String("id", "", "Slice ID (DNS-1123 label, 1..20 chars)")
-	source := fs.String("source", "examples/app-operator", "Source operator directory")
+	source := fs.String("source", ".", "Source operator directory")
+	platformNS := fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)")
 	baseSource := fs.String("base-source", "", "Optional baseline operator directory for --mode=auto diff detection")
 	baseRef := fs.String("base-ref", "", "Optional git ref (e.g. origin/main) for --mode=auto diff detection")
 	modeFlag := fs.String("mode", "", "Slice mode: auto, group, or shard (defaults to apislice.yaml defaultMode, or group)")
@@ -696,6 +667,7 @@ func cmdDiff(ctx context.Context, args []string) error {
 		APIProxyImage:             *proxyImage,
 		APIProxyPort:              validatedProxyPort,
 		APIProxyRewriteNamespaces: proxyRewritePtr,
+		PlatformNamespace:         *platformNS,
 	})
 	if err != nil {
 		return err
@@ -729,6 +701,7 @@ func cmdDiff(ctx context.Context, args []string) error {
 		ManifestCount:        len(prep.RenderedFiles),
 		EnforcePSARestricted: prep.Bundle.SystemNamespace != nil && prep.Bundle.SystemNamespace.Labels[config.LabelPSAEnforce] == "restricted",
 		NetworkPolicy:        prep.Bundle.NetworkPolicy != nil,
+		APIProxy:             prep.Record.APIProxy,
 		CRDs:                 prep.Record.CRDs,
 		Members:              prep.Record.Members,
 		GuardrailPassed:      true,
@@ -740,15 +713,20 @@ func cmdDiff(ctx context.Context, args []string) error {
 		fmt.Print(report.FormatDiffMarkdown(plan))
 		return nil
 	}
-	fmt.Printf("apislice diff %s: mode=%s group=%s tls=%s applySet=%s systemNS=%s tenantNS=%v substitutions=%d manifests=%d members=%d guardrails=PASS\n",
-		plan.PreviewID, plan.Mode, plan.TargetGroup, plan.TLSMode, plan.ApplySetID, plan.SystemNamespace, plan.TenantNamespaces, plan.Substitutions, plan.ManifestCount, len(plan.Members))
+	proxyState := "disabled"
+	if plan.APIProxy != nil && plan.APIProxy.Enabled {
+		proxyState = fmt.Sprintf("enabled(%s:%d,rewriteNS=%v)", plan.APIProxy.Image, plan.APIProxy.Port, plan.APIProxy.RewriteNamespaces)
+	}
+	fmt.Printf("apislice diff %s: mode=%s group=%s tls=%s apiProxy=%s applySet=%s systemNS=%s tenantNS=%v substitutions=%d manifests=%d members=%d guardrails=PASS\n",
+		plan.PreviewID, plan.Mode, plan.TargetGroup, plan.TLSMode, proxyState, plan.ApplySetID, plan.SystemNamespace, plan.TenantNamespaces, plan.Substitutions, plan.ManifestCount, len(plan.Members))
 	return nil
 }
 
 func cmdApply(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("apply", flag.ContinueOnError)
 	id := fs.String("id", "", "Slice ID (DNS-1123 label, 1..20 chars)")
-	source := fs.String("source", "examples/app-operator", "Source operator directory")
+	source := fs.String("source", ".", "Source operator directory")
+	platformNS := fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)")
 	baseSource := fs.String("base-source", "", "Optional baseline operator directory for --mode=auto diff detection")
 	baseRef := fs.String("base-ref", "", "Optional git ref (e.g. origin/main) for --mode=auto diff detection")
 	modeFlag := fs.String("mode", "", "Slice mode: auto, group, or shard (defaults to apislice.yaml defaultMode, or group)")
@@ -846,10 +824,12 @@ func cmdApply(ctx context.Context, args []string) error {
 		APIProxyImage:             *proxyImage,
 		APIProxyPort:              validatedProxyPort,
 		APIProxyRewriteNamespaces: proxyRewritePtr,
+		PlatformNamespace:         *platformNS,
 	})
 	if err != nil {
 		return err
 	}
+	defer withPlatformNamespace(*platformNS)()
 
 	if !*skipBuild {
 		fmt.Printf("building image %s from %s (mode=%s)...\n", *image, prep.BuildDir, prep.Mode)
@@ -882,6 +862,8 @@ func cmdApply(ctx context.Context, args []string) error {
 func cmdWait(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
 	id := fs.String("id", "", "Slice ID")
+	platformNS := fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)")
+	fromPreviewSlice := fs.Bool("from-previewslice", false, "Poll PreviewSlice CR status.phase instead of loading PreviewRecord ConfigMap")
 	timeout := fs.Duration("timeout", 120*time.Second, "Maximum wait duration")
 	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path")
 	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
@@ -892,17 +874,32 @@ func cmdWait(ctx context.Context, args []string) error {
 	if err := config.ValidatePreviewID(*id); err != nil {
 		return err
 	}
+	defer withPlatformNamespace(*platformNS)()
 
 	clients, err := kube.NewClients(*kubeconfig, *kubeContext)
 	if err != nil {
 		return err
 	}
-	rec, err := state.Load(ctx, clients.Kube, *id)
-	if err != nil {
-		return err
-	}
-	if err := kube.Wait(ctx, clients, rec, *timeout); err != nil {
-		return err
+	var rec *state.PreviewRecord
+	if *fromPreviewSlice {
+		rec, err = waitForPreviewSlice(ctx, clients, *id, *timeout)
+		if err != nil {
+			return err
+		}
+	} else {
+		rec, err = state.Load(ctx, clients.Kube, *id)
+		if err != nil {
+			if apierrors.IsForbidden(err) {
+				rec, err = waitForPreviewSlice(ctx, clients, *id, *timeout)
+				if err != nil {
+					return err
+				}
+			} else {
+				return err
+			}
+		} else if err := kube.Wait(ctx, clients, rec, *timeout); err != nil {
+			return err
+		}
 	}
 	if *jsonOut {
 		return printJSON(rec)
@@ -913,9 +910,48 @@ func cmdWait(ctx context.Context, args []string) error {
 	return nil
 }
 
+func waitForPreviewSlice(ctx context.Context, clients *kube.Clients, previewID string, timeout time.Duration) (*state.PreviewRecord, error) {
+	psGVR := schema.GroupVersionResource{
+		Group:    platformv1alpha1.GroupVersion.Group,
+		Version:  platformv1alpha1.GroupVersion.Version,
+		Resource: "previewslices",
+	}
+	deadline := time.Now().Add(timeout)
+	lastPhase := ""
+	lastMessage := ""
+	for {
+		obj, err := clients.Dynamic.Resource(psGVR).Namespace(config.PlatformNamespace).Get(ctx, previewID, metav1.GetOptions{})
+		if err == nil {
+			var ps platformv1alpha1.PreviewSlice
+			if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, &ps); convErr != nil {
+				return nil, fmt.Errorf("convert PreviewSlice %s/%s: %w", config.PlatformNamespace, previewID, convErr)
+			}
+			lastPhase = ps.Status.Phase
+			lastMessage = ps.Status.Message
+			if lastPhase == string(state.PhaseReady) {
+				return statusFromPreviewSlice(&ps).Record, nil
+			}
+			if lastPhase == string(state.PhaseFailed) {
+				return nil, fmt.Errorf("PreviewSlice %s/%s failed: %s", config.PlatformNamespace, previewID, lastMessage)
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("get PreviewSlice %s/%s: %w", config.PlatformNamespace, previewID, err)
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for PreviewSlice %s/%s Ready (last phase=%q message=%q)", config.PlatformNamespace, previewID, lastPhase, lastMessage)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
 func cmdDelete(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("delete", flag.ContinueOnError)
 	id := fs.String("id", "", "Slice ID")
+	platformNS := fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)")
 	timeout := fs.Duration("timeout", 90*time.Second, "Maximum wait duration for CR / runtime namespace / CRD / namespace teardown")
 	keepRecord := fs.Bool("keep-record", false, "Keep PreviewRecord / ApplySet parent ConfigMap after deletion")
 	direct := fs.Bool("direct", false, "Bypass PreviewSlice CR delegation and invoke direct teardown even in operator mode")
@@ -928,6 +964,7 @@ func cmdDelete(ctx context.Context, args []string) error {
 	if err := config.ValidatePreviewID(*id); err != nil {
 		return err
 	}
+	defer withPlatformNamespace(*platformNS)()
 
 	clients, err := kube.NewClients(*kubeconfig, *kubeContext)
 	if err != nil {
@@ -1010,10 +1047,14 @@ func statusFromPreviewSlice(ps *platformv1alpha1.PreviewSlice) report.StatusRepo
 	if ps.Spec.Mode == string(config.ModeShard) {
 		mode = config.ModeShard
 	}
+	targetGroup := ps.Status.TargetGroup
+	if targetGroup == "" {
+		targetGroup = ps.Spec.TargetGroup
+	}
 	crds := make([]state.CRDRecord, 0, len(ps.Spec.CRDs))
 	for _, c := range ps.Spec.CRDs {
 		crds = append(crds, state.CRDRecord{
-			Name:              config.PreviewCRDName(c.Plural, ps.Status.TargetGroup),
+			Name:              config.PreviewCRDName(c.Plural, targetGroup),
 			Kind:              c.Kind,
 			Plural:            c.Plural,
 			Versions:          append([]string(nil), c.Versions...),
@@ -1034,9 +1075,18 @@ func statusFromPreviewSlice(ps *platformv1alpha1.PreviewSlice) report.StatusRepo
 		}).Normalized()
 		certIssuer = &norm
 	}
-	targetGroup := ps.Status.TargetGroup
-	if targetGroup == "" {
-		targetGroup = ps.Spec.TargetGroup
+	var apiProxyRec *config.APIProxyConfig
+	if ps.Spec.APIProxy != nil && ps.Spec.APIProxy.Enabled && (mode == config.ModeShard || ps.Spec.APIProxy.RewriteNamespaces) {
+		port := ps.Spec.APIProxy.Port
+		if port <= 0 {
+			port = config.DefaultProxyPort
+		}
+		apiProxyRec = &config.APIProxyConfig{
+			Enabled:           true,
+			Image:             ps.Spec.APIProxy.Image,
+			Port:              port,
+			RewriteNamespaces: ps.Spec.APIProxy.RewriteNamespaces,
+		}
 	}
 	var stall *state.StallDiagnostics
 	if ps.Status.StallReason != "" {
@@ -1060,6 +1110,7 @@ func statusFromPreviewSlice(ps *platformv1alpha1.PreviewSlice) report.StatusRepo
 		TTL:               ps.Spec.TTL,
 		CertExpiresAt:     certExp,
 		CertIssuerRef:     certIssuer,
+		APIProxy:          apiProxyRec,
 		CRDs:              crds,
 		VerificationScope: state.NewVerificationScope(mode, ps.Spec.BaseGroup, targetGroup, crds),
 		StallDiagnostics:  stall,
@@ -1091,11 +1142,12 @@ func loadStatusFromPreviewSlice(ctx context.Context, clients *kube.Clients, prev
 func cmdStatus(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	id := fs.String("id", "", "Slice ID")
+	platformNS := fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)")
 	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path")
 	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
 	jsonOut := fs.Bool("json", false, "Emit status as JSON")
 	markdownOut := fs.Bool("markdown", false, "Emit status as Markdown with sticky marker")
-	showEvents := fs.Bool("events", false, "Include recent events.k8s.io/v1 Events for this slice from apislice-system")
+	showEvents := fs.Bool("events", false, "Include recent events.k8s.io/v1 Events for this slice from the platform namespace")
 	fromPreviewSlice := fs.Bool("from-previewslice", false, "Read status strictly from the PreviewSlice CR (no cluster-scoped RBAC required)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -1106,6 +1158,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 	if err := config.ValidatePreviewID(*id); err != nil {
 		return err
 	}
+	defer withPlatformNamespace(*platformNS)()
 
 	clients, err := kube.NewClients(*kubeconfig, *kubeContext)
 	if err != nil {
@@ -1118,6 +1171,15 @@ func cmdStatus(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		if *showEvents {
+			if evs, evErr := kube.RecentSliceEvents(ctx, clients, *id, 10); evErr == nil {
+				out.RecentEvents = evs
+			} else if apierrors.IsForbidden(evErr) {
+				fmt.Fprintf(os.Stderr, "warning: forbidden reading events in %s; omitting events\n", config.PlatformNamespace)
+			} else {
+				return evErr
+			}
+		}
 	} else {
 		rec, loadErr := state.Load(ctx, clients.Kube, *id)
 		if loadErr != nil {
@@ -1125,6 +1187,15 @@ func cmdStatus(ctx context.Context, args []string) error {
 				out, err = loadStatusFromPreviewSlice(ctx, clients, *id)
 				if err != nil {
 					return loadErr
+				}
+				if *showEvents {
+					if evs, evErr := kube.RecentSliceEvents(ctx, clients, *id, 10); evErr == nil {
+						out.RecentEvents = evs
+					} else if apierrors.IsForbidden(evErr) {
+						fmt.Fprintf(os.Stderr, "warning: forbidden reading events in %s; omitting events\n", config.PlatformNamespace)
+					} else {
+						return evErr
+					}
 				}
 			} else {
 				return loadErr
@@ -1135,6 +1206,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 				listOpts.LabelSelector = config.LabelPreviewID + "=" + rec.PreviewID
 			}
 			crCount := 0
+			crForbidden := false
 			countsByCRD := map[string]int{}
 			for _, crdRec := range rec.EffectiveCRDs() {
 				gvr := schema.GroupVersionResource{Group: rec.TargetGroup, Version: crdRec.StorageVersion, Resource: crdRec.Plural}
@@ -1142,6 +1214,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 					countsByCRD[crdRec.Plural] = len(list.Items)
 					crCount += len(list.Items)
 				} else if apierrors.IsForbidden(err) {
+					crForbidden = true
 					fmt.Fprintf(os.Stderr, "warning: forbidden listing %s; omitting count\n", crdRec.Plural)
 				} else if !apierrors.IsNotFound(err) {
 					return err
@@ -1149,12 +1222,27 @@ func cmdStatus(ctx context.Context, args []string) error {
 			}
 
 			var runtimeNSs []string
+			nsForbidden := false
 			if nsList, nsErr := kube.ManagedRuntimeNamespaces(ctx, clients, *id); nsErr == nil {
 				runtimeNSs = nsList
 			} else if apierrors.IsForbidden(nsErr) {
+				nsForbidden = true
 				fmt.Fprintf(os.Stderr, "warning: forbidden listing managed runtime namespaces; omitting\n")
 			} else {
 				return nsErr
+			}
+			if crForbidden || nsForbidden {
+				if psOut, psErr := loadStatusFromPreviewSlice(ctx, clients, *id); psErr == nil {
+					if crForbidden {
+						crCount = psOut.LiveCRCount
+					}
+					if nsForbidden {
+						runtimeNSs = psOut.ManagedRuntimeNamespaces
+					}
+					if rec.StallDiagnostics == nil && psOut.Record != nil {
+						rec.StallDiagnostics = psOut.Record.StallDiagnostics
+					}
+				}
 			}
 
 			depLabel := rec.OwnedResources.Deployment
@@ -1219,8 +1307,12 @@ func cmdStatus(ctx context.Context, args []string) error {
 	if rec.CertIssuerRef != nil {
 		tlsMode = fmt.Sprintf("cert-manager (%s)", rec.CertIssuerRef.String())
 	}
-	fmt.Printf("apislice: %s\nmode: %s\napplySetID: %s\nphase: %s\ngroup: %s\nsystemNS: %s\ntenantNS: %v\nmanagedRuntimeNS: %v\nimage: %s\ntlsMode: %s\nliveCRs: %d (%v)\n",
-		rec.PreviewID, rec.EffectiveMode(), rec.ApplySetID, rec.Phase, rec.TargetGroup, rec.SystemNamespace, rec.TenantNamespaces, runtimeNSs, rec.Image, tlsMode, crCount, countsByCRD)
+	proxyState := "disabled"
+	if rec.APIProxy != nil && rec.APIProxy.Enabled {
+		proxyState = fmt.Sprintf("enabled (image=%s port=%d rewriteNS=%v)", rec.APIProxy.Image, rec.APIProxy.Port, rec.APIProxy.RewriteNamespaces)
+	}
+	fmt.Printf("apislice: %s\nmode: %s\napplySetID: %s\nphase: %s\ngroup: %s\nsystemNS: %s\ntenantNS: %v\nmanagedRuntimeNS: %v\nimage: %s\ntlsMode: %s\napiProxy: %s\nliveCRs: %d (%v)\n",
+		rec.PreviewID, rec.EffectiveMode(), rec.ApplySetID, rec.Phase, rec.TargetGroup, rec.SystemNamespace, rec.TenantNamespaces, runtimeNSs, rec.Image, tlsMode, proxyState, crCount, countsByCRD)
 	printScope(rec.VerificationScope)
 	if rec.StallDiagnostics != nil {
 		fmt.Printf("stallDiagnostics: phase=%s reason=%s remainingCRs=%d remainingRuntimeNS=%v\n",
@@ -1237,6 +1329,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 
 func cmdList(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	platformNS := fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)")
 	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path")
 	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
 	jsonOut := fs.Bool("json", false, "Emit slice list as JSON")
@@ -1247,6 +1340,7 @@ func cmdList(ctx context.Context, args []string) error {
 	if *jsonOut && *markdownOut {
 		return fmt.Errorf("--json and --markdown are mutually exclusive")
 	}
+	defer withPlatformNamespace(*platformNS)()
 
 	clients, err := kube.NewClients(*kubeconfig, *kubeContext)
 	if err != nil {
@@ -1307,6 +1401,7 @@ func cmdList(ctx context.Context, args []string) error {
 
 func cmdGC(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	platformNS := fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)")
 	ttl := fs.Duration("ttl", 24*time.Hour, "Default TTL before reclaiming inactive slices")
 	stalledTTL := fs.Duration("stalled-ttl", 0, "Minimum age before retrying DeleteStalled slices (0 retries immediately)")
 	includeStalled := fs.Bool("include-stalled", true, "Retry teardown for DeleteStalled slices")
@@ -1325,6 +1420,7 @@ func cmdGC(ctx context.Context, args []string) error {
 	if *jsonOut && *markdownOut {
 		return fmt.Errorf("--json and --markdown are mutually exclusive")
 	}
+	defer withPlatformNamespace(*platformNS)()
 
 	clients, err := kube.NewClients(*kubeconfig, *kubeContext)
 	if err != nil {
@@ -1368,6 +1464,7 @@ func cmdGC(ctx context.Context, args []string) error {
 func cmdExtend(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("extend", flag.ContinueOnError)
 	id := fs.String("id", "", "Slice ID")
+	platformNS := fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)")
 	ttl := fs.Duration("ttl", 0, "New TTL duration measured from now (e.g. 12h, 48h)")
 	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path")
 	kubeContext := fs.String("context", "", "Explicit kubeconfig context")
@@ -1381,6 +1478,7 @@ func cmdExtend(ctx context.Context, args []string) error {
 	if *ttl <= 0 {
 		return fmt.Errorf("--ttl must be a positive duration (e.g. 12h)")
 	}
+	defer withPlatformNamespace(*platformNS)()
 
 	clients, err := kube.NewClients(*kubeconfig, *kubeContext)
 	if err != nil {
@@ -1404,6 +1502,8 @@ func cmdExtend(ctx context.Context, args []string) error {
 func cmdLogs(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
 	id := fs.String("id", "", "Slice ID")
+	platformNS := fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)")
+	container := fs.String("container", "manager", "Container name to stream logs from (manager, apislice-apiproxy, or all)")
 	tail := fs.Int64("tail", 100, "Number of recent log lines to show (0 for all)")
 	since := fs.Duration("since", 0, "Only return logs newer than a relative duration (e.g. 5m)")
 	previous := fs.Bool("previous", false, "Print logs for the previous terminated container")
@@ -1422,6 +1522,7 @@ func cmdLogs(ctx context.Context, args []string) error {
 	if *since < 0 {
 		return fmt.Errorf("--since must be >= 0 (got %s)", *since)
 	}
+	defer withPlatformNamespace(*platformNS)()
 
 	clients, err := kube.NewClients(*kubeconfig, *kubeContext)
 	if err != nil {
@@ -1429,6 +1530,7 @@ func cmdLogs(ctx context.Context, args []string) error {
 	}
 	return kube.StreamControllerLogs(ctx, clients, kube.LogsOptions{
 		PreviewID: *id,
+		Container: *container,
 		TailLines: *tail,
 		Since:     *since,
 		Previous:  *previous,
@@ -1438,7 +1540,8 @@ func cmdLogs(ctx context.Context, args []string) error {
 
 func cmdDoctor(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	source := fs.String("source", "examples/app-operator", "Source operator directory containing apislice.yaml")
+	source := fs.String("source", ".", "Source operator directory containing apislice.yaml")
+	platformNS := fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)")
 	controllerGen := fs.String("controller-gen", "", "Path to controller-gen binary")
 	certIssuerFlag := fs.String("cert-issuer", "", "Optional cert-manager ClusterIssuer to verify (e.g. ClusterIssuer/my-ca or my-ca)")
 	kubeconfig := fs.String("kubeconfig", "", "Explicit kubeconfig path (omit to run offline checks only)")
@@ -1455,6 +1558,8 @@ func cmdDoctor(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	effectivePlatformNS := config.ResolvePlatformNamespace(*platformNS)
+	defer withPlatformNamespace(effectivePlatformNS)()
 
 	var clients *kube.Clients
 	if strings.TrimSpace(*kubeconfig) != "" {
@@ -1467,6 +1572,7 @@ func cmdDoctor(ctx context.Context, args []string) error {
 	rep := doctor.Run(ctx, doctor.Options{
 		SourceDir:         *source,
 		ControllerGenPath: *controllerGen,
+		PlatformNamespace: effectivePlatformNS,
 		CertIssuer:        certIssuer,
 		Clients:           clients,
 	})

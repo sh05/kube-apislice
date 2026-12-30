@@ -35,7 +35,6 @@ func TestGCCronJobAndWorkflowManifests(t *testing.T) {
 	}
 	dec := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(rawCJ), 4096)
 	foundCronJob := false
-	foundSA := false
 	for {
 		var m map[string]any
 		err := dec.Decode(&m)
@@ -46,7 +45,7 @@ func TestGCCronJobAndWorkflowManifests(t *testing.T) {
 			t.Fatalf("decode gc-cronjob.yaml: %v", err)
 		}
 		if m["kind"] == "ServiceAccount" {
-			foundSA = true
+			t.Fatalf("gc-cronjob.yaml must not duplicate ServiceAccount (defined in deploy/base/serviceaccount.yaml)")
 		}
 		if m["kind"] == "CronJob" {
 			foundCronJob = true
@@ -66,10 +65,16 @@ func TestGCCronJobAndWorkflowManifests(t *testing.T) {
 				podSpec.Containers[0].SecurityContext.ReadOnlyRootFilesystem == nil || !*podSpec.Containers[0].SecurityContext.ReadOnlyRootFilesystem {
 				t.Fatalf("CronJob container must set readOnlyRootFilesystem=true")
 			}
+			if !strings.HasSuffix(podSpec.Containers[0].Image, ":v0.1.0") {
+				t.Fatalf("expected pinned :v0.1.0 image in gc-cronjob.yaml, got %q", podSpec.Containers[0].Image)
+			}
 		}
 	}
-	if !foundSA || !foundCronJob {
-		t.Fatalf("gc-cronjob.yaml missing expected objects: sa=%v cronjob=%v", foundSA, foundCronJob)
+	if !foundCronJob {
+		t.Fatalf("gc-cronjob.yaml missing CronJob")
+	}
+	if !strings.Contains(string(rawCJ), "APISLICE_NAMESPACE") {
+		t.Fatalf("gc-cronjob.yaml missing APISLICE_NAMESPACE env")
 	}
 
 	// Validate .github/workflows/apislice-preview.yaml parses cleanly and declares workflow_call.
@@ -135,7 +140,7 @@ func TestOperatorManifests(t *testing.T) {
 		t.Fatalf("read manager.yaml: %v", err)
 	}
 	mgrDec := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(rawMgr), 4096)
-	var foundMgrSA, foundMgrCR, foundMgrDep bool
+	var foundMgrCR, foundMgrDep bool
 	for {
 		var m map[string]any
 		err := mgrDec.Decode(&m)
@@ -147,7 +152,7 @@ func TestOperatorManifests(t *testing.T) {
 		}
 		switch m["kind"] {
 		case "ServiceAccount":
-			foundMgrSA = true
+			t.Fatalf("manager.yaml must not duplicate ServiceAccount (defined in deploy/base/serviceaccount.yaml)")
 		case "ClusterRole":
 			foundMgrCR = true
 		case "Deployment":
@@ -168,13 +173,18 @@ func TestOperatorManifests(t *testing.T) {
 				ps.Containers[0].SecurityContext.ReadOnlyRootFilesystem == nil || !*ps.Containers[0].SecurityContext.ReadOnlyRootFilesystem {
 				t.Fatalf("operator container must set readOnlyRootFilesystem=true")
 			}
+			if !strings.HasSuffix(ps.Containers[0].Image, ":v0.1.0") {
+				t.Fatalf("expected pinned :v0.1.0 image in manager.yaml, got %q", ps.Containers[0].Image)
+			}
 		}
 	}
-	if !foundMgrSA || !foundMgrCR || !foundMgrDep {
-		t.Fatalf("manager.yaml missing expected objects: sa=%v cr=%v dep=%v", foundMgrSA, foundMgrCR, foundMgrDep)
+	if !foundMgrCR || !foundMgrDep {
+		t.Fatalf("manager.yaml missing expected objects: cr=%v dep=%v", foundMgrCR, foundMgrDep)
 	}
-	if !strings.Contains(string(rawMgr), `"events.k8s.io"`) || !strings.Contains(string(rawMgr), `"networking.k8s.io"`) {
-		t.Fatalf("manager.yaml ClusterRole must grant events.k8s.io and networking.k8s.io access")
+	for _, want := range []string{`"events.k8s.io"`, `"networking.k8s.io"`, "APISLICE_NAMESPACE", "--proxy-image=ghcr.io/sh05/kube-apislice:v0.1.0", "--max-concurrent-reconciles=4", "--namespace=apislice-system"} {
+		if !strings.Contains(string(rawMgr), want) {
+			t.Fatalf("manager.yaml missing %s", want)
+		}
 	}
 
 	// Validate deploy/operator/ci-submitter-rbac.yaml is strictly namespace-scoped to previewslices & configmaps.
@@ -458,8 +468,8 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		t.Fatalf("apislice.schema.json missing expected $schema or core properties")
 	}
 
-	// Validate deploy/{operator,platform,staging} Kustomize bundles render cleanly.
-	for _, dir := range []string{"operator", "platform", "staging"} {
+	// Validate deploy (combined), deploy/{base,operator,platform,staging} Kustomize bundles render cleanly.
+	for _, dir := range []string{"", "base", "operator", "platform", "staging"} {
 		full := filepath.Join(repoRoot, "deploy", dir)
 		out, err := manifest.BuildKustomize(context.Background(), full)
 		if err != nil || len(bytes.TrimSpace(out)) == 0 {
@@ -498,6 +508,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			"--set", "operator.maxActiveSlices=5",
 			"--set", "operator.maxConcurrentReconciles=6",
 			"--set", "operator.allowedExtraResources[0]=batch:jobs",
+			"--set", "operator.allowedProxyImages[0]=ghcr.io/my-org/",
 			"--set-string", "operator.podAnnotations.example\\.io/scrape=true",
 			"--set", "operator.extraEnv[0].name=LOG_LEVEL",
 			"--set", "operator.extraEnv[0].value=debug",
@@ -519,7 +530,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			t.Fatalf("helm template failed: err=%v\n%s", err, string(out))
 		}
 		tmplStr := string(out)
-		for _, want := range []string{"ghcr-creds", "LOG_LEVEL", "nodeSelector:", "tolerations:", "affinity:", "example.io/scrape", "APISLICE_NAMESPACE", "apislice-state-guard", "--max-concurrent-reconciles=6", "--allowed-extra-resources=batch:jobs", "--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`, "< 14400", `"*/*"`, `"statefulsets"`, `"certificates"`} {
+		for _, want := range []string{"ghcr-creds", "LOG_LEVEL", "nodeSelector:", "tolerations:", "affinity:", "example.io/scrape", "APISLICE_NAMESPACE", "apislice-state-guard", "--max-concurrent-reconciles=6", "--allowed-extra-resources=batch:jobs", "--allowed-proxy-images=ghcr.io/my-org/", "--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`, "< 14400", `"*/*"`, `"statefulsets"`, `"certificates"`} {
 			if !strings.Contains(tmplStr, want) {
 				t.Fatalf("helm template missing %q", want)
 			}
@@ -536,6 +547,16 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		if !strings.Contains(nsStr, "namespace: custom-apislice") || strings.Contains(nsStr, "namespace: apislice-system") {
 			t.Fatalf("expected Release.Namespace custom-apislice honored across chart templates")
 		}
+		if strings.Count(nsStr, `value: "custom-apislice"`) < 2 {
+			t.Fatalf("expected APISLICE_NAMESPACE env set to \"custom-apislice\" on both operator and gcCronJob")
+		}
+		pdbCmd := exec.CommandContext(context.Background(), helmBin, "template", "kube-apislice", chartDir,
+			"--set", "operator.podDisruptionBudget.enabled=true",
+			"--set", "operator.podDisruptionBudget.maxUnavailable=1")
+		pdbOut, pdbErr := pdbCmd.CombinedOutput()
+		if pdbErr != nil || !strings.Contains(string(pdbOut), "maxUnavailable: 1") {
+			t.Fatalf("expected maxUnavailable: 1 in PDB template: err=%v\n%s", pdbErr, string(pdbOut))
+		}
 
 		// Verify values.schema.json rejects unknown fields.
 		badCmd := exec.CommandContext(context.Background(), helmBin, "template", "kube-apislice", chartDir,
@@ -545,20 +566,30 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		}
 	}
 
-	// Validate release.yaml packages & pushes Helm chart to GHCR OCI and builds .tar.gz archives.
-	for _, needle := range []string{"helm package", "helm push", "oci://ghcr.io/", ".tar.gz"} {
+	// Validate release.yaml packages & pushes Helm chart, checks prereleases, and builds .tar.gz archives.
+	for _, needle := range []string{"helm package", "helm push", "oci://ghcr.io/", ".tar.gz", "is_prerelease", "prerelease:"} {
 		if !strings.Contains(releaseStr, needle) {
 			t.Fatalf("release.yaml missing %q", needle)
 		}
 	}
 
-	// Validate deploy/staging/platform-namespace.yaml defines all 5 platform VAPs including apislice-state-guard.
+	// Validate deploy/base/vaps.yaml is the single canonical source for all 5 platform VAPs.
+	baseVAPRaw, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "base", "vaps.yaml"))
+	if err != nil {
+		t.Fatalf("read deploy/base/vaps.yaml: %v", err)
+	}
+	baseVAPStr := string(baseVAPRaw)
+	for _, vap := range []string{"apislice-routing-label-guard", "apislice-namespace-fencing", "apislice-workload-fencing", "apislice-platform-gc-guard", "apislice-state-guard"} {
+		if !strings.Contains(baseVAPStr, vap) {
+			t.Fatalf("deploy/base/vaps.yaml missing VAP %q", vap)
+		}
+	}
 	platRaw, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "staging", "platform-namespace.yaml"))
 	if err != nil {
 		t.Fatalf("read platform-namespace.yaml: %v", err)
 	}
-	if !strings.Contains(string(platRaw), "apislice-state-guard") {
-		t.Fatalf("platform-namespace.yaml missing apislice-state-guard VAP")
+	if strings.Contains(string(platRaw), "kind: ValidatingAdmissionPolicy") {
+		t.Fatalf("deploy/staging/platform-namespace.yaml must not duplicate VAP definitions from deploy/base/vaps.yaml")
 	}
 
 	// Validate docs/threat-model.md covers key security boundaries and non-goals.
@@ -612,7 +643,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 		t.Fatalf("read apislice-preview.yaml: %v", err)
 	}
 	previewStr := string(previewRaw)
-	for _, needle := range []string{"use-operator", "cert-issuer", "apislice-version", "enforce-psa-restricted", "network-policy", "include-events", "push-image", "--from-previewslice"} {
+	for _, needle := range []string{"use-operator", "cert-issuer", "apislice-version", "enforce-psa-restricted", "network-policy", "include-events", "push-image", "--from-previewslice", "platform-namespace", "api-proxy", "proxy-image", "proxy-port", "proxy-rewrite-namespaces", "--ignore-not-found=true"} {
 		if !strings.Contains(previewStr, needle) {
 			t.Fatalf("apislice-preview.yaml missing %q", needle)
 		}

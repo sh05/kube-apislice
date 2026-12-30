@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/sh05/kube-apislice/internal/config"
 	"github.com/sh05/kube-apislice/internal/state"
@@ -219,6 +220,72 @@ func RunGC(ctx context.Context, clients *Clients, opts GCOptions) (*GCReport, er
 		report.Items = append(report.Items, item)
 	}
 
+	// Also reclaim expired Failed/Pending PreviewSlice CRs that never produced a PreviewRecord ConfigMap.
+	if clients.Dynamic != nil {
+		seenIDs := make(map[string]bool, len(records))
+		for _, rec := range records {
+			seenIDs[rec.PreviewID] = true
+		}
+		if psList, listErr := clients.Dynamic.Resource(previewSliceGVR).Namespace(config.PlatformNamespace).List(ctx, metav1.ListOptions{}); listErr == nil {
+			for _, psObj := range psList.Items {
+				name := psObj.GetName()
+				if seenIDs[name] || psObj.GetDeletionTimestamp() != nil {
+					continue
+				}
+				phase, _, _ := unstructured.NestedString(psObj.Object, "status", "phase")
+				if phase != "Failed" && phase != "Pending" {
+					continue
+				}
+				refTime := psObj.GetCreationTimestamp().UTC()
+				if extStr, ok, _ := unstructured.NestedString(psObj.Object, "spec", "extendedAt"); ok && extStr != "" {
+					if extTime, perr := time.Parse(time.RFC3339, extStr); perr == nil && extTime.After(refTime) {
+						refTime = extTime.UTC()
+					}
+				}
+				age := now.Sub(refTime)
+				if age < 0 {
+					age = 0
+				}
+				effectiveTTL := opts.TTL
+				if ttlStr, _, _ := unstructured.NestedString(psObj.Object, "spec", "ttl"); ttlStr != "" {
+					if parsed, perr := time.ParseDuration(ttlStr); perr == nil && parsed > 0 {
+						effectiveTTL = parsed
+					}
+				}
+				modeStr, _, _ := unstructured.NestedString(psObj.Object, "spec", "mode")
+				report.Total++
+				item := GCItem{
+					PreviewID:    name,
+					Mode:         config.SliceMode(modeStr),
+					Phase:        state.Phase(phase),
+					UpdatedAt:    refTime,
+					Age:          age.Truncate(time.Second).String(),
+					EffectiveTTL: effectiveTTL.String(),
+				}
+				if age < effectiveTTL {
+					item.Action = GCActionSkipped
+					item.Reason = fmt.Sprintf("active orphan PreviewSlice (phase=%s age=%s < ttl=%s)", phase, item.Age, effectiveTTL)
+					report.SkippedCount++
+				} else {
+					report.Candidates++
+					item.Reason = fmt.Sprintf("expired orphan PreviewSlice (phase=%s age=%s >= ttl=%s)", phase, item.Age, effectiveTTL)
+					if opts.DryRun {
+						item.Action = GCActionWouldDelete
+					} else if delErr := clients.Dynamic.Resource(previewSliceGVR).Namespace(config.PlatformNamespace).Delete(ctx, name, metav1.DeleteOptions{}); delErr == nil || apierrors.IsNotFound(delErr) {
+						item.Action = GCActionDelegated
+						item.Reason += " (deleted orphan PreviewSlice CR)"
+						report.DelegatedCount++
+					} else {
+						item.Action = GCActionFailed
+						item.Error = delErr.Error()
+						report.FailedCount++
+					}
+				}
+				report.Items = append(report.Items, item)
+			}
+		}
+	}
+
 	if opts.MetricsFile != "" {
 		if err := WriteMetricsFile(opts.MetricsFile, report); err != nil {
 			return report, fmt.Errorf("write GC metrics file %s: %w", opts.MetricsFile, err)
@@ -279,6 +346,10 @@ func WriteMetricsFile(path string, rep *GCReport) error {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}

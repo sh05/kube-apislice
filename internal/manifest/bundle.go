@@ -29,6 +29,7 @@ import (
 	"github.com/sh05/kube-apislice/internal/applyset"
 	"github.com/sh05/kube-apislice/internal/certs"
 	"github.com/sh05/kube-apislice/internal/config"
+	"github.com/sh05/kube-apislice/internal/state"
 )
 
 // Bundle holds all Kubernetes objects synthesized by apislice for a single slice (or main).
@@ -78,6 +79,48 @@ type BuildOptions struct {
 	APIProxyImage             string
 	APIProxyPort              int32
 	APIProxyRewriteNamespaces bool
+	PlatformNamespace         string
+}
+
+// OwnedResourcesFromBundle derives the canonical state.OwnedResources struct from an assembled Bundle.
+func OwnedResourcesFromBundle(bundle *Bundle, op config.OperatorConfig, certIssuer *config.CertIssuerRef) state.OwnedResources {
+	if bundle == nil {
+		return state.OwnedResources{}
+	}
+	var crdNames []string
+	for _, c := range bundle.CRDs {
+		if c != nil {
+			crdNames = append(crdNames, c.Name)
+		}
+	}
+	owned := state.NewOwnedResourcesWithOperator(
+		bundle.PreviewID,
+		bundle.Mode,
+		op,
+		crdNames,
+		bundle.ValidatingWebhook != nil,
+		bundle.MutatingWebhook != nil,
+		bundle.TenantNSNames,
+	)
+	if bundle.Service == nil {
+		owned.Service = ""
+	}
+	if bundle.Secret == nil && bundle.Certificate == nil {
+		owned.TLSSecret = ""
+		owned.TLSCertificate = ""
+	} else if certIssuer != nil {
+		owned.TLSCertificate = owned.TLSSecret
+	}
+	if bundle.NetworkPolicy != nil {
+		owned.NetworkPolicy = config.SystemNetworkPolicyName
+	}
+	if bundle.ProxyTLSSecret != nil {
+		owned.ProxyTLSSecret = bundle.ProxyTLSSecret.Name
+	}
+	if bundle.ProxyCAConfigMap != nil {
+		owned.ProxyCAConfigMap = bundle.ProxyCAConfigMap.Name
+	}
+	return owned
 }
 
 type loadedArtifacts struct {
@@ -156,7 +199,7 @@ func BuildBundleFromManifestDocs(opts BuildOptions, docs map[string][]byte) (*Bu
 		combined.Write(data)
 		combined.WriteByte('\n')
 	}
-	art, err := decodeArtifactsYAML(combined.Bytes(), "BundleConfigMap")
+	art, err := decodeArtifactsYAML(combined.Bytes(), "BundleConfigMap", true)
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +243,8 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 	prefix := config.NamespacePrefix(opts.PreviewID)
 	systemNSName := config.SystemNamespace(opts.PreviewID)
 	recordName := config.PreviewRecordName(opts.PreviewID)
-	applySetID := applyset.ComputeID(recordName, config.PlatformNamespace, "ConfigMap", "")
+	platNS := config.ResolvePlatformNamespace(opts.PlatformNamespace)
+	applySetID := applyset.ComputeID(recordName, platNS, "ConfigMap", "")
 	memberLabels := applyset.MemberLabels(applySetID, opts.PreviewID)
 	memberLabels[config.LabelShardMode] = string(mode)
 
@@ -822,9 +866,14 @@ func (b *Bundle) RenderYAMLFiles() (map[string][]byte, error) {
 func loadArtifacts(ctx context.Context, rootDir string, target *config.TargetConfig) (*loadedArtifacts, error) {
 	if overlay := target.KustomizeOverlay(); overlay != "" {
 		overlayDir := filepath.Join(rootDir, overlay)
-		if _, err := os.Stat(overlayDir); err == nil {
-			return loadArtifactsFromKustomize(ctx, overlayDir)
+		info, err := os.Stat(overlayDir)
+		if err != nil {
+			return nil, fmt.Errorf("configured kustomize overlay %q not accessible: %w", overlay, err)
 		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("configured kustomize overlay %q is not a directory", overlay)
+		}
+		return loadArtifactsFromKustomize(ctx, overlayDir)
 	}
 	return loadArtifactsFromFiles(rootDir, target)
 }
@@ -834,10 +883,10 @@ func loadArtifactsFromKustomize(ctx context.Context, overlayDir string) (*loaded
 	if err != nil {
 		return nil, err
 	}
-	return decodeArtifactsYAML(raw, overlayDir)
+	return decodeArtifactsYAML(raw, overlayDir, false)
 }
 
-func decodeArtifactsYAML(raw []byte, source string) (*loadedArtifacts, error) {
+func decodeArtifactsYAML(raw []byte, source string, strictBundle bool) (*loadedArtifacts, error) {
 	art := &loadedArtifacts{}
 	dec := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
 	for {
@@ -914,13 +963,19 @@ func decodeArtifactsYAML(raw []byte, source string) (*loadedArtifacts, error) {
 				art.MutatingWebhook.Webhooks = append(art.MutatingWebhook.Webhooks, mwc.Webhooks...)
 			}
 		default:
+			if !strictBundle {
+				switch u.GetKind() {
+				case "Namespace", "ClusterRoleBinding", "Role", "RoleBinding", "ConfigMap", "ServiceMonitor", "PodDisruptionBudget", "NetworkPolicy", "Secret":
+					continue
+				}
+			}
 			return nil, fmt.Errorf("unsupported resource kind %q (%s) in %s", u.GetKind(), u.GetName(), source)
 		}
 	}
 	sort.Slice(art.CRDs, func(i, j int) bool {
 		return art.CRDs[i].Name < art.CRDs[j].Name
 	})
-	if art.ClusterRole == nil {
+	if art.ClusterRole == nil && !strings.HasSuffix(source, "manager.yaml") {
 		return nil, fmt.Errorf("%s did not produce a ClusterRole", source)
 	}
 	return art, nil
@@ -998,6 +1053,24 @@ func loadArtifactsFromFiles(rootDir string, target *config.TargetConfig) (*loade
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read webhook manifest %s: %w", whPath, err)
+	}
+	mgrPath := filepath.Join(rootDir, "config", "manager", "manager.yaml")
+	if raw, err := os.ReadFile(mgrPath); err == nil {
+		mgrArt, parseErr := decodeArtifactsYAML(raw, mgrPath, false)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if art.Deployment == nil && mgrArt.Deployment != nil {
+			art.Deployment = mgrArt.Deployment
+		}
+		if art.ServiceAccount == nil && mgrArt.ServiceAccount != nil {
+			art.ServiceAccount = mgrArt.ServiceAccount
+		}
+		if art.Service == nil && mgrArt.Service != nil {
+			art.Service = mgrArt.Service
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read manager manifest %s: %w", mgrPath, err)
 	}
 	return art, nil
 }
@@ -1446,7 +1519,14 @@ func normalizeOperatorDeployment(
 
 	var c corev1.Container
 	if len(dep.Spec.Template.Spec.Containers) > 0 {
-		c = dep.Spec.Template.Spec.Containers[0]
+		selectedIdx := 0
+		for i, cand := range dep.Spec.Template.Spec.Containers {
+			if cand.Name == "manager" {
+				selectedIdx = i
+				break
+			}
+		}
+		c = dep.Spec.Template.Spec.Containers[selectedIdx]
 	}
 	c.Name = "manager"
 	c.Image = image

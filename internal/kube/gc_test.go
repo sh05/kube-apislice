@@ -134,6 +134,7 @@ func TestRunGCDryRunExecuteAndIsolation(t *testing.T) {
 	apiExtClient := apiextfake.NewSimpleClientset()
 	scheme := runtime.NewScheme()
 	listKinds := map[schema.GroupVersionResource]string{
+		previewSliceGVR: "PreviewSliceList",
 		{Group: "workloads.example.io", Version: "v1alpha1", Resource: "appworkloads"}:            "AppWorkloadList",
 		{Group: "pr-old.workloads.example.io", Version: "v1alpha1", Resource: "appworkloads"}:     "AppWorkloadList",
 		{Group: "pr-fresh.workloads.example.io", Version: "v1alpha1", Resource: "appworkloads"}:   "AppWorkloadList",
@@ -361,5 +362,56 @@ func TestRunGCDelegatesPreviewSliceToOperator(t *testing.T) {
 	}
 	if !strings.Contains(string(metricsRaw), "apislice_gc_delegated_total 1") {
 		t.Fatalf("metrics file missing apislice_gc_delegated_total 1:\n%s", string(metricsRaw))
+	}
+}
+
+func TestRunGCReclaimsOrphanFailedPreviewSliceAndSetsMetricsMode(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	kubeClient := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: config.PlatformNamespace}})
+	apiExtClient := apiextfake.NewSimpleClientset()
+	listKinds := map[schema.GroupVersionResource]string{
+		previewSliceGVR: "PreviewSliceList",
+	}
+	orphan := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "platform.apislice.sh05.dev/v1alpha1",
+			"kind":       "PreviewSlice",
+			"metadata": map[string]any{
+				"name":              "pr-orphan",
+				"namespace":         config.PlatformNamespace,
+				"creationTimestamp": now.Add(-3 * time.Hour).UTC().Format(time.RFC3339),
+			},
+			"spec": map[string]any{
+				"previewID": "pr-orphan",
+				"mode":      "shard",
+				"ttl":       "1h",
+			},
+			"status": map[string]any{
+				"phase": "Failed",
+			},
+		},
+	}
+	dynClient := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, orphan)
+	metricsPath := filepath.Join(t.TempDir(), "orphan.prom")
+	rep, err := RunGC(t.Context(), &Clients{Kube: kubeClient, APIExt: apiExtClient, Dynamic: dynClient}, GCOptions{
+		TTL:         1 * time.Hour,
+		MetricsFile: metricsPath,
+		Now:         now,
+	})
+	if err != nil {
+		t.Fatalf("RunGC orphan failed: %v", err)
+	}
+	if rep.DelegatedCount != 1 || rep.FailedCount != 0 {
+		t.Fatalf("expected orphan Failed PreviewSlice delegated/deleted, got %+v", rep)
+	}
+	if _, err := dynClient.Resource(previewSliceGVR).Namespace(config.PlatformNamespace).Get(t.Context(), "pr-orphan", metav1.GetOptions{}); err == nil {
+		t.Fatal("expected orphan PreviewSlice deleted")
+	}
+	fi, err := os.Stat(metricsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o644 {
+		t.Fatalf("expected metrics file mode 0644, got %o", fi.Mode().Perm())
 	}
 }

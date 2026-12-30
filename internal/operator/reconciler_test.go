@@ -166,10 +166,12 @@ func TestReconcileValidShardToReady(t *testing.T) {
 	kc, kubeCS, _ := newFakeKubeClients("pr-op-ok")
 
 	r := &PreviewSliceReconciler{
-		Client:        cl,
-		Scheme:        scheme,
-		KubeClients:   kc,
-		DeleteTimeout: 200 * time.Millisecond,
+		Client:             cl,
+		Scheme:             scheme,
+		KubeClients:        kc,
+		DefaultProxyImage:  "example.local/apislice:e2e",
+		AllowedProxyImages: []string{"example.local/apislice:"},
+		DeleteTimeout:      200 * time.Millisecond,
 	}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-op-ok"}}
 
@@ -496,10 +498,12 @@ func TestReconcileCertManagerMode(t *testing.T) {
 	kc, kubeCS, dynClient := newFakeKubeClients("pr-cm-op")
 
 	r := &PreviewSliceReconciler{
-		Client:        cl,
-		Scheme:        scheme,
-		KubeClients:   kc,
-		DeleteTimeout: 200 * time.Millisecond,
+		Client:             cl,
+		Scheme:             scheme,
+		KubeClients:        kc,
+		DefaultProxyImage:  "example.local/apislice:e2e",
+		AllowedProxyImages: []string{"example.local/apislice:"},
+		DeleteTimeout:      200 * time.Millisecond,
 	}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-cm-op"}}
 
@@ -957,10 +961,12 @@ func TestReconcilePSARestrictedAndNetworkPolicy(t *testing.T) {
 	kc, kubeCS, _ := newFakeKubeClients("pr-hard")
 
 	r := &PreviewSliceReconciler{
-		Client:        cl,
-		Scheme:        scheme,
-		KubeClients:   kc,
-		DeleteTimeout: 200 * time.Millisecond,
+		Client:             cl,
+		Scheme:             scheme,
+		KubeClients:        kc,
+		DefaultProxyImage:  "example.local/apislice:e2e",
+		AllowedProxyImages: []string{"example.local/apislice:"},
+		DeleteTimeout:      200 * time.Millisecond,
 	}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-hard"}}
 
@@ -1102,10 +1108,12 @@ func TestReconcileShardAPIProxyLifecycle(t *testing.T) {
 		Build()
 	kc, kubeCS, _ := newFakeKubeClients("pr-px-op")
 	r := &PreviewSliceReconciler{
-		Client:        cl,
-		Scheme:        scheme,
-		KubeClients:   kc,
-		DeleteTimeout: 200 * time.Millisecond,
+		Client:             cl,
+		Scheme:             scheme,
+		KubeClients:        kc,
+		DefaultProxyImage:  "example.local/apislice:e2e",
+		AllowedProxyImages: []string{"example.local/apislice:"},
+		DeleteTimeout:      200 * time.Millisecond,
 	}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-px-op"}}
 
@@ -1263,5 +1271,60 @@ func TestReconcileP0CrossSliceConfigMapProtectionAndRotation(t *testing.T) {
 	}
 	if admittedCount != 1 {
 		t.Fatalf("expected strictly 1 admitted slice under MaxActiveSlices=1, got %d", admittedCount)
+	}
+}
+
+func TestReconcileRejectsUnapprovedProxyImageAndTargetGroupMismatch(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+
+	// 1) spec.targetGroup mismatch fails cleanly.
+	cmMis, psMis := newTestSubmission(t, "pr-mis")
+	psMis.Spec.TargetGroup = "wrong.group.example.io"
+	psMis.Finalizers = []string{FinalizerName}
+	clMis := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).WithObjects(cmMis, psMis).Build()
+	kcMis, _, _ := newFakeKubeClients("pr-mis")
+	rMis := &PreviewSliceReconciler{Client: clMis, Scheme: scheme, KubeClients: kcMis}
+	reqMis := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-mis"}}
+	if _, err := rMis.Reconcile(ctx, reqMis); err != nil {
+		t.Fatal(err)
+	}
+	var gotMis platformv1alpha1.PreviewSlice
+	if err := clMis.Get(ctx, reqMis.NamespacedName, &gotMis); err != nil {
+		t.Fatal(err)
+	}
+	if gotMis.Status.Phase != PhaseFailed || !strings.Contains(gotMis.Status.Message, "targetGroup") {
+		t.Fatalf("expected targetGroup mismatch failure, got phase=%q msg=%q", gotMis.Status.Phase, gotMis.Status.Message)
+	}
+
+	// 2) Unapproved CI spec.apiProxy.image is rejected by guardrail.
+	cmImg, psImg := newTestSubmission(t, "pr-badimg")
+	psImg.Finalizers = []string{FinalizerName}
+	psImg.Spec.Mode = "shard"
+	psImg.Spec.TargetGroup = psImg.Spec.BaseGroup
+	psImg.Spec.APIProxy = &platformv1alpha1.PreviewSliceAPIProxy{
+		Enabled: true,
+		Image:   "untrusted.example.com/evil-proxy:latest",
+		Port:    16443,
+	}
+	clImg := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).WithObjects(cmImg, psImg).Build()
+	kcImg, _, _ := newFakeKubeClients("pr-badimg")
+	rImg := &PreviewSliceReconciler{
+		Client:             clImg,
+		Scheme:             scheme,
+		KubeClients:        kcImg,
+		DefaultProxyImage:  "ghcr.io/sh05/kube-apislice:v0.1.0",
+		AllowedProxyImages: []string{"ghcr.io/approved/"},
+	}
+	reqImg := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-badimg"}}
+	if _, err := rImg.Reconcile(ctx, reqImg); err != nil {
+		t.Fatal(err)
+	}
+	var gotImg platformv1alpha1.PreviewSlice
+	if err := clImg.Get(ctx, reqImg.NamespacedName, &gotImg); err != nil {
+		t.Fatal(err)
+	}
+	if gotImg.Status.Phase != PhaseFailed || !strings.Contains(gotImg.Status.Message, "--allowed-proxy-images") {
+		t.Fatalf("expected unapproved proxy image rejection, got phase=%q msg=%q", gotImg.Status.Phase, gotImg.Status.Message)
 	}
 }

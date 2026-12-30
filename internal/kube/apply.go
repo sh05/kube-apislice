@@ -449,9 +449,23 @@ func ensureNamespace(ctx context.Context, c *Clients, desired *corev1.Namespace)
 	if err != nil {
 		return err
 	}
+	// Refuse to adopt a pre-existing namespace carrying a different (or missing) preview-id label.
+	if wantID := desired.Labels[config.LabelPreviewID]; wantID != "" {
+		if gotID := existing.Labels[config.LabelPreviewID]; gotID != wantID {
+			return fmt.Errorf("refusing to adopt existing Namespace %q: label %s=%q does not match expected %q", desired.Name, config.LabelPreviewID, gotID, wantID)
+		}
+	}
 	updated := existing.DeepCopy()
 	if updated.Labels == nil {
 		updated.Labels = map[string]string{}
+	}
+	// Remove stale platform-managed PSA labels if disabled on desired.
+	if desired.Labels[config.LabelPreviewID] != "" {
+		for _, k := range []string{config.LabelPSAEnforce, config.LabelPSAEnforceVersion, config.LabelPSAWarn, config.LabelPSAAudit} {
+			if _, keep := desired.Labels[k]; !keep {
+				delete(updated.Labels, k)
+			}
+		}
 	}
 	for k, v := range desired.Labels {
 		updated.Labels[k] = v

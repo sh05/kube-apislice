@@ -16,6 +16,7 @@ operator:
   maxActiveSlices: 0
   maxConcurrentReconciles: 4
   allowedExtraResources: []
+  allowedProxyImages: []
   proxyImage: ""
   podAnnotations: {}
   extraEnv: []
@@ -36,9 +37,12 @@ operator:
   prometheusRule:
     enabled: false
     labels: {}
+  # Set replicas >= 2 when enabling PodDisruptionBudget with minAvailable: 1,
+  # or configure maxUnavailable instead to avoid blocking single-replica node drains.
   podDisruptionBudget:
     enabled: false
     minAvailable: 1
+    maxUnavailable: null
   networkPolicy:
     enabled: false
   resources:

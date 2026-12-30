@@ -131,7 +131,7 @@ spec:
               imagePullPolicy: {{ .Values.gcCronJob.image.pullPolicy }}
               env:
                 - name: APISLICE_NAMESPACE
-                  value: {{ .Values.namespace | quote }}
+                  value: {{ include "kube-apislice.namespace" . | quote }}
                 {{- with .Values.gcCronJob.extraEnv }}
                 {{- toYaml . | nindent 16 }}
                 {{- end }}
