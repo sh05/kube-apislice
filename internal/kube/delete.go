@@ -509,172 +509,83 @@ func verifyOwnedLabels(kind, name string, labels map[string]string, previewID, a
 	return nil
 }
 
-func deleteOwnedWebhook(ctx context.Context, c *Clients, name, previewID, applySetID string) error {
-	obj, err := c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, name, metav1.GetOptions{})
+func deleteOwnedObject[T metav1.Object](
+	ctx context.Context,
+	kind, name, displayName, previewID, applySetID string,
+	get func(context.Context, string, metav1.GetOptions) (T, error),
+	del func(context.Context, string, metav1.DeleteOptions) error,
+) error {
+	obj, err := get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err := verifyOwnedLabels("ValidatingWebhookConfiguration", name, obj.Labels, previewID, applySetID); err != nil {
+	if err := verifyOwnedLabels(kind, displayName, obj.GetLabels(), previewID, applySetID); err != nil {
 		return err
 	}
-	return ignoreNotFound(c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Delete(ctx, name, metav1.DeleteOptions{}))
+	return ignoreNotFound(del(ctx, name, metav1.DeleteOptions{}))
+}
+
+func deleteOwnedWebhook(ctx context.Context, c *Clients, name, previewID, applySetID string) error {
+	api := c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations()
+	return deleteOwnedObject(ctx, "ValidatingWebhookConfiguration", name, name, previewID, applySetID, api.Get, api.Delete)
 }
 
 func deleteOwnedMutatingWebhook(ctx context.Context, c *Clients, name, previewID, applySetID string) error {
-	obj, err := c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := verifyOwnedLabels("MutatingWebhookConfiguration", name, obj.Labels, previewID, applySetID); err != nil {
-		return err
-	}
-	return ignoreNotFound(c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(ctx, name, metav1.DeleteOptions{}))
+	api := c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations()
+	return deleteOwnedObject(ctx, "MutatingWebhookConfiguration", name, name, previewID, applySetID, api.Get, api.Delete)
 }
 
 func deleteOwnedClusterRoleBinding(ctx context.Context, c *Clients, name, previewID, applySetID string) error {
-	obj, err := c.Kube.RbacV1().ClusterRoleBindings().Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := verifyOwnedLabels("ClusterRoleBinding", name, obj.Labels, previewID, applySetID); err != nil {
-		return err
-	}
-	return ignoreNotFound(c.Kube.RbacV1().ClusterRoleBindings().Delete(ctx, name, metav1.DeleteOptions{}))
+	api := c.Kube.RbacV1().ClusterRoleBindings()
+	return deleteOwnedObject(ctx, "ClusterRoleBinding", name, name, previewID, applySetID, api.Get, api.Delete)
 }
 
 func deleteOwnedClusterRole(ctx context.Context, c *Clients, name, previewID, applySetID string) error {
-	obj, err := c.Kube.RbacV1().ClusterRoles().Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := verifyOwnedLabels("ClusterRole", name, obj.Labels, previewID, applySetID); err != nil {
-		return err
-	}
-	return ignoreNotFound(c.Kube.RbacV1().ClusterRoles().Delete(ctx, name, metav1.DeleteOptions{}))
+	api := c.Kube.RbacV1().ClusterRoles()
+	return deleteOwnedObject(ctx, "ClusterRole", name, name, previewID, applySetID, api.Get, api.Delete)
 }
 
 func deleteOwnedCRD(ctx context.Context, c *Clients, name, previewID, applySetID string) error {
-	obj, err := c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := verifyOwnedLabels("CustomResourceDefinition", name, obj.Labels, previewID, applySetID); err != nil {
-		return err
-	}
-	return ignoreNotFound(c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Delete(ctx, name, metav1.DeleteOptions{}))
+	api := c.APIExt.ApiextensionsV1().CustomResourceDefinitions()
+	return deleteOwnedObject(ctx, "CustomResourceDefinition", name, name, previewID, applySetID, api.Get, api.Delete)
 }
 
 func deleteOwnedDeployment(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {
-	obj, err := c.Kube.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := verifyOwnedLabels("Deployment", namespace+"/"+name, obj.Labels, previewID, applySetID); err != nil {
-		return err
-	}
-	return ignoreNotFound(c.Kube.AppsV1().Deployments(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+	api := c.Kube.AppsV1().Deployments(namespace)
+	return deleteOwnedObject(ctx, "Deployment", name, namespace+"/"+name, previewID, applySetID, api.Get, api.Delete)
 }
 
 func deleteOwnedService(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {
-	obj, err := c.Kube.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := verifyOwnedLabels("Service", namespace+"/"+name, obj.Labels, previewID, applySetID); err != nil {
-		return err
-	}
-	return ignoreNotFound(c.Kube.CoreV1().Services(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+	api := c.Kube.CoreV1().Services(namespace)
+	return deleteOwnedObject(ctx, "Service", name, namespace+"/"+name, previewID, applySetID, api.Get, api.Delete)
 }
 
 func deleteOwnedNetworkPolicy(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {
-	obj, err := c.Kube.NetworkingV1().NetworkPolicies(namespace).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := verifyOwnedLabels("NetworkPolicy", namespace+"/"+name, obj.Labels, previewID, applySetID); err != nil {
-		return err
-	}
-	return ignoreNotFound(c.Kube.NetworkingV1().NetworkPolicies(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+	api := c.Kube.NetworkingV1().NetworkPolicies(namespace)
+	return deleteOwnedObject(ctx, "NetworkPolicy", name, namespace+"/"+name, previewID, applySetID, api.Get, api.Delete)
 }
 
 func deleteOwnedSecret(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {
-	obj, err := c.Kube.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := verifyOwnedLabels("Secret", namespace+"/"+name, obj.Labels, previewID, applySetID); err != nil {
-		return err
-	}
-	return ignoreNotFound(c.Kube.CoreV1().Secrets(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+	api := c.Kube.CoreV1().Secrets(namespace)
+	return deleteOwnedObject(ctx, "Secret", name, namespace+"/"+name, previewID, applySetID, api.Get, api.Delete)
 }
 
 func deleteOwnedConfigMap(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {
-	obj, err := c.Kube.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := verifyOwnedLabels("ConfigMap", namespace+"/"+name, obj.Labels, previewID, applySetID); err != nil {
-		return err
-	}
-	return ignoreNotFound(c.Kube.CoreV1().ConfigMaps(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+	api := c.Kube.CoreV1().ConfigMaps(namespace)
+	return deleteOwnedObject(ctx, "ConfigMap", name, namespace+"/"+name, previewID, applySetID, api.Get, api.Delete)
 }
 
 func deleteOwnedServiceAccount(ctx context.Context, c *Clients, namespace, name, previewID, applySetID string) error {
-	obj, err := c.Kube.CoreV1().ServiceAccounts(namespace).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := verifyOwnedLabels("ServiceAccount", namespace+"/"+name, obj.Labels, previewID, applySetID); err != nil {
-		return err
-	}
-	return ignoreNotFound(c.Kube.CoreV1().ServiceAccounts(namespace).Delete(ctx, name, metav1.DeleteOptions{}))
+	api := c.Kube.CoreV1().ServiceAccounts(namespace)
+	return deleteOwnedObject(ctx, "ServiceAccount", name, namespace+"/"+name, previewID, applySetID, api.Get, api.Delete)
 }
 
 func deleteOwnedNamespace(ctx context.Context, c *Clients, name, previewID, applySetID string) error {
-	obj, err := c.Kube.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := verifyOwnedLabels("Namespace", name, obj.Labels, previewID, applySetID); err != nil {
-		return err
-	}
-	return ignoreNotFound(c.Kube.CoreV1().Namespaces().Delete(ctx, name, metav1.DeleteOptions{}))
+	api := c.Kube.CoreV1().Namespaces()
+	return deleteOwnedObject(ctx, "Namespace", name, name, previewID, applySetID, api.Get, api.Delete)
 }
 
 func ignoreNotFound(err error) error {

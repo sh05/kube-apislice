@@ -841,6 +841,20 @@ func validateRBAC(
 	}
 }
 
+type webhookCheckInput struct {
+	prefix        string
+	annotations   map[string]string
+	rules         []admissionregistrationv1.RuleWithOperations
+	nsSelector    *metav1.LabelSelector
+	objSelector   *metav1.LabelSelector
+	failurePolicy *admissionregistrationv1.FailurePolicyType
+	timeoutSecs   *int32
+	sideEffects   *admissionregistrationv1.SideEffectClass
+	matchPolicy   *admissionregistrationv1.MatchPolicyType
+	reviewVers    []string
+	clientConfig  admissionregistrationv1.WebhookClientConfig
+}
+
 func validateValidatingWebhook(vwc *admissionregistrationv1.ValidatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS, tlsSecretName string, add func(string, ...any)) {
 	if vwc == nil {
 		add("ValidatingWebhookConfiguration is missing")
@@ -851,8 +865,19 @@ func validateValidatingWebhook(vwc *admissionregistrationv1.ValidatingWebhookCon
 		return
 	}
 	for i, wh := range vwc.Webhooks {
-		prefix := fmt.Sprintf("ValidatingWebhookConfiguration/%s webhooks[%d]", vwc.Name, i)
-		validateWebhookCommon(prefix, vwc.Annotations, wh.Rules, wh.NamespaceSelector, wh.ObjectSelector, wh.FailurePolicy, wh.TimeoutSeconds, wh.SideEffects, wh.MatchPolicy, wh.AdmissionReviewVersions, wh.ClientConfig, opts, mode, systemNS, tlsSecretName, add)
+		validateWebhookCommon(webhookCheckInput{
+			prefix:        fmt.Sprintf("ValidatingWebhookConfiguration/%s webhooks[%d]", vwc.Name, i),
+			annotations:   vwc.Annotations,
+			rules:         wh.Rules,
+			nsSelector:    wh.NamespaceSelector,
+			objSelector:   wh.ObjectSelector,
+			failurePolicy: wh.FailurePolicy,
+			timeoutSecs:   wh.TimeoutSeconds,
+			sideEffects:   wh.SideEffects,
+			matchPolicy:   wh.MatchPolicy,
+			reviewVers:    wh.AdmissionReviewVersions,
+			clientConfig:  wh.ClientConfig,
+		}, opts, mode, systemNS, tlsSecretName, add)
 	}
 }
 
@@ -862,22 +887,24 @@ func validateMutatingWebhook(mwc *admissionregistrationv1.MutatingWebhookConfigu
 		return
 	}
 	for i, wh := range mwc.Webhooks {
-		prefix := fmt.Sprintf("MutatingWebhookConfiguration/%s webhooks[%d]", mwc.Name, i)
-		validateWebhookCommon(prefix, mwc.Annotations, wh.Rules, wh.NamespaceSelector, wh.ObjectSelector, wh.FailurePolicy, wh.TimeoutSeconds, wh.SideEffects, wh.MatchPolicy, wh.AdmissionReviewVersions, wh.ClientConfig, opts, mode, systemNS, tlsSecretName, add)
+		validateWebhookCommon(webhookCheckInput{
+			prefix:        fmt.Sprintf("MutatingWebhookConfiguration/%s webhooks[%d]", mwc.Name, i),
+			annotations:   mwc.Annotations,
+			rules:         wh.Rules,
+			nsSelector:    wh.NamespaceSelector,
+			objSelector:   wh.ObjectSelector,
+			failurePolicy: wh.FailurePolicy,
+			timeoutSecs:   wh.TimeoutSeconds,
+			sideEffects:   wh.SideEffects,
+			matchPolicy:   wh.MatchPolicy,
+			reviewVers:    wh.AdmissionReviewVersions,
+			clientConfig:  wh.ClientConfig,
+		}, opts, mode, systemNS, tlsSecretName, add)
 	}
 }
 
 func validateWebhookCommon(
-	prefix string,
-	annotations map[string]string,
-	rules []admissionregistrationv1.RuleWithOperations,
-	nsSelector, objSelector *metav1.LabelSelector,
-	failurePolicy *admissionregistrationv1.FailurePolicyType,
-	timeoutSeconds *int32,
-	sideEffects *admissionregistrationv1.SideEffectClass,
-	matchPolicy *admissionregistrationv1.MatchPolicyType,
-	reviewVersions []string,
-	clientConfig admissionregistrationv1.WebhookClientConfig,
+	in webhookCheckInput,
 	opts ValidateOptions,
 	mode config.SliceMode,
 	systemNS string,
@@ -888,55 +915,55 @@ func validateWebhookCommon(
 	if mode == config.ModeShard {
 		expectedGroup = opts.BaseGroup
 	}
-	if len(rules) == 0 {
-		add("%s: rules must not be empty", prefix)
+	if len(in.rules) == 0 {
+		add("%s: rules must not be empty", in.prefix)
 	}
-	for j, rule := range rules {
+	for j, rule := range in.rules {
 		if len(rule.APIGroups) != 1 || rule.APIGroups[0] != expectedGroup {
-			add("%s rules[%d]: apiGroups must be strictly [%q], got %v", prefix, j, expectedGroup, rule.APIGroups)
+			add("%s rules[%d]: apiGroups must be strictly [%q], got %v", in.prefix, j, expectedGroup, rule.APIGroups)
 		}
 		for _, g := range rule.APIGroups {
 			if g == "*" || (mode == config.ModeGroup && g == opts.BaseGroup) {
-				add("%s rules[%d]: forbidden apiGroup %q", prefix, j, g)
+				add("%s rules[%d]: forbidden apiGroup %q", in.prefix, j, g)
 			}
 		}
 	}
-	if nsSelector == nil {
-		add("%s: namespaceSelector is required", prefix)
-	} else if nsSelector.MatchLabels[config.LabelPreviewID] != opts.PreviewID {
-		add("%s: namespaceSelector must lock %s=%q", prefix, config.LabelPreviewID, opts.PreviewID)
+	if in.nsSelector == nil {
+		add("%s: namespaceSelector is required", in.prefix)
+	} else if in.nsSelector.MatchLabels[config.LabelPreviewID] != opts.PreviewID {
+		add("%s: namespaceSelector must lock %s=%q", in.prefix, config.LabelPreviewID, opts.PreviewID)
 	}
 	if mode == config.ModeShard {
-		if objSelector == nil {
-			add("%s: objectSelector is required in shard mode", prefix)
-		} else if objSelector.MatchLabels[config.LabelPreviewID] != opts.PreviewID {
-			add("%s: objectSelector must lock %s=%q in shard mode", prefix, config.LabelPreviewID, opts.PreviewID)
+		if in.objSelector == nil {
+			add("%s: objectSelector is required in shard mode", in.prefix)
+		} else if in.objSelector.MatchLabels[config.LabelPreviewID] != opts.PreviewID {
+			add("%s: objectSelector must lock %s=%q in shard mode", in.prefix, config.LabelPreviewID, opts.PreviewID)
 		}
 	}
-	if failurePolicy == nil || *failurePolicy != admissionregistrationv1.Fail {
-		add("%s: failurePolicy must be Fail", prefix)
+	if in.failurePolicy == nil || *in.failurePolicy != admissionregistrationv1.Fail {
+		add("%s: failurePolicy must be Fail", in.prefix)
 	}
-	if timeoutSeconds == nil || *timeoutSeconds < 1 || *timeoutSeconds > 10 {
-		add("%s: timeoutSeconds must be set within [1, 10]", prefix)
+	if in.timeoutSecs == nil || *in.timeoutSecs < 1 || *in.timeoutSecs > 10 {
+		add("%s: timeoutSeconds must be set within [1, 10]", in.prefix)
 	}
-	if sideEffects == nil || *sideEffects != admissionregistrationv1.SideEffectClassNone {
-		add("%s: sideEffects must be None", prefix)
+	if in.sideEffects == nil || *in.sideEffects != admissionregistrationv1.SideEffectClassNone {
+		add("%s: sideEffects must be None", in.prefix)
 	}
-	if matchPolicy == nil || *matchPolicy != admissionregistrationv1.Exact {
-		add("%s: matchPolicy must be Exact", prefix)
+	if in.matchPolicy == nil || *in.matchPolicy != admissionregistrationv1.Exact {
+		add("%s: matchPolicy must be Exact", in.prefix)
 	}
-	if !slices.Contains(reviewVersions, "v1") {
-		add("%s: admissionReviewVersions must contain \"v1\"", prefix)
+	if !slices.Contains(in.reviewVers, "v1") {
+		add("%s: admissionReviewVersions must contain \"v1\"", in.prefix)
 	}
-	if clientConfig.Service == nil || clientConfig.Service.Namespace != systemNS {
-		add("%s: clientConfig.service.namespace must equal %q", prefix, systemNS)
+	if in.clientConfig.Service == nil || in.clientConfig.Service.Namespace != systemNS {
+		add("%s: clientConfig.service.namespace must equal %q", in.prefix, systemNS)
 	}
 	if opts.CertManagerEnabled {
 		wantInject := systemNS + "/" + tlsSecretName
-		if got := annotations[config.AnnotationCertManagerInjectCA]; got != wantInject {
-			add("%s: annotation %s=%q must equal %q", prefix, config.AnnotationCertManagerInjectCA, got, wantInject)
+		if got := in.annotations[config.AnnotationCertManagerInjectCA]; got != wantInject {
+			add("%s: annotation %s=%q must equal %q", in.prefix, config.AnnotationCertManagerInjectCA, got, wantInject)
 		}
-	} else if len(clientConfig.CABundle) == 0 {
-		add("%s: clientConfig.caBundle must not be empty", prefix)
+	} else if len(in.clientConfig.CABundle) == 0 {
+		add("%s: clientConfig.caBundle must not be empty", in.prefix)
 	}
 }

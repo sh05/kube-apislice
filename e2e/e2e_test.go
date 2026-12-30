@@ -912,6 +912,7 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 		"--set", "gcCronJob.enabled=false",
 		"--set", "operator.image.repository=example.local/apislice-operator",
 		"--set", "operator.image.tag=e2e",
+		"--set", "operator.allowedProxyImages[0]=example.local/",
 		"--wait", "--timeout", "120s")
 	runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
 		"-n", config.PlatformNamespace, "rollout", "status", "deployment/apislice-operator", "--timeout=120s")
@@ -1453,6 +1454,70 @@ subjects:
 		}
 	}
 	_ = clients.Dynamic.Resource(widgetGVR).Namespace(mainAlpha).Delete(ctx, "labeled-in-main", metav1.DeleteOptions{})
+
+	// =========================================================================
+	// PROOF #11: PreviewSlice CR + apiProxy + NetworkPolicy + logs --container + status --from-previewslice --events
+	// =========================================================================
+	t.Run("Proof_11_PreviewSlice_APIProxy_NetworkPolicy_Logs_Status", func(t *testing.T) {
+		const pxSliceID = "pr-op-px"
+		t.Cleanup(func() {
+			cmd := exec.CommandContext(context.Background(), cliBin, "delete", "--id", pxSliceID, "--timeout", "90s", "--kubeconfig", kubeconfig, "--context", kubeContext)
+			_ = cmd.Run()
+		})
+		pxRenderDir := filepath.Join(tmp, "op-px-render")
+		runCmd(t, repoRoot, cliBin, "render",
+			"--id", pxSliceID,
+			"--mode", "shard",
+			"--source", vanillaDir,
+			"--image", vanillaMain,
+			"--api-proxy",
+			"--proxy-image", apisliceImg,
+			"--network-policy",
+			"--tenant-namespaces", "team-alpha",
+			"--emit-cr",
+			"--out", pxRenderDir)
+		runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+			"-n", config.PlatformNamespace, "apply", "--server-side", "--force-conflicts", "-f", filepath.Join(pxRenderDir, "previewslice.yaml"))
+		runCmd(t, repoRoot, cliBin, "wait",
+			"--id", pxSliceID,
+			"--from-previewslice",
+			"--timeout", "180s",
+			"--kubeconfig", kubeconfig, "--context", kubeContext)
+
+		if _, err := clients.Kube.NetworkingV1().NetworkPolicies("as-" + pxSliceID + "-system").Get(ctx, config.SystemNetworkPolicyName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("expected %s NetworkPolicy in as-%s-system: %v", config.SystemNetworkPolicyName, pxSliceID, err)
+		}
+
+		proxyLogs := runCmdOutput(t, repoRoot, cliBin, "logs",
+			"--id", pxSliceID,
+			"--container", config.ProxySidecarName,
+			"--tail", "20",
+			"--kubeconfig", kubeconfig, "--context", kubeContext)
+		if !strings.Contains(proxyLogs, "apiproxy") {
+			t.Fatalf("expected apiproxy startup logs from --container=%s, got:\n%s", config.ProxySidecarName, proxyLogs)
+		}
+
+		statusMD := runCmdOutput(t, repoRoot, cliBin, "status",
+			"--id", pxSliceID,
+			"--from-previewslice",
+			"--events",
+			"--markdown",
+			"--kubeconfig", kubeconfig, "--context", kubeContext)
+		for _, want := range []string{"<!-- apislice-status:" + pxSliceID + " -->", "| API Proxy | `enabled`", "#### Recent Events"} {
+			if !strings.Contains(statusMD, want) {
+				t.Fatalf("expected %q in status --from-previewslice --events --markdown:\n%s", want, statusMD)
+			}
+		}
+
+		runCmd(t, repoRoot, cliBin, "delete",
+			"--id", pxSliceID,
+			"--timeout", "120s",
+			"--kubeconfig", kubeconfig, "--context", kubeContext)
+		assertNotFound("pr-op-px system NS", func() error {
+			_, e := clients.Kube.CoreV1().Namespaces().Get(ctx, "as-"+pxSliceID+"-system", metav1.GetOptions{})
+			return e
+		}, t)
+	})
 }
 
 func singlePodName(t *testing.T, ctx context.Context, clients *kube.Clients, ns, selector string) string {
@@ -1557,13 +1622,13 @@ func buildAPISliceOperatorImage(ctx context.Context, repoRoot, image, kindCluste
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("build apislice-operator linux binary: %w\n%s", err, string(out))
 	}
-	defer os.Remove(linuxBin)
+	defer func() { _ = os.Remove(linuxBin) }()
 
 	tmpCtx, err := os.MkdirTemp("", "apislice-operator-img-*")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmpCtx)
+	defer func() { _ = os.RemoveAll(tmpCtx) }()
 	if err := os.MkdirAll(filepath.Join(tmpCtx, "bin"), 0o755); err != nil {
 		return err
 	}
@@ -1627,13 +1692,13 @@ func buildAPISliceImage(ctx context.Context, repoRoot, image, kindCluster string
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("build apislice linux binary: %w\n%s", err, string(out))
 	}
-	defer os.Remove(linuxBin)
+	defer func() { _ = os.Remove(linuxBin) }()
 
 	tmpCtx, err := os.MkdirTemp("", "apislice-img-*")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmpCtx)
+	defer func() { _ = os.RemoveAll(tmpCtx) }()
 	if err := os.MkdirAll(filepath.Join(tmpCtx, "bin"), 0o755); err != nil {
 		return err
 	}
@@ -1703,13 +1768,14 @@ func verifyControllerFencingVAPs(t *testing.T, ctx context.Context, clients *kub
 		t.Fatalf("impersonation client: %v", err)
 	}
 
+	const demoWorkloadNamespaceLabel = "staging.example.io/workload-namespace"
 	probeNS := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "as-pr-a-rt-probe",
 			Labels: map[string]string{
-				config.LabelPreviewID:         "pr-a",
-				config.LabelCreatedBy:         config.CreatedByPreviewController,
-				config.LabelWorkloadNamespace: "true",
+				config.LabelPreviewID:     "pr-a",
+				config.LabelCreatedBy:     config.CreatedByPreviewController,
+				demoWorkloadNamespaceLabel: "true",
 			},
 		},
 	}
@@ -1918,7 +1984,7 @@ func buildStagingController(ctx context.Context, repoRoot, image, kindCluster st
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("build staging-policy-controller: %w\n%s", err, string(out))
 	}
-	defer os.Remove(filepath.Join(repoRoot, "staging-policy-controller"))
+	defer func() { _ = os.Remove(filepath.Join(repoRoot, "staging-policy-controller")) }()
 
 	dockerCmd := exec.CommandContext(ctx, "docker", "build", "-f", filepath.Join("deploy", "staging", "Dockerfile.staging-controller"), "-t", image, ".")
 	dockerCmd.Dir = repoRoot
@@ -2142,7 +2208,7 @@ func waitNotFound(t *testing.T, label string, timeout time.Duration, fn func() e
 
 func copyDir(t *testing.T, src, dst string) {
 	t.Helper()
-	cmd := exec.Command("cp", "-R", src, dst)
+	cmd := exec.CommandContext(t.Context(), "cp", "-R", src, dst)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("cp -R %s %s failed: %v\n%s", src, dst, err, string(out))
 	}
@@ -2155,7 +2221,7 @@ func runCmd(t *testing.T, dir, name string, args ...string) {
 
 func runCmdOutput(t *testing.T, dir, name string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command(name, args...)
+	cmd := exec.CommandContext(t.Context(), name, args...)
 	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

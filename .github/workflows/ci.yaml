@@ -49,14 +49,22 @@ jobs:
       - name: Run go vet
         run: |
           go vet ./api/... ./internal/... ./cmd/...
+          go vet -tags=e2e ./e2e/...
           (cd examples/app-operator && go vet ./...)
           (cd examples/vanilla-operator && go vet ./...)
 
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
-          version: latest
-          args: ./api/... ./internal/... ./cmd/...
+          version: v2.15.0
+          args: --build-tags=e2e ./api/... ./internal/... ./cmd/... ./e2e/...
+
+      - name: Run golangci-lint (vanilla-operator)
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        with:
+          version: v2.15.0
+          working-directory: examples/vanilla-operator
+          args: --config ../../.golangci.yml ./...
 
       - name: Run unit tests and build
         run: make test && make build

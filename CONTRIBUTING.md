@@ -1,50 +1,53 @@
 # Contributing to kube-apislice
 
-`kube-apislice` へのコントリビューションありがとうございます！Pull Request を出す前に、以下のルール・手順を確認してください。
+English | [日本語](CONTRIBUTING.ja.md)
 
-## 重要ルール（安全運用）
-- **ローカルの `~/.kube/config` や既存 `kubectl` context（本番・開発クラスタ）は絶対に変更・参照しないでください。**
-- E2E テストは必ず分離した一時 `kind` クラスタ（`apislice-e2e` / `.tmp/kind-kubeconfig.yaml`）を使い、完了後に `make kind-down` で後始末します。
+Thank you for contributing to `kube-apislice`! Please review these rules and workflows before opening a Pull Request.
 
-## ローカル開発・検証手順
+## Safety Rules
 
-前提ツール: Go `1.27`（`go.mod` の `toolchain` により自動取得可）、`golangci-lint v2`、Docker、`kind`、`kubectl`、`kustomize`。
+- **Never modify or reference your local `~/.kube/config` or existing `kubectl` contexts (production or dev clusters).**
+- E2E tests must always run against the isolated temporary `kind` cluster (`apislice-e2e` / `.tmp/kind-kubeconfig.yaml`) and clean up via `make kind-down`.
+
+## Local Development & Verification
+
+Prerequisites: Go `1.27` (fetched automatically via `toolchain` in `go.mod`), `golangci-lint v2.15.0`, Docker, `kind`, `kubectl`, `kustomize`, and `helm`.
+
+The repository contains **3 Go modules**:
+- Root module (`.`): `api/`, `internal/`, `cmd/`, `e2e/`
+- `examples/app-operator`
+- `examples/vanilla-operator`
 
 ```bash
-# 静的解析（go vet + golangci-lint）
+# Update go.mod / go.sum across all 3 modules (separated from `make test`)
+make tidy
+
+# Static analysis across all 3 modules + e2e (with -tags=e2e)
 make lint
 
-# ユニットテスト（クラスタ不要）
+# Race-enabled unit tests across all 3 modules (no cluster required)
 make test
 
-# 全バイナリビルド
+# Build CLI, operator, staging controller, and both example operators
 make build
 
-# 脆弱性スキャン（ルート + examples/app-operator）
+# Reachable vulnerability scan across all 3 Go modules
 make vulncheck
 
-# 分離 kind クラスタでの E2E 実行と後始末
+# Run full E2E suite (Proofs #1-#11) on isolated kind cluster and clean up
 make e2e
 make kind-down
 ```
 
-## 注意事項
-- `examples/app-operator/` の Go コードを変更する場合は、`e2e/fixtures/pr-*.patch` との互換性を崩さないよう注意してください。
-- セキュリティ脆弱性を発見した場合は、公開 Issue ではなく [SECURITY.md](SECURITY.md) に記載の **GitHub Private Vulnerability Reporting** から報告してください。
+## Guidelines
 
-## PR チェックリスト
-- [ ] `make lint && make test && make build && make vulncheck` がすべて通っている
-- [ ] 挙動変更や CRD / ガードレール変更がある場合、ユニットテストおよび必要に応じた E2E（`make e2e && make kind-down`）を通している
-- [ ] CLI フラグや契約を変更した場合、`README.md` を更新している
-- [ ] 一時ファイル（`.tmp/` 等）や個人環境設定が含まれていない
+- Keep `examples/app-operator/*.go` compatible with `e2e/fixtures/pr-*.patch`.
+- **Bilingual Documentation Parity**: Every standalone Markdown document has an English (`*.md`) and a Japanese (`*.ja.md`) counterpart with bidirectional language switcher links at the top. When modifying any standalone doc (`README.md`, `docs/onboarding.md`, `docs/threat-model.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`), update both versions in the same PR. Automated drift tests in `internal/report/manifests_test.go` enforce link and invariant parity.
+- Report security vulnerabilities privately via [SECURITY.md](SECURITY.md), never in public issues.
 
----
+## PR Checklist
 
-## English Summary
-
-Thank you for contributing to `kube-apislice`!
-
-- **Never touch `~/.kube/config` or existing `kubectl` contexts.** Always run E2E tests against the isolated `kind` cluster (`make e2e`) and clean up with `make kind-down`.
-- Before opening a PR, run `make lint && make test && make build && make vulncheck` (and `make e2e && make kind-down` when changing runtime/guardrail/operator behavior).
-- Keep `examples/app-operator/` compatible with `e2e/fixtures/pr-*.patch`.
-- Report security issues privately via [SECURITY.md](SECURITY.md), never in public issues.
+- [ ] `make lint && make test && make build && make vulncheck` pass
+- [ ] For runtime, guardrail, or operator changes, `make e2e && make kind-down` pass on the isolated `kind` cluster (`~/.kube/config` untouched)
+- [ ] Both English and Japanese (`*.ja.md`) docs are updated when CLI flags, contracts, architecture, or policies change
+- [ ] No temporary artifacts (`.tmp/`, `bin/`, `examples/vanilla-operator/bin/`) or personal configs are committed

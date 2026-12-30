@@ -440,6 +440,39 @@ func pollUntil(ctx context.Context, deadline time.Time, interval time.Duration, 
 	}
 }
 
+func ensureObject[T metav1.Object](
+	ctx context.Context,
+	name string,
+	desired T,
+	get func(context.Context, string, metav1.GetOptions) (T, error),
+	create func(context.Context, T, metav1.CreateOptions) (T, error),
+	update func(context.Context, T, metav1.UpdateOptions) (T, error),
+	merge func(existing, desired T) T,
+) error {
+	existing, err := get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		_, err = create(ctx, desired, metav1.CreateOptions{})
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	updated := merge(existing, desired)
+	updated.SetResourceVersion(existing.GetResourceVersion())
+	_, err = update(ctx, updated, metav1.UpdateOptions{})
+	return err
+}
+
+func preserveInjectedCA(existingCA map[string][]byte, name string, cur []byte) []byte {
+	if len(cur) > 0 {
+		return cur
+	}
+	if ca, ok := existingCA[name]; ok {
+		return append([]byte(nil), ca...)
+	}
+	return cur
+}
+
 func ensureNamespace(ctx context.Context, c *Clients, desired *corev1.Namespace) error {
 	existing, err := c.Kube.CoreV1().Namespaces().Get(ctx, desired.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -475,233 +508,149 @@ func ensureNamespace(ctx context.Context, c *Clients, desired *corev1.Namespace)
 }
 
 func ensureSecret(ctx context.Context, c *Clients, desired *corev1.Secret) error {
-	existing, err := c.Kube.CoreV1().Secrets(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = c.Kube.CoreV1().Secrets(desired.Namespace).Create(ctx, desired, metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	updated := desired.DeepCopy()
-	updated.ResourceVersion = existing.ResourceVersion
-	_, err = c.Kube.CoreV1().Secrets(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
-	return err
+	api := c.Kube.CoreV1().Secrets(desired.Namespace)
+	return ensureObject(ctx, desired.Name, desired, api.Get, api.Create, api.Update, func(_, d *corev1.Secret) *corev1.Secret {
+		return d.DeepCopy()
+	})
 }
 
 func ensureConfigMap(ctx context.Context, c *Clients, desired *corev1.ConfigMap) error {
-	existing, err := c.Kube.CoreV1().ConfigMaps(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = c.Kube.CoreV1().ConfigMaps(desired.Namespace).Create(ctx, desired, metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	updated := desired.DeepCopy()
-	updated.ResourceVersion = existing.ResourceVersion
-	_, err = c.Kube.CoreV1().ConfigMaps(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
-	return err
+	api := c.Kube.CoreV1().ConfigMaps(desired.Namespace)
+	return ensureObject(ctx, desired.Name, desired, api.Get, api.Create, api.Update, func(_, d *corev1.ConfigMap) *corev1.ConfigMap {
+		return d.DeepCopy()
+	})
 }
 
 func ensureCertificate(ctx context.Context, c *Clients, desired *unstructured.Unstructured) error {
 	res := c.Dynamic.Resource(certificateGVR).Namespace(desired.GetNamespace())
-	existing, err := res.Get(ctx, desired.GetName(), metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = res.Create(ctx, desired.DeepCopy(), metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	updated := desired.DeepCopy()
-	updated.SetResourceVersion(existing.GetResourceVersion())
-	if status, found := existing.Object["status"]; found {
-		updated.Object["status"] = status
-	}
-	_, err = res.Update(ctx, updated, metav1.UpdateOptions{})
-	return err
+	return ensureObject(
+		ctx,
+		desired.GetName(),
+		desired.DeepCopy(),
+		func(ctx context.Context, name string, opts metav1.GetOptions) (*unstructured.Unstructured, error) {
+			return res.Get(ctx, name, opts)
+		},
+		func(ctx context.Context, obj *unstructured.Unstructured, opts metav1.CreateOptions) (*unstructured.Unstructured, error) {
+			return res.Create(ctx, obj, opts)
+		},
+		func(ctx context.Context, obj *unstructured.Unstructured, opts metav1.UpdateOptions) (*unstructured.Unstructured, error) {
+			return res.Update(ctx, obj, opts)
+		},
+		func(existing, d *unstructured.Unstructured) *unstructured.Unstructured {
+			updated := d.DeepCopy()
+			if status, found := existing.Object["status"]; found {
+				updated.Object["status"] = status
+			}
+			return updated
+		},
+	)
 }
 
 func ensureCRD(ctx context.Context, c *Clients, desired *apiextensionsv1.CustomResourceDefinition) error {
+	api := c.APIExt.ApiextensionsV1().CustomResourceDefinitions()
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		existing, err := c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, desired.Name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			_, err = c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Create(ctx, desired, metav1.CreateOptions{})
-			return err
-		}
-		if err != nil {
-			return err
-		}
-		updated := desired.DeepCopy()
-		updated.ResourceVersion = existing.ResourceVersion
-		updated.Status = existing.Status
-		if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" &&
-			updated.Spec.Conversion != nil && updated.Spec.Conversion.Webhook != nil && updated.Spec.Conversion.Webhook.ClientConfig != nil &&
-			len(updated.Spec.Conversion.Webhook.ClientConfig.CABundle) == 0 &&
-			existing.Spec.Conversion != nil && existing.Spec.Conversion.Webhook != nil && existing.Spec.Conversion.Webhook.ClientConfig != nil &&
-			len(existing.Spec.Conversion.Webhook.ClientConfig.CABundle) > 0 {
-			updated.Spec.Conversion.Webhook.ClientConfig.CABundle = append([]byte(nil), existing.Spec.Conversion.Webhook.ClientConfig.CABundle...)
-		}
-		_, err = c.APIExt.ApiextensionsV1().CustomResourceDefinitions().Update(ctx, updated, metav1.UpdateOptions{})
-		return err
+		return ensureObject(ctx, desired.Name, desired, api.Get, api.Create, api.Update, func(existing, d *apiextensionsv1.CustomResourceDefinition) *apiextensionsv1.CustomResourceDefinition {
+			updated := d.DeepCopy()
+			updated.Status = existing.Status
+			if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" &&
+				updated.Spec.Conversion != nil && updated.Spec.Conversion.Webhook != nil && updated.Spec.Conversion.Webhook.ClientConfig != nil &&
+				len(updated.Spec.Conversion.Webhook.ClientConfig.CABundle) == 0 &&
+				existing.Spec.Conversion != nil && existing.Spec.Conversion.Webhook != nil && existing.Spec.Conversion.Webhook.ClientConfig != nil &&
+				len(existing.Spec.Conversion.Webhook.ClientConfig.CABundle) > 0 {
+				updated.Spec.Conversion.Webhook.ClientConfig.CABundle = append([]byte(nil), existing.Spec.Conversion.Webhook.ClientConfig.CABundle...)
+			}
+			return updated
+		})
 	})
 }
 
 func ensureServiceAccount(ctx context.Context, c *Clients, desired *corev1.ServiceAccount) error {
-	existing, err := c.Kube.CoreV1().ServiceAccounts(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = c.Kube.CoreV1().ServiceAccounts(desired.Namespace).Create(ctx, desired, metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	updated := desired.DeepCopy()
-	updated.ResourceVersion = existing.ResourceVersion
-	updated.Secrets = existing.Secrets
-	_, err = c.Kube.CoreV1().ServiceAccounts(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
-	return err
+	api := c.Kube.CoreV1().ServiceAccounts(desired.Namespace)
+	return ensureObject(ctx, desired.Name, desired, api.Get, api.Create, api.Update, func(existing, d *corev1.ServiceAccount) *corev1.ServiceAccount {
+		updated := d.DeepCopy()
+		updated.Secrets = existing.Secrets
+		return updated
+	})
 }
 
 func ensureClusterRole(ctx context.Context, c *Clients, desired *rbacv1.ClusterRole) error {
-	existing, err := c.Kube.RbacV1().ClusterRoles().Get(ctx, desired.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = c.Kube.RbacV1().ClusterRoles().Create(ctx, desired, metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	updated := desired.DeepCopy()
-	updated.ResourceVersion = existing.ResourceVersion
-	_, err = c.Kube.RbacV1().ClusterRoles().Update(ctx, updated, metav1.UpdateOptions{})
-	return err
+	api := c.Kube.RbacV1().ClusterRoles()
+	return ensureObject(ctx, desired.Name, desired, api.Get, api.Create, api.Update, func(_, d *rbacv1.ClusterRole) *rbacv1.ClusterRole {
+		return d.DeepCopy()
+	})
 }
 
 func ensureClusterRoleBinding(ctx context.Context, c *Clients, desired *rbacv1.ClusterRoleBinding) error {
-	existing, err := c.Kube.RbacV1().ClusterRoleBindings().Get(ctx, desired.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = c.Kube.RbacV1().ClusterRoleBindings().Create(ctx, desired, metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	updated := desired.DeepCopy()
-	updated.ResourceVersion = existing.ResourceVersion
-	_, err = c.Kube.RbacV1().ClusterRoleBindings().Update(ctx, updated, metav1.UpdateOptions{})
-	return err
+	api := c.Kube.RbacV1().ClusterRoleBindings()
+	return ensureObject(ctx, desired.Name, desired, api.Get, api.Create, api.Update, func(_, d *rbacv1.ClusterRoleBinding) *rbacv1.ClusterRoleBinding {
+		return d.DeepCopy()
+	})
 }
 
 func ensureDeployment(ctx context.Context, c *Clients, desired *appsv1.Deployment) error {
-	existing, err := c.Kube.AppsV1().Deployments(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = c.Kube.AppsV1().Deployments(desired.Namespace).Create(ctx, desired, metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	updated := desired.DeepCopy()
-	updated.ResourceVersion = existing.ResourceVersion
-	updated.Status = existing.Status
-	_, err = c.Kube.AppsV1().Deployments(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
-	return err
+	api := c.Kube.AppsV1().Deployments(desired.Namespace)
+	return ensureObject(ctx, desired.Name, desired, api.Get, api.Create, api.Update, func(existing, d *appsv1.Deployment) *appsv1.Deployment {
+		updated := d.DeepCopy()
+		updated.Status = existing.Status
+		return updated
+	})
 }
 
 func ensureService(ctx context.Context, c *Clients, desired *corev1.Service) error {
-	existing, err := c.Kube.CoreV1().Services(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = c.Kube.CoreV1().Services(desired.Namespace).Create(ctx, desired, metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	updated := desired.DeepCopy()
-	updated.ResourceVersion = existing.ResourceVersion
-	updated.Spec.ClusterIP = existing.Spec.ClusterIP
-	updated.Spec.ClusterIPs = existing.Spec.ClusterIPs
-	_, err = c.Kube.CoreV1().Services(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
-	return err
+	api := c.Kube.CoreV1().Services(desired.Namespace)
+	return ensureObject(ctx, desired.Name, desired, api.Get, api.Create, api.Update, func(existing, d *corev1.Service) *corev1.Service {
+		updated := d.DeepCopy()
+		updated.Spec.ClusterIP = existing.Spec.ClusterIP
+		updated.Spec.ClusterIPs = existing.Spec.ClusterIPs
+		return updated
+	})
 }
 
 func ensureNetworkPolicy(ctx context.Context, c *Clients, desired *networkingv1.NetworkPolicy) error {
-	existing, err := c.Kube.NetworkingV1().NetworkPolicies(desired.Namespace).Get(ctx, desired.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		_, err = c.Kube.NetworkingV1().NetworkPolicies(desired.Namespace).Create(ctx, desired, metav1.CreateOptions{})
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	updated := desired.DeepCopy()
-	updated.ResourceVersion = existing.ResourceVersion
-	_, err = c.Kube.NetworkingV1().NetworkPolicies(desired.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
-	return err
+	api := c.Kube.NetworkingV1().NetworkPolicies(desired.Namespace)
+	return ensureObject(ctx, desired.Name, desired, api.Get, api.Create, api.Update, func(_, d *networkingv1.NetworkPolicy) *networkingv1.NetworkPolicy {
+		return d.DeepCopy()
+	})
 }
 
 func ensureValidatingWebhook(ctx context.Context, c *Clients, desired *admissionregistrationv1.ValidatingWebhookConfiguration) error {
+	api := c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations()
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		existing, err := c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, desired.Name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			_, err = c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Create(ctx, desired, metav1.CreateOptions{})
-			return err
-		}
-		if err != nil {
-			return err
-		}
-		updated := desired.DeepCopy()
-		updated.ResourceVersion = existing.ResourceVersion
-		if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" {
-			existingCA := map[string][]byte{}
-			for _, wh := range existing.Webhooks {
-				if len(wh.ClientConfig.CABundle) > 0 {
-					existingCA[wh.Name] = wh.ClientConfig.CABundle
-				}
-			}
-			for i := range updated.Webhooks {
-				if len(updated.Webhooks[i].ClientConfig.CABundle) == 0 {
-					if ca, ok := existingCA[updated.Webhooks[i].Name]; ok {
-						updated.Webhooks[i].ClientConfig.CABundle = append([]byte(nil), ca...)
+		return ensureObject(ctx, desired.Name, desired, api.Get, api.Create, api.Update, func(existing, d *admissionregistrationv1.ValidatingWebhookConfiguration) *admissionregistrationv1.ValidatingWebhookConfiguration {
+			updated := d.DeepCopy()
+			if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" {
+				existingCA := map[string][]byte{}
+				for _, wh := range existing.Webhooks {
+					if len(wh.ClientConfig.CABundle) > 0 {
+						existingCA[wh.Name] = wh.ClientConfig.CABundle
 					}
 				}
+				for i := range updated.Webhooks {
+					updated.Webhooks[i].ClientConfig.CABundle = preserveInjectedCA(existingCA, updated.Webhooks[i].Name, updated.Webhooks[i].ClientConfig.CABundle)
+				}
 			}
-		}
-		_, err = c.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Update(ctx, updated, metav1.UpdateOptions{})
-		return err
+			return updated
+		})
 	})
 }
 
 func ensureMutatingWebhook(ctx context.Context, c *Clients, desired *admissionregistrationv1.MutatingWebhookConfiguration) error {
+	api := c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations()
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		existing, err := c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, desired.Name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			_, err = c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Create(ctx, desired, metav1.CreateOptions{})
-			return err
-		}
-		if err != nil {
-			return err
-		}
-		updated := desired.DeepCopy()
-		updated.ResourceVersion = existing.ResourceVersion
-		if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" {
-			existingCA := map[string][]byte{}
-			for _, wh := range existing.Webhooks {
-				if len(wh.ClientConfig.CABundle) > 0 {
-					existingCA[wh.Name] = wh.ClientConfig.CABundle
-				}
-			}
-			for i := range updated.Webhooks {
-				if len(updated.Webhooks[i].ClientConfig.CABundle) == 0 {
-					if ca, ok := existingCA[updated.Webhooks[i].Name]; ok {
-						updated.Webhooks[i].ClientConfig.CABundle = append([]byte(nil), ca...)
+		return ensureObject(ctx, desired.Name, desired, api.Get, api.Create, api.Update, func(existing, d *admissionregistrationv1.MutatingWebhookConfiguration) *admissionregistrationv1.MutatingWebhookConfiguration {
+			updated := d.DeepCopy()
+			if updated.Annotations[config.AnnotationCertManagerInjectCA] != "" {
+				existingCA := map[string][]byte{}
+				for _, wh := range existing.Webhooks {
+					if len(wh.ClientConfig.CABundle) > 0 {
+						existingCA[wh.Name] = wh.ClientConfig.CABundle
 					}
 				}
+				for i := range updated.Webhooks {
+					updated.Webhooks[i].ClientConfig.CABundle = preserveInjectedCA(existingCA, updated.Webhooks[i].Name, updated.Webhooks[i].ClientConfig.CABundle)
+				}
 			}
-		}
-		_, err = c.Kube.AdmissionregistrationV1().MutatingWebhookConfigurations().Update(ctx, updated, metav1.UpdateOptions{})
-		return err
+			return updated
+		})
 	})
 }
