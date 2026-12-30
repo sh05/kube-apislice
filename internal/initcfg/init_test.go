@@ -107,3 +107,22 @@ func TestGenerateFailsWithoutCRDs(t *testing.T) {
 		t.Fatal("expected error when config/crd/bases is missing")
 	}
 }
+
+func TestDiscoverOperatorAndSamplesHandleMalformedYAML(t *testing.T) {
+	dir := t.TempDir()
+	for _, rel := range []string{"config/manager", "config/samples"} {
+		if err := os.MkdirAll(filepath.Join(dir, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config/manager/manager.yaml"), []byte("kind: Deployment\n  bad: [unterminated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config/samples/bad.yaml"), []byte("spec:\n\tbad: [unterminated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Must terminate promptly instead of looping infinitely.
+	_ = discoverOperatorConfig(dir)
+	crds := []config.CRDConfig{{Kind: "Widget", Plural: "widgets", Versions: []string{"v1alpha1"}}}
+	applySampleProbeSpecs(filepath.Join(dir, "config/samples"), "widgets.example.io", crds)
+}

@@ -786,5 +786,32 @@ func TestValidateBundleWorkloadRejections(t *testing.T) {
 		vErr := ValidateBundle(&bad, apxOpts)
 		assertViolation(t, vErr, "initContainers[0] name")
 		assertViolation(t, vErr, "privileged=true")
+
+		// Must reject command override, non-loopback --listen, secretKeyRef/envFrom, hostPort, nodeName, priorityClassName, and CSI volumes.
+		bad2 := *apxBundle
+		dep2 := apxBundle.Deployment.DeepCopy()
+		dep2.Spec.Template.Spec.NodeName = "node-1"
+		dep2.Spec.Template.Spec.PriorityClassName = "system-cluster-critical"
+		dep2.Spec.Template.Spec.InitContainers[0].Command = []string{"/bin/sh", "-c", "id"}
+		dep2.Spec.Template.Spec.InitContainers[0].Args = []string{"apiproxy", "--listen=0.0.0.0:16443", "--mode=shard"}
+		dep2.Spec.Template.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{
+			{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "db-secret"}}},
+		}
+		dep2.Spec.Template.Spec.Containers[0].Env = append(dep2.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{
+			Name: "TOKEN",
+			ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "db-secret"}, Key: "tok"},
+			},
+		})
+		dep2.Spec.Template.Spec.Containers[0].Ports = append(dep2.Spec.Template.Spec.Containers[0].Ports, corev1.ContainerPort{ContainerPort: 9999, HostPort: 9999})
+		dep2.Spec.Template.Spec.Volumes = append(dep2.Spec.Template.Spec.Volumes, corev1.Volume{
+			Name:         "csi-vol",
+			VolumeSource: corev1.VolumeSource{CSI: &corev1.CSIVolumeSource{Driver: "evil.csi"}},
+		})
+		bad2.Deployment = dep2
+		vErr2 := ValidateBundle(&bad2, apxOpts)
+		for _, want := range []string{"command override", "127.0.0.1", "nodeName", "priorityClassName", "envFrom", "secretKeyRef", "hostPort", "unsupported volume source"} {
+			assertViolation(t, vErr2, want)
+		}
 	})
 }

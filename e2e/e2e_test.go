@@ -286,7 +286,7 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	// Verify VAP fencing via real impersonation of PR-A controller SA + non-platform editor SA + platform GC SA.
 	verifyControllerFencingVAPs(t, ctx, clients, prAUser)
 	verifyRoutingLabelVAP(t, ctx, clients)
-	verifyPlatformGCGuardVAP(t, ctx, clients, mainWorkloadCRD)
+	verifyPlatformGCGuardVAP(t, ctx, clients, mainWorkloadCRD, mainBundle.ValidatingWebhook.Name)
 
 	// =========================================================================
 	// PROOF #2: Concurrent multi-CRD CRs, runtime namespaces & validation matrix
@@ -913,7 +913,6 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	runCmd(t, repoRoot, "helm", "upgrade", "--install", "kube-apislice", "charts/kube-apislice",
 		"--kubeconfig", kubeconfig, "--kube-context", kubeContext,
 		"--namespace", config.PlatformNamespace,
-		"--set", "createNamespace=false",
 		"--set", "serviceAccount.create=false",
 		"--set", "vaps.enabled=false",
 		"--set", "gcCronJob.enabled=false",
@@ -1247,16 +1246,33 @@ func TestAPISliceMultiTenantE2E(t *testing.T) {
 	// Proof #9: Helm chart rendered manifests pass live API-server SSA OpenAPI & VAP CEL dry-run validation.
 	if helmBin, err := exec.LookPath("helm"); err == nil {
 		rendered := runCmdOutput(t, repoRoot, helmBin, "template", "kube-apislice", filepath.Join(repoRoot, "charts", "kube-apislice"),
-			"--set", "createNamespace=false",
+			"--namespace", config.PlatformNamespace,
 			"--set", "operator.maxActiveSlices=10",
 			"--set", "operator.podDisruptionBudget.enabled=true",
 			"--set", "operator.networkPolicy.enabled=true")
+		if strings.Contains(rendered, "kind: Namespace\n") {
+			t.Fatal("default helm template must not render kind: Namespace (createNamespace defaults to false)")
+		}
 		tmpFile := filepath.Join(t.TempDir(), "helm-rendered.yaml")
 		if err := os.WriteFile(tmpFile, []byte(rendered), 0o600); err != nil {
 			t.Fatalf("write helm-rendered.yaml: %v", err)
 		}
 		runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
 			"apply", "--server-side", "--dry-run=server", "--force-conflicts", "-f", tmpFile)
+		// Verify fresh install with --create-namespace succeeds cleanly (no Namespace ownership collision).
+		const smokeNS = "apislice-helm-smoke"
+		runCmd(t, repoRoot, helmBin, "upgrade", "--install", "kube-apislice-smoke", filepath.Join(repoRoot, "charts", "kube-apislice"),
+			"--kubeconfig", kubeconfig, "--kube-context", kubeContext,
+			"--namespace", smokeNS, "--create-namespace",
+			"--set", "vaps.enabled=false",
+			"--set", "operator.enabled=false",
+			"--set", "gcCronJob.enabled=false",
+			"--set", "ciSubmitter.enabled=false",
+			"--wait", "--timeout", "60s")
+		runCmd(t, repoRoot, helmBin, "uninstall", "kube-apislice-smoke",
+			"--kubeconfig", kubeconfig, "--kube-context", kubeContext,
+			"--namespace", smokeNS)
+		_ = clients.Kube.CoreV1().Namespaces().Delete(ctx, smokeNS, metav1.DeleteOptions{})
 	}
 
 	// =========================================================================
@@ -1754,6 +1770,26 @@ func verifyControllerFencingVAPs(t *testing.T, ctx context.Context, clients *kub
 			t.Fatalf("expected apislice-workload-fencing to deny Deployment in %s, got: %v", badNS, err)
 		}
 	}
+	// Verify subresource fencing (*/*): slice controller SA must NOT mutate main CR /status or /finalizers in team-alpha.
+	impDyn, err := kube.NewClientsFromConfig(impCfg)
+	if err != nil {
+		t.Fatalf("impersonation dynamic client: %v", err)
+	}
+	subGVR := schema.GroupVersionResource{Group: baseGroup, Version: apiVersion, Resource: pluralName}
+	mainCRList, listErr := clients.Dynamic.Resource(subGVR).Namespace(mainAlpha).List(ctx, metav1.ListOptions{})
+	if listErr == nil && len(mainCRList.Items) > 0 {
+		targetName := mainCRList.Items[0].GetName()
+		_, statusErr := impDyn.Dynamic.Resource(subGVR).Namespace(mainAlpha).Patch(ctx, targetName, types.MergePatchType,
+			[]byte(`{"status":{"phase":"Hijacked"}}`), metav1.PatchOptions{DryRun: []string{metav1.DryRunAll}}, "status")
+		if statusErr == nil || !strings.Contains(statusErr.Error(), "apislice-workload-fencing") {
+			t.Fatalf("expected apislice-workload-fencing to deny /status patch on main CR %s/%s, got: %v", mainAlpha, targetName, statusErr)
+		}
+		_, finErr := impDyn.Dynamic.Resource(subGVR).Namespace(mainAlpha).Patch(ctx, targetName, types.MergePatchType,
+			[]byte(`{"metadata":{"finalizers":["evil.example.io/block"]}}`), metav1.PatchOptions{DryRun: []string{metav1.DryRunAll}})
+		if finErr == nil || !strings.Contains(finErr.Error(), "apislice-workload-fencing") {
+			t.Fatalf("expected apislice-workload-fencing to deny metadata.finalizers patch on main CR %s/%s, got: %v", mainAlpha, targetName, finErr)
+		}
+	}
 }
 
 func verifyRoutingLabelVAP(t *testing.T, ctx context.Context, clients *kube.Clients) {
@@ -1808,7 +1844,7 @@ func verifyRoutingLabelVAP(t *testing.T, ctx context.Context, clients *kube.Clie
 	}
 }
 
-func verifyPlatformGCGuardVAP(t *testing.T, ctx context.Context, clients *kube.Clients, mainWorkloadCRD string) {
+func verifyPlatformGCGuardVAP(t *testing.T, ctx context.Context, clients *kube.Clients, mainWorkloadCRD, mainWebhookName string) {
 	t.Helper()
 	// Ensure apislice-platform SA/RBAC exists before impersonation test.
 	repoRoot, err := filepath.Abs("..")
@@ -1835,6 +1871,29 @@ func verifyPlatformGCGuardVAP(t *testing.T, ctx context.Context, clients *kube.C
 	err = impClients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Delete(ctx, mainWorkloadCRD, metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}})
 	if err == nil || !strings.Contains(err.Error(), "apislice-platform-gc-guard") {
 		t.Fatalf("expected apislice-platform-gc-guard to deny deleting main CRD %s, got: %v", mainWorkloadCRD, err)
+	}
+	// Verify expanded gc-guard covers ConfigMaps and ValidatingAdmissionPolicies.
+	cmName := "gc-guard-probe-cm"
+	if _, cmErr := clients.Kube.CoreV1().ConfigMaps(mainAlpha).Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: cmName, Namespace: mainAlpha},
+	}, metav1.CreateOptions{}); cmErr == nil {
+		t.Cleanup(func() {
+			_ = clients.Kube.CoreV1().ConfigMaps(mainAlpha).Delete(context.Background(), cmName, metav1.DeleteOptions{})
+		})
+		err = impClients.Kube.CoreV1().ConfigMaps(mainAlpha).Delete(ctx, cmName, metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}})
+		if err == nil || !strings.Contains(err.Error(), "apislice-platform-gc-guard") {
+			t.Fatalf("expected apislice-platform-gc-guard to deny deleting unlabeled ConfigMap %s/%s, got: %v", mainAlpha, cmName, err)
+		}
+	}
+	// Verify expanded gc-guard covers ConfigMaps, Deployments, and ValidatingWebhookConfigurations.
+	// (Note: Kubernetes intentionally exempts ValidatingAdmissionPolicies from VAP self-evaluation.)
+	err = impClients.Kube.AppsV1().Deployments("app-system").Delete(ctx, config.OperatorDeploymentName, metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}})
+	if err == nil || !strings.Contains(err.Error(), "apislice-platform-gc-guard") {
+		t.Fatalf("expected apislice-platform-gc-guard to deny deleting main Deployment app-system/%s, got: %v", config.OperatorDeploymentName, err)
+	}
+	err = impClients.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Delete(ctx, mainWebhookName, metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}})
+	if err == nil || !strings.Contains(err.Error(), "apislice-platform-gc-guard") {
+		t.Fatalf("expected apislice-platform-gc-guard to deny deleting main ValidatingWebhookConfiguration %s, got: %v", mainWebhookName, err)
 	}
 }
 

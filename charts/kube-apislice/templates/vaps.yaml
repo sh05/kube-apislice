@@ -18,7 +18,7 @@ spec:
       expression: >-
         ('system:masters' in request.userInfo.groups) ||
         ('kubeadm:cluster-admins' in request.userInfo.groups) ||
-        (request.userInfo.username == 'system:serviceaccount:{{ .Values.namespace }}:apislice-platform')
+        (request.userInfo.username == 'system:serviceaccount:{{ include "kube-apislice.namespace" . }}:apislice-platform')
     - name: isPreviewController
       expression: >-
         request.userInfo.username.matches('^system:serviceaccount:as-[a-z0-9-]+-system:.*$')
@@ -130,7 +130,7 @@ spec:
       - apiGroups: ["*"]
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE", "DELETE"]
-        resources: ["*"]
+        resources: ["*/*"]
         scope: "Namespaced"
   variables:
     - name: saNS
@@ -144,9 +144,10 @@ spec:
         'apislice.sh05.dev/preview-id' in namespaceObject.metadata.labels &&
         namespaceObject.metadata.labels['apislice.sh05.dev/preview-id'] == variables.previewID &&
         (request.namespace != variables.saNS ||
-         request.resource.resource == 'events' ||
-         (request.resource.group == 'coordination.k8s.io' && request.resource.resource == 'leases'))
-      message: "preview controller may only mutate namespaced resources inside namespaces carrying its exact apislice.sh05.dev/preview-id label (and may only emit events or leases inside its own system namespace)"
+         (request.subResource == '' &&
+          (request.resource.resource == 'events' ||
+           (request.resource.group == 'coordination.k8s.io' && request.resource.resource == 'leases'))))
+      message: "preview controller may only mutate namespaced resources (including subresources) inside namespaces carrying its exact apislice.sh05.dev/preview-id label (and may only emit events or leases inside its own system namespace)"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -168,21 +169,21 @@ spec:
   failurePolicy: Fail
   matchConditions:
     - name: is-apislice-platform-sa
-      expression: "request.userInfo.username == 'system:serviceaccount:{{ .Values.namespace }}:apislice-platform'"
+      expression: "request.userInfo.username == 'system:serviceaccount:{{ include "kube-apislice.namespace" . }}:apislice-platform'"
   matchConstraints:
     resourceRules:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["DELETE"]
-        resources: ["namespaces", "services", "secrets", "serviceaccounts"]
+        resources: ["namespaces", "services", "secrets", "serviceaccounts", "configmaps", "pods", "persistentvolumes", "nodes"]
       - apiGroups: ["apps"]
         apiVersions: ["v1"]
         operations: ["DELETE"]
-        resources: ["deployments"]
+        resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
       - apiGroups: ["networking.k8s.io"]
         apiVersions: ["v1"]
         operations: ["DELETE"]
-        resources: ["networkpolicies"]
+        resources: ["networkpolicies", "ingresses"]
       - apiGroups: ["apiextensions.k8s.io"]
         apiVersions: ["v1"]
         operations: ["DELETE"]
@@ -194,7 +195,11 @@ spec:
       - apiGroups: ["rbac.authorization.k8s.io"]
         apiVersions: ["v1"]
         operations: ["DELETE"]
-        resources: ["clusterroles", "clusterrolebindings"]
+        resources: ["clusterroles", "clusterrolebindings", "roles", "rolebindings"]
+      - apiGroups: ["cert-manager.io"]
+        apiVersions: ["v1"]
+        operations: ["DELETE"]
+        resources: ["certificates"]
   validations:
     - expression: >-
         (oldObject != null &&
@@ -231,12 +236,12 @@ spec:
   failurePolicy: Fail
   matchConditions:
     - name: in-platform-namespace
-      expression: "request.namespace == '{{ .Values.namespace }}'"
+      expression: "request.namespace == '{{ include "kube-apislice.namespace" . }}'"
     - name: not-platform-admin
       expression: >-
         !(('system:masters' in request.userInfo.groups) ||
           ('kubeadm:cluster-admins' in request.userInfo.groups) ||
-          (request.userInfo.username == 'system:serviceaccount:{{ .Values.namespace }}:apislice-platform'))
+          (request.userInfo.username == 'system:serviceaccount:{{ include "kube-apislice.namespace" . }}:apislice-platform'))
   matchConstraints:
     resourceRules:
       - apiGroups: [""]

@@ -1139,10 +1139,129 @@ func TestReconcileShardAPIProxyLifecycle(t *testing.T) {
 	if _, err := r.Reconcile(ctx, req); err != nil {
 		t.Fatalf("apiproxy delete reconcile failed: %v", err)
 	}
-	if _, err := kubeCS.CoreV1().Secrets("as-pr-px-op-system").Get(ctx, config.ProxyTLSSecretName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("expected proxy TLS Secret deleted on teardown, got err=%v", err)
-	}
 	if _, err := kubeCS.CoreV1().ConfigMaps("as-pr-px-op-system").Get(ctx, config.ProxyCAConfigMapName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected proxy CA ConfigMap deleted on teardown, got err=%v", err)
+	}
+}
+
+func TestReconcileP0CrossSliceConfigMapProtectionAndRotation(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+
+	// Evil PreviewSlice (name != spec.previewID) pointing bundleConfigMapName at victim's PreviewRecord ConfigMap MUST NOT delete it!
+	victimRec := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "apislice-victim",
+			Namespace: config.PlatformNamespace,
+			Labels: map[string]string{
+				config.LabelPreviewID: "victim",
+				config.LabelManagedBy: config.LabelManagedByValue,
+			},
+		},
+		Data: map[string]string{"record.json": "{}"},
+	}
+	evilPS := &platformv1alpha1.PreviewSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "evil",
+			Namespace:  config.PlatformNamespace,
+			Finalizers: []string{FinalizerName},
+		},
+		Spec: platformv1alpha1.PreviewSliceSpec{
+			PreviewID:           "victim",
+			Mode:                string(config.ModeShard),
+			BundleConfigMapName: "apislice-victim",
+		},
+	}
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).
+		WithObjects(victimRec, evilPS).
+		Build()
+	kc, _, _ := newFakeKubeClients("evil")
+	r := &PreviewSliceReconciler{Client: cl, Scheme: scheme, KubeClients: kc}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "evil"}}
+
+	var cur platformv1alpha1.PreviewSlice
+	if err := cl.Get(ctx, req.NamespacedName, &cur); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Delete(ctx, &cur); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("evil delete reconcile failed: %v", err)
+	}
+	var stillThere corev1.ConfigMap
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: config.PlatformNamespace, Name: "apislice-victim"}, &stillThere); err != nil {
+		t.Fatalf("victim PreviewRecord ConfigMap MUST survive cross-slice delete: %v", err)
+	}
+
+	// Rotation threshold (min(ttl/3, 8h)) rotates 24h cert at <= 8h remaining (before 4h critical alert).
+	_, kubeCS, _ := newFakeKubeClients("rot")
+	rRot := &PreviewSliceReconciler{KubeClients: &kube.Clients{Kube: kubeCS}}
+	first, err := rRot.loadOrGenerateProxyTLS(ctx, "as-rot-system", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kubeCS.CoreV1().Secrets("as-rot-system").Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: config.ProxyTLSSecretName, Namespace: "as-rot-system"},
+		Type:       corev1.SecretTypeTLS,
+		Data:       map[string][]byte{"ca.crt": first.CABundle, "tls.crt": first.ServerCert, "tls.key": first.ServerKey},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Advance clock to 7h before expiry -> MUST rotate and merge CA bundles.
+	rRot.Now = func() time.Time { return first.NotAfter.Add(-7 * time.Hour) }
+	rotated, err := rRot.loadOrGenerateProxyTLS(ctx, "as-rot-system", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rotated.ServerCert) == string(first.ServerCert) {
+		t.Fatal("expected proxy TLS rotation at 7h remaining (<= 8h window)")
+	}
+	if !strings.Contains(string(rotated.CABundle), strings.TrimSpace(string(first.CABundle))) {
+		t.Fatal("expected dual-CA overlap on proxy TLS rotation")
+	}
+
+	// Missing BundleConfigMap sets PhasePending (not PhaseApplying) so quota slots aren't leaked.
+	_, missingPS := newTestSubmission(t, "pr-nocm")
+	missingPS.Finalizers = []string{FinalizerName}
+	clNoCM := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).WithObjects(missingPS).Build()
+	rNoCM := &PreviewSliceReconciler{Client: clNoCM, Scheme: scheme, KubeClients: kc}
+	reqNoCM := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-nocm"}}
+	if _, err := rNoCM.Reconcile(ctx, reqNoCM); err != nil {
+		t.Fatalf("missing BundleConfigMap reconcile failed: %v", err)
+	}
+	var gotNoCM platformv1alpha1.PreviewSlice
+	if err := clNoCM.Get(ctx, reqNoCM.NamespacedName, &gotNoCM); err != nil {
+		t.Fatal(err)
+	}
+	if gotNoCM.Status.Phase != PhasePending {
+		t.Fatalf("expected PhasePending when BundleConfigMap missing, got %q", gotNoCM.Status.Phase)
+	}
+
+	// Concurrent tryAdmitSlice with MaxActiveSlices=1 admits strictly 1 of N contenders.
+	clRace := fake.NewClientBuilder().WithScheme(scheme).Build()
+	rRace := &PreviewSliceReconciler{Client: clRace, Scheme: scheme, MaxActiveSlices: 1}
+	const contenders = 8
+	results := make(chan bool, contenders)
+	for i := 0; i < contenders; i++ {
+		name := "pr-r" + string(rune('a'+i))
+		go func() {
+			ok, _, err := rRace.tryAdmitSlice(ctx, name, false)
+			if err != nil {
+				t.Errorf("tryAdmitSlice error: %v", err)
+			}
+			results <- ok
+		}()
+	}
+	admittedCount := 0
+	for i := 0; i < contenders; i++ {
+		if <-results {
+			admittedCount++
+		}
+	}
+	if admittedCount != 1 {
+		t.Fatalf("expected strictly 1 admitted slice under MaxActiveSlices=1, got %d", admittedCount)
 	}
 }

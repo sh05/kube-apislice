@@ -682,4 +682,69 @@ webhooks:
 			t.Fatalf("InjectMainProxyYAML output missing %q:\n%s", want, outStr)
 		}
 	}
+
+	// Verify Namespace comes before Secret/ConfigMap, multi-NS + multi-container injection works, and disabling proxy restores AutomountServiceAccountToken.
+	multiIn := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: op-a
+  namespace: ns-a
+spec:
+  template:
+    spec:
+      containers:
+        - name: manager
+          image: example.local/a:v1
+        - name: kube-rbac-proxy
+          image: example.local/rbac:v1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: op-b
+  namespace: ns-b
+spec:
+  template:
+    spec:
+      containers:
+        - name: manager
+          image: example.local/b:v1
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ns-a
+`
+	multiOut, err := InjectMainProxyYAML([]byte(multiIn), MainProxyInjectOptions{
+		Group:      "widgets.example.io",
+		ProxyImage: "example.local/apislice:e2e",
+	})
+	if err != nil {
+		t.Fatalf("InjectMainProxyYAML multi-ns: %v", err)
+	}
+	multiStr := string(multiOut)
+	if idxNS, idxSec := strings.Index(multiStr, "kind: Namespace"), strings.Index(multiStr, "kind: Secret"); idxNS < 0 || idxSec < 0 || idxNS > idxSec {
+		t.Fatalf("expected Namespace emitted before Secret (ns=%d sec=%d)", idxNS, idxSec)
+	}
+	if strings.Count(multiStr, "name: apislice-apiproxy-tls") != 2 {
+		t.Fatalf("expected ProxyTLSSecret emitted for both ns-a and ns-b:\n%s", multiStr)
+	}
+	if strings.Count(multiStr, "mountPath: /var/run/secrets/kubernetes.io/serviceaccount") < 5 {
+		t.Fatalf("expected projected SA mounted on sidecar + all app containers:\n%s", multiStr)
+	}
+
+	// Verify toggle true -> false cleans AutomountServiceAccountToken and annotation.
+	dep := &appsv1.Deployment{}
+	dep.Spec.Template.Spec.Containers = []corev1.Container{{Name: "manager"}}
+	injectProxySidecar(dep, proxySidecarOpts{Enabled: true, Image: "img", Port: 16443, Mode: "shard", Group: "g", CertPEM: []byte("cert")})
+	if dep.Spec.Template.Spec.AutomountServiceAccountToken == nil || *dep.Spec.Template.Spec.AutomountServiceAccountToken {
+		t.Fatalf("expected AutomountServiceAccountToken=false after enable")
+	}
+	injectProxySidecar(dep, proxySidecarOpts{Enabled: false})
+	if dep.Spec.Template.Spec.AutomountServiceAccountToken != nil {
+		t.Fatalf("expected AutomountServiceAccountToken cleared to nil after disable, got %v", *dep.Spec.Template.Spec.AutomountServiceAccountToken)
+	}
+	if _, exists := dep.Spec.Template.Annotations["apislice.sh05.dev/proxy-tls-sha256"]; exists {
+		t.Fatalf("expected proxy-tls-sha256 annotation cleared after disable")
+	}
 }

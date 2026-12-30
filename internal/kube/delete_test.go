@@ -373,3 +373,25 @@ func TestDeleteRejectsTamperedRecord(t *testing.T) {
 		}
 	})
 }
+
+func TestDeleteWebhooklessCertManagerDoesNotDeleteEmptyCertName(t *testing.T) {
+	ctx := context.Background()
+	clients, rec := setupFakeSlice(t, "pr-wlcm", config.ModeGroup, false, false)
+	rec.CertIssuerRef = &config.CertIssuerRef{Name: "staging-ca", Kind: "ClusterIssuer", Group: "cert-manager.io"}
+	rec.OwnedResources.TLSSecret = ""
+	rec.OwnedResources.TLSCertificate = ""
+	if err := state.Save(ctx, clients.Kube, rec); err != nil {
+		t.Fatal(err)
+	}
+	var deletedCerts []string
+	clients.Dynamic.(*dynfake.FakeDynamicClient).PrependReactor("delete", "certificates", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		deletedCerts = append(deletedCerts, a.(k8stesting.DeleteAction).GetName())
+		return true, nil, nil
+	})
+	if _, err := Delete(ctx, clients, DeleteOptions{PreviewID: "pr-wlcm", Timeout: 5 * time.Second}); err != nil {
+		t.Fatalf("webhookless cert-manager Delete failed: %v", err)
+	}
+	if len(deletedCerts) != 0 {
+		t.Fatalf("expected no certificate delete calls with empty name, got %v", deletedCerts)
+	}
+}

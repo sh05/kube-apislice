@@ -1,3 +1,7 @@
+{{- define "kube-apislice.namespace" -}}
+{{- .Values.namespace | default .Release.Namespace -}}
+{{- end -}}
+
 {{- define "kube-apislice.labels" -}}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/part-of: kube-apislice
@@ -14,4 +18,8 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | quote }}
 {{- define "kube-apislice.cliImage" -}}
 {{- $tag := .Values.gcCronJob.image.tag | default (printf "v%s" .Chart.AppVersion) -}}
 {{- printf "%s:%s" .Values.gcCronJob.image.repository $tag -}}
+{{- end -}}
+
+{{- define "kube-apislice.proxyImage" -}}
+{{- .Values.operator.proxyImage | default (include "kube-apislice.cliImage" .) -}}
 {{- end -}}

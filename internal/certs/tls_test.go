@@ -107,6 +107,11 @@ func TestGenerateWebhookTLSLongCNAndMergeCABundles(t *testing.T) {
 	if !bytes.Equal(bytes.TrimSpace(dedup), bytes.TrimSpace(b2.CABundle)) {
 		t.Fatalf("expected identical CA merge to stay deduplicated")
 	}
+	// Expired prevCA must be pruned relative to future 'now'.
+	pruned := MergeCABundlesAt(b1.CABundle, b2.CABundle, b1.NotAfter.Add(time.Minute))
+	if bytes.Contains(pruned, bytes.TrimSpace(b1.CABundle)) {
+		t.Fatalf("expected expired CA to be pruned from merged bundle")
+	}
 }
 
 func TestGenerateLocalhostTLSWithTTL(t *testing.T) {

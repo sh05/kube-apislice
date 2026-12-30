@@ -3,7 +3,7 @@ apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: apislice-operator
-  namespace: {{ .Values.namespace }}
+  namespace: {{ include "kube-apislice.namespace" . }}
   labels:
     app.kubernetes.io/name: apislice-operator
     {{- include "kube-apislice.labels" . | nindent 4 }}

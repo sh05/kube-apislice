@@ -5,8 +5,7 @@
   "additionalProperties": false,
   "properties": {
     "namespace": {
-      "type": "string",
-      "minLength": 1
+      "type": "string"
     },
     "createNamespace": {
       "type": "boolean"
@@ -77,8 +76,7 @@
           }
         },
         "proxyImage": {
-          "type": "string",
-          "minLength": 1
+          "type": "string"
         },
         "podAnnotations": {
           "type": "object",

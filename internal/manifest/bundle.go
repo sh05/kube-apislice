@@ -1116,7 +1116,7 @@ func injectProxySidecar(dep *appsv1.Deployment, proxy proxySidecarOpts) {
 		proxyTLSMount  = "/etc/apislice/proxy-tls"
 	)
 
-	// Strip prior proxy resources first so repeated normalization stays idempotent.
+	// Strip prior proxy resources across all containers so repeated normalization and disable toggles stay idempotent.
 	var keptInits []corev1.Container
 	for _, ic := range dep.Spec.Template.Spec.InitContainers {
 		if ic.Name == config.ProxySidecarName {
@@ -1135,26 +1135,34 @@ func injectProxySidecar(dep *appsv1.Deployment, proxy proxySidecarOpts) {
 	}
 	dep.Spec.Template.Spec.Volumes = keptVols
 
-	c := &dep.Spec.Template.Spec.Containers[0]
-	var keptMounts []corev1.VolumeMount
-	for _, m := range c.VolumeMounts {
-		if m.Name == volProxyTLS || m.Name == volUpstreamSA || m.Name == volClientSA {
-			continue
+	for i := range dep.Spec.Template.Spec.Containers {
+		c := &dep.Spec.Template.Spec.Containers[i]
+		var keptMounts []corev1.VolumeMount
+		for _, m := range c.VolumeMounts {
+			if m.Name == volProxyTLS || m.Name == volUpstreamSA || m.Name == volClientSA {
+				continue
+			}
+			keptMounts = append(keptMounts, m)
 		}
-		keptMounts = append(keptMounts, m)
-	}
-	c.VolumeMounts = keptMounts
+		c.VolumeMounts = keptMounts
 
-	var keptEnv []corev1.EnvVar
-	for _, e := range c.Env {
-		if e.Name == "KUBERNETES_SERVICE_HOST" || e.Name == "KUBERNETES_SERVICE_PORT" {
-			continue
+		var keptEnv []corev1.EnvVar
+		for _, e := range c.Env {
+			if e.Name == "KUBERNETES_SERVICE_HOST" || e.Name == "KUBERNETES_SERVICE_PORT" {
+				continue
+			}
+			keptEnv = append(keptEnv, e)
 		}
-		keptEnv = append(keptEnv, e)
+		c.Env = keptEnv
 	}
-	c.Env = keptEnv
 
 	if !proxy.Enabled {
+		if dep.Spec.Template.Spec.AutomountServiceAccountToken != nil && !*dep.Spec.Template.Spec.AutomountServiceAccountToken {
+			dep.Spec.Template.Spec.AutomountServiceAccountToken = nil
+		}
+		if dep.Spec.Template.Annotations != nil {
+			delete(dep.Spec.Template.Annotations, "apislice.sh05.dev/proxy-tls-sha256")
+		}
 		return
 	}
 
@@ -1184,13 +1192,16 @@ func injectProxySidecar(dep *appsv1.Deployment, proxy proxySidecarOpts) {
 		})
 	}
 
-	c.Env = upsertEnv(c.Env, "KUBERNETES_SERVICE_HOST", "127.0.0.1")
-	c.Env = upsertEnv(c.Env, "KUBERNETES_SERVICE_PORT", fmt.Sprintf("%d", port))
-	c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{
-		Name:      volClientSA,
-		MountPath: saMountPath,
-		ReadOnly:  true,
-	})
+	for i := range dep.Spec.Template.Spec.Containers {
+		c := &dep.Spec.Template.Spec.Containers[i]
+		c.Env = upsertEnv(c.Env, "KUBERNETES_SERVICE_HOST", "127.0.0.1")
+		c.Env = upsertEnv(c.Env, "KUBERNETES_SERVICE_PORT", fmt.Sprintf("%d", port))
+		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{
+			Name:      volClientSA,
+			MountPath: saMountPath,
+			ReadOnly:  true,
+		})
+	}
 
 	args := []string{
 		"apiproxy",
@@ -1232,6 +1243,9 @@ func injectProxySidecar(dep *appsv1.Deployment, proxy proxySidecarOpts) {
 			RunAsUser:                &runAsUser,
 			AllowPrivilegeEscalation: &falseVal,
 			ReadOnlyRootFilesystem:   &trueVal,
+			SeccompProfile: &corev1.SeccompProfile{
+				Type: corev1.SeccompProfileTypeRuntimeDefault,
+			},
 			Capabilities: &corev1.Capabilities{
 				Drop: []corev1.Capability{"ALL"},
 			},
@@ -1505,6 +1519,9 @@ func normalizeOperatorDeployment(
 		RunAsUser:                &containerRunAsUser,
 		AllowPrivilegeEscalation: &allowPrivilegeEscalation,
 		ReadOnlyRootFilesystem:   &readOnlyRootFS,
+		SeccompProfile: &corev1.SeccompProfile{
+			Type: corev1.SeccompProfileTypeRuntimeDefault,
+		},
 		Capabilities: &corev1.Capabilities{
 			Drop: []corev1.Capability{"ALL"},
 		},

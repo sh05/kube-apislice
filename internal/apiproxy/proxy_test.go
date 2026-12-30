@@ -3,6 +3,7 @@ package apiproxy
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -394,7 +395,8 @@ func TestRunEndToEndTLSAndHealthz(t *testing.T) {
 	}
 	client := &http.Client{
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+			ForceAttemptHTTP2: true,
+			TLSClientConfig:   &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
 		},
 	}
 	resp, err := client.Get("https://" + apiAddr + "/apis/widgets.example.io/v1alpha1/widgets")
@@ -404,6 +406,10 @@ func TestRunEndToEndTLSAndHealthz(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
+	if resp.ProtoMajor != 2 {
+		cancel()
+		t.Fatalf("expected HTTP/2 negotiated via ALPN, got proto=%s", resp.Proto)
+	}
 	if !strings.Contains(string(body), "apislice.sh05.dev%2Fpreview-id%3Dpr-run") {
 		cancel()
 		t.Fatalf("expected rewritten labelSelector in upstream query, got %s", body)
@@ -417,5 +423,216 @@ func TestRunEndToEndTLSAndHealthz(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for graceful shutdown")
+	}
+}
+
+func TestTLSCertReloaderReloadsUpdatedFiles(t *testing.T) {
+	dir := t.TempDir()
+	b1, err := certs.GenerateLocalhostTLSWithTTL("as-rel-system", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := certs.GenerateLocalhostTLSWithTTL("as-rel-system", 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile := filepath.Join(dir, "tls.crt")
+	keyFile := filepath.Join(dir, "tls.key")
+	if err := os.WriteFile(certFile, b1.ServerCert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, b1.ServerKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloader, err := newTLSCertReloader(certFile, keyFile)
+	if err != nil {
+		t.Fatalf("newTLSCertReloader: %v", err)
+	}
+	got1, err := reloader.GetCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(certFile, b2.ServerCert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, b2.ServerKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(certFile, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(keyFile, future, future); err != nil {
+		t.Fatal(err)
+	}
+	reloader.mu.Lock()
+	reloader.lastCheck = time.Now().Add(-10 * time.Second)
+	reloader.mu.Unlock()
+	got2, err := reloader.GetCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(got1.Certificate[0], got2.Certificate[0]) {
+		t.Fatal("expected tlsCertReloader to reload updated cert/key files")
+	}
+}
+
+func TestSingleItemSecurityHardening(t *testing.T) {
+	items := map[string]string{
+		"/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/mine":  `{"metadata":{"name":"mine","namespace":"as-pr-a-team-alpha","labels":{"apislice.sh05.dev/preview-id":"pr-a"}}}`,
+		"/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/other": `{"metadata":{"name":"other","namespace":"as-pr-a-team-alpha","labels":{"apislice.sh05.dev/preview-id":"pr-b"}}}`,
+		"/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/bad":   `not-json`,
+		"/apis/widgets.example.io/v1alpha1/namespaces/team-alpha/widgets/main-obj":      `{"metadata":{"name":"main-obj","namespace":"team-alpha"}}`,
+		"/apis/widgets.example.io/v1alpha1/namespaces/team-alpha/widgets/labeled":       `{"metadata":{"name":"labeled","namespace":"team-alpha","labels":{"apislice.sh05.dev/preview-id":"pr-a"}}}`,
+		"/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/table": `{"kind":"Table","metadata":{},"rows":[]}`,
+	}
+	var lastQuery string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastQuery = r.URL.RawQuery
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/watch/") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
+		body, ok := items[r.URL.Path]
+		if !ok {
+			writeStatusJSON(w, http.StatusNotFound, "NotFound", "missing")
+			return
+		}
+		if (r.URL.Path == "/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/other" ||
+			r.URL.Path == "/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/mine") && r.URL.Query().Get("forceGzip") == "1" {
+			var buf bytes.Buffer
+			zw := gzip.NewWriter(&buf)
+			_, _ = zw.Write([]byte(body))
+			_ = zw.Close()
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(buf.Bytes())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer upstream.Close()
+	u, _ := url.Parse(upstream.URL)
+
+	shardH, _ := NewHandler(Config{
+		Mode:                   "shard",
+		Group:                  "widgets.example.io",
+		PreviewID:              "pr-a",
+		ManagedNamespacePrefix: "as-pr-a-",
+	}, u, upstream.Client().Transport)
+	shardSrv := httptest.NewServer(shardH)
+	defer shardSrv.Close()
+
+	mainH, _ := NewHandler(Config{
+		Mode:  "main",
+		Group: "widgets.example.io",
+	}, u, upstream.Client().Transport)
+	mainSrv := httptest.NewServer(mainH)
+	defer mainSrv.Close()
+
+	// 1) Gzipped foreign item must NOT fail open, and gzipped own item returns valid decompressed JSON without Content-Encoding.
+	req, _ := http.NewRequest(http.MethodGet, shardSrv.URL+"/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/other?forceGzip=1", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on gzipped foreign item, got %d", resp.StatusCode)
+	}
+	ownGzipReq, _ := http.NewRequest(http.MethodGet, shardSrv.URL+"/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/mine?forceGzip=1", nil)
+	ownGzipReq.Header.Set("Accept-Encoding", "gzip")
+	ownResp, err := http.DefaultClient.Do(ownGzipReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownBody, _ := io.ReadAll(ownResp.Body)
+	_ = ownResp.Body.Close()
+	if ownResp.StatusCode != http.StatusOK || ownResp.Header.Get("Content-Encoding") != "" || !strings.Contains(string(ownBody), `"name":"mine"`) {
+		t.Fatalf("expected 200 decompressed JSON on gzipped own item, got status=%d encoding=%q body=%q", ownResp.StatusCode, ownResp.Header.Get("Content-Encoding"), string(ownBody))
+	}
+
+	// 2) ?watch=false must still go through item isolation (404).
+	resp, err = http.Get(shardSrv.URL + "/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/other?watch=false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on ?watch=false foreign item, got %d", resp.StatusCode)
+	}
+
+	// 3) as=Table Accept header rejected (406), and upstream Table / invalid JSON fail closed (502).
+	tableReq, _ := http.NewRequest(http.MethodGet, shardSrv.URL+"/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/mine", nil)
+	tableReq.Header.Set("Accept", "application/json;as=Table;g=meta.k8s.io;v=v1")
+	resp, err = http.DefaultClient.Do(tableReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotAcceptable {
+		t.Fatalf("expected 406 on as=Table Accept, got %d", resp.StatusCode)
+	}
+	for _, p := range []string{"bad", "table"} {
+		resp, err = http.Get(shardSrv.URL + "/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/" + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 fail-closed for %s, got %d", p, resp.StatusCode)
+		}
+	}
+
+	// 4) HEAD foreign item returns 404; own item returns 200.
+	headForeign, _ := http.NewRequest(http.MethodHead, shardSrv.URL+"/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/other", nil)
+	resp, err = http.DefaultClient.Do(headForeign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on HEAD foreign item, got %d", resp.StatusCode)
+	}
+
+	// 5) Legacy /watch/ path receives labelSelector injection.
+	resp, err = http.Get(shardSrv.URL + "/apis/widgets.example.io/v1alpha1/watch/widgets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	q, _ := url.ParseQuery(lastQuery)
+	if q.Get("labelSelector") != config.LabelPreviewID+"=pr-a" {
+		t.Fatalf("expected labelSelector on legacy /watch/, got %q", lastQuery)
+	}
+
+	// 6) Mutating verbs (PATCH/DELETE/PUT) on foreign/subresource items are blocked (404).
+	for _, tc := range []struct {
+		method string
+		url    string
+		want   int
+	}{
+		{http.MethodPatch, mainSrv.URL + "/apis/widgets.example.io/v1alpha1/namespaces/team-alpha/widgets/labeled/status", http.StatusNotFound},
+		{http.MethodDelete, shardSrv.URL + "/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/other", http.StatusNotFound},
+		{http.MethodPut, shardSrv.URL + "/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/other", http.StatusNotFound},
+		{http.MethodPatch, shardSrv.URL + "/apis/widgets.example.io/v1alpha1/namespaces/as-pr-a-team-alpha/widgets/mine/status", http.StatusOK},
+		{http.MethodPatch, mainSrv.URL + "/apis/widgets.example.io/v1alpha1/namespaces/team-alpha/widgets/main-obj/status", http.StatusOK},
+	} {
+		req, _ := http.NewRequest(tc.method, tc.url, strings.NewReader(`{}`))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("%s %s status=%d want=%d", tc.method, tc.url, resp.StatusCode, tc.want)
+		}
 	}
 }

@@ -99,6 +99,13 @@ func SetBundleConfigMapDoc(cm *corev1.ConfigMap, docName string, content []byte)
 	return nil
 }
 
+// SubmissionOptions passes resolved CLI overrides into BuildPreviewSliceSubmissionWithOptions.
+type SubmissionOptions struct {
+	// APIProxy, when non-nil, overrides target.APIProxy directly.
+	// Leave Image empty when the user did not explicitly set an image so operator --proxy-image applies.
+	APIProxy *config.APIProxyConfig
+}
+
 // BuildPreviewSliceSubmission packages a rendered Bundle (excluding TLS Secrets) into a BundleConfigMap
 // and matching PreviewSlice CR for low-privilege CI submission to apislice-operator.
 func BuildPreviewSliceSubmission(
@@ -106,6 +113,18 @@ func BuildPreviewSliceSubmission(
 	rec *state.PreviewRecord,
 	target *config.TargetConfig,
 	certTTL time.Duration,
+) (*corev1.ConfigMap, *platformv1alpha1.PreviewSlice, error) {
+	return BuildPreviewSliceSubmissionWithOptions(bundle, rec, target, certTTL, SubmissionOptions{})
+}
+
+// BuildPreviewSliceSubmissionWithOptions packages a rendered Bundle into a clean, reversible
+// BundleConfigMap (stripping injected apiproxy sidecar mutations) and matching PreviewSlice CR.
+func BuildPreviewSliceSubmissionWithOptions(
+	bundle *Bundle,
+	rec *state.PreviewRecord,
+	target *config.TargetConfig,
+	certTTL time.Duration,
+	opts SubmissionOptions,
 ) (*corev1.ConfigMap, *platformv1alpha1.PreviewSlice, error) {
 	if bundle == nil || rec == nil || target == nil {
 		return nil, nil, fmt.Errorf("bundle, record, and target are required")
@@ -134,7 +153,10 @@ func BuildPreviewSliceSubmission(
 		rawDocs["clusterrole.yaml"] = b
 	}
 	if bundle.Deployment != nil {
-		b, err := yaml.Marshal(bundle.Deployment)
+		// Store a clean, pre-proxy-injection Deployment template so toggling apiProxy true->false is reversible.
+		cleanDep := bundle.Deployment.DeepCopy()
+		injectProxySidecar(cleanDep, proxySidecarOpts{Enabled: false})
+		b, err := yaml.Marshal(cleanDep)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -259,13 +281,32 @@ func BuildPreviewSliceSubmission(
 	}
 
 	var apiProxySpec *platformv1alpha1.PreviewSliceAPIProxy
-	if bundle.ProxyCAConfigMap != nil || (target.APIProxy != nil && target.APIProxy.Enabled) {
-		eff := target.EffectiveAPIProxy()
+	if opts.APIProxy != nil {
+		if opts.APIProxy.Enabled {
+			apiProxySpec = &platformv1alpha1.PreviewSliceAPIProxy{
+				Enabled:           true,
+				Image:             strings.TrimSpace(opts.APIProxy.Image),
+				Port:              opts.APIProxy.Port,
+				RewriteNamespaces: opts.APIProxy.RewriteNamespaces,
+			}
+		}
+	} else if bundle.ProxyCAConfigMap != nil || (target.APIProxy != nil && target.APIProxy.Enabled) {
+		var rawImg string
+		var rawPort int32
+		var rawRewrite bool
+		if target.APIProxy != nil {
+			rawImg = strings.TrimSpace(target.APIProxy.Image)
+			rawPort = target.APIProxy.Port
+			rawRewrite = target.APIProxy.RewriteNamespaces
+		}
+		if rawPort <= 0 {
+			rawPort = config.DefaultProxyPort
+		}
 		apiProxySpec = &platformv1alpha1.PreviewSliceAPIProxy{
 			Enabled:           true,
-			Image:             eff.Image,
-			Port:              eff.Port,
-			RewriteNamespaces: eff.RewriteNamespaces,
+			Image:             rawImg,
+			Port:              rawPort,
+			RewriteNamespaces: rawRewrite,
 		}
 	}
 

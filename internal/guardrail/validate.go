@@ -1,8 +1,12 @@
 package guardrail
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
+	"net"
 	"slices"
+	"strconv"
 	"strings"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -251,6 +255,12 @@ func validateWorkloadResources(
 	if podSpec.ShareProcessNamespace != nil && *podSpec.ShareProcessNamespace {
 		add("%s pod spec shareProcessNamespace is forbidden", owner)
 	}
+	if strings.TrimSpace(podSpec.NodeName) != "" {
+		add("%s pod spec nodeName %q is forbidden", owner, podSpec.NodeName)
+	}
+	if strings.TrimSpace(podSpec.PriorityClassName) != "" {
+		add("%s pod spec priorityClassName %q is forbidden", owner, podSpec.PriorityClassName)
+	}
 	if opts.APIProxyEnabled {
 		if bundle.ProxyTLSSecret == nil {
 			add("ProxyTLSSecret is missing when APIProxyEnabled is true")
@@ -267,6 +277,9 @@ func validateWorkloadResources(
 			}
 			if ps.Labels[applyset.LabelPartOf] != bundle.ApplySetID {
 				add("ProxyTLSSecret/%s missing label %s=%q", ps.Name, applyset.LabelPartOf, bundle.ApplySetID)
+			}
+			if len(ps.Data["tls.crt"]) == 0 || len(ps.Data["tls.key"]) == 0 {
+				add("ProxyTLSSecret/%s must contain non-empty tls.crt and tls.key", ps.Name)
 			}
 		}
 		if bundle.ProxyCAConfigMap == nil {
@@ -285,7 +298,14 @@ func validateWorkloadResources(
 			if pc.Labels[applyset.LabelPartOf] != bundle.ApplySetID {
 				add("ProxyCAConfigMap/%s missing label %s=%q", pc.Name, applyset.LabelPartOf, bundle.ApplySetID)
 			}
+			if !hasValidPEMCert(pc.Data["ca.crt"]) {
+				add("ProxyCAConfigMap/%s data[ca.crt] must contain a valid PEM certificate", pc.Name)
+			}
 		}
+		if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
+			add("%s pod spec automountServiceAccountToken must be false when APIProxyEnabled is true", owner)
+		}
+		var proxyListenPort string
 		if len(podSpec.InitContainers) != 1 {
 			add("%s pod spec must define exactly 1 native sidecar initContainer (%s) when APIProxyEnabled is true (got %d)", owner, config.ProxySidecarName, len(podSpec.InitContainers))
 		} else {
@@ -296,10 +316,26 @@ func validateWorkloadResources(
 			if ic.RestartPolicy == nil || *ic.RestartPolicy != corev1.ContainerRestartPolicyAlways {
 				add("%s initContainer %q must set restartPolicy=Always", owner, ic.Name)
 			}
+			if len(ic.Command) > 0 {
+				add("%s initContainer %q command override is forbidden (got %v)", owner, ic.Name, ic.Command)
+			}
 			if len(ic.Args) == 0 || ic.Args[0] != "apiproxy" {
 				add("%s initContainer %q args[0] must be \"apiproxy\" (got %v)", owner, ic.Name, ic.Args)
+			} else {
+				proxyListenPort = validateProxySidecarArgs(owner+" initContainer "+ic.Name, ic.Args, opts, bundle.Mode, add)
 			}
 			validateContainerSecurityContext(owner+" initContainer", ic, add)
+			validateContainerHardening(owner+" initContainer", ic, add)
+		}
+		if len(podSpec.Containers) == 1 && proxyListenPort != "" {
+			gotHost, hasHost := envValue(podSpec.Containers[0].Env, "KUBERNETES_SERVICE_HOST")
+			gotPort, hasPort := envValue(podSpec.Containers[0].Env, "KUBERNETES_SERVICE_PORT")
+			if !hasHost || gotHost != "127.0.0.1" {
+				add("%s container %q env KUBERNETES_SERVICE_HOST must equal \"127.0.0.1\" when APIProxyEnabled is true (got %q)", owner, podSpec.Containers[0].Name, gotHost)
+			}
+			if !hasPort || gotPort != proxyListenPort {
+				add("%s container %q env KUBERNETES_SERVICE_PORT must equal %q when APIProxyEnabled is true (got %q)", owner, podSpec.Containers[0].Name, proxyListenPort, gotPort)
+			}
 		}
 	} else {
 		if bundle.ProxyTLSSecret != nil {
@@ -330,22 +366,28 @@ func validateWorkloadResources(
 		add("%s pod spec must define exactly 1 container (got %d)", owner, len(podSpec.Containers))
 	} else {
 		validateContainerSecurityContext(owner+" container", podSpec.Containers[0], add)
+		validateContainerHardening(owner+" container", podSpec.Containers[0], add)
 	}
 
 	for i, v := range podSpec.Volumes {
-		if v.HostPath != nil {
+		switch {
+		case v.HostPath != nil:
 			add("%s volumes[%d] (%s): hostPath is forbidden", owner, i, v.Name)
-		}
-		if v.Secret != nil && v.Secret.SecretName != tlsSecretName &&
-			(!opts.APIProxyEnabled || v.Secret.SecretName != config.ProxyTLSSecretName) {
-			add("%s volumes[%d] (%s): secret volume %q is forbidden (only %q is allowed)", owner, i, v.Name, v.Secret.SecretName, tlsSecretName)
-		}
-		if v.Projected != nil {
+		case v.Secret != nil:
+			if v.Secret.SecretName != tlsSecretName &&
+				(!opts.APIProxyEnabled || v.Secret.SecretName != config.ProxyTLSSecretName) {
+				add("%s volumes[%d] (%s): secret volume %q is forbidden (only %q is allowed)", owner, i, v.Name, v.Secret.SecretName, tlsSecretName)
+			}
+		case v.ConfigMap != nil, v.EmptyDir != nil, v.DownwardAPI != nil:
+			// Allowed volume sources.
+		case v.Projected != nil:
 			for j, src := range v.Projected.Sources {
 				if src.Secret != nil {
 					add("%s volumes[%d].sources[%d] (%s): secret projection in projected volume is forbidden", owner, i, j, v.Name)
 				}
 			}
+		default:
+			add("%s volumes[%d] (%s): unsupported volume source (only Secret, ConfigMap, EmptyDir, DownwardAPI, and Projected are allowed)", owner, i, v.Name)
 		}
 	}
 
@@ -398,6 +440,104 @@ func validateContainerSecurityContext(ownerPrefix string, c corev1.Container, ad
 	if sc.Capabilities != nil && len(sc.Capabilities.Add) > 0 {
 		add("%s %q securityContext.capabilities.add is forbidden (got %v)", ownerPrefix, c.Name, sc.Capabilities.Add)
 	}
+}
+
+func validateContainerHardening(ownerPrefix string, c corev1.Container, add func(string, ...any)) {
+	for i, ef := range c.EnvFrom {
+		if ef.SecretRef != nil {
+			add("%s %q envFrom[%d].secretRef (%s) is forbidden", ownerPrefix, c.Name, i, ef.SecretRef.Name)
+		}
+	}
+	for i, env := range c.Env {
+		if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
+			add("%s %q env[%d] (%s) valueFrom.secretKeyRef (%s) is forbidden", ownerPrefix, c.Name, i, env.Name, env.ValueFrom.SecretKeyRef.Name)
+		}
+	}
+	for i, p := range c.Ports {
+		if p.HostPort != 0 {
+			add("%s %q ports[%d] hostPort=%d is forbidden", ownerPrefix, c.Name, i, p.HostPort)
+		}
+	}
+}
+
+func envValue(envs []corev1.EnvVar, name string) (string, bool) {
+	for _, e := range envs {
+		if e.Name == name {
+			return e.Value, e.ValueFrom == nil
+		}
+	}
+	return "", false
+}
+
+func hasValidPEMCert(raw string) bool {
+	rest := []byte(strings.TrimSpace(raw))
+	for len(rest) > 0 {
+		block, next := pem.Decode(rest)
+		if block == nil {
+			return false
+		}
+		rest = next
+		if block.Type == "CERTIFICATE" {
+			if _, err := x509.ParseCertificate(block.Bytes); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validateProxySidecarArgs(owner string, args []string, opts ValidateOptions, bundleMode config.SliceMode, add func(string, ...any)) string {
+	effectiveMode := opts.Mode
+	if effectiveMode == "" || effectiveMode == config.ModeAuto {
+		effectiveMode = bundleMode
+	}
+	if effectiveMode == "" || effectiveMode == config.ModeAuto {
+		effectiveMode = config.ModeGroup
+	}
+	var listenAddr, gotMode, gotPreviewID, gotGroup string
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		parseFlag := func(flag string) (string, bool) {
+			if strings.HasPrefix(a, flag+"=") {
+				return strings.TrimPrefix(a, flag+"="), true
+			}
+			if a == flag && i+1 < len(args) {
+				i++
+				return args[i], true
+			}
+			return "", false
+		}
+		if v, ok := parseFlag("--listen"); ok {
+			listenAddr = v
+		} else if v, ok := parseFlag("--mode"); ok {
+			gotMode = v
+		} else if v, ok := parseFlag("--preview-id"); ok {
+			gotPreviewID = v
+		} else if v, ok := parseFlag("--group"); ok {
+			gotGroup = v
+		}
+	}
+	var listenPort string
+	host, portStr, splitErr := net.SplitHostPort(listenAddr)
+	if splitErr != nil || host != "127.0.0.1" {
+		add("%s --listen must bind strictly to 127.0.0.1:<port> (got %q)", owner, listenAddr)
+	} else if port, err := strconv.Atoi(portStr); err != nil || port < 1024 || port > 65534 {
+		add("%s --listen port must be within 1024..65534 (got %q)", owner, portStr)
+	} else {
+		listenPort = portStr
+	}
+	if gotMode != string(effectiveMode) {
+		add("%s --mode must equal %q (got %q)", owner, effectiveMode, gotMode)
+	}
+	if effectiveMode == config.ModeShard {
+		if gotPreviewID != opts.PreviewID {
+			add("%s --preview-id must equal %q in shard mode (got %q)", owner, opts.PreviewID, gotPreviewID)
+		}
+		if gotGroup != opts.BaseGroup {
+			add("%s --group must equal %q in shard mode (got %q)", owner, opts.BaseGroup, gotGroup)
+		}
+	}
+	return listenPort
 }
 
 func validateTLS(bundle *manifest.Bundle, opts ValidateOptions, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
@@ -610,6 +750,9 @@ func validateRBAC(
 		},
 		"apps": {
 			"deployments": true,
+		},
+		"coordination.k8s.io": {
+			"leases": true,
 		},
 	}
 	// Merge declared extra allowed resources while refusing forbidden groups/resources/wildcards.

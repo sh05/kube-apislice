@@ -289,7 +289,10 @@ func discoverOperatorConfig(absSource string) *config.OperatorConfig {
 		if err == io.EOF {
 			break
 		}
-		if err != nil || len(m) == 0 {
+		if err != nil {
+			break
+		}
+		if len(m) == 0 {
 			continue
 		}
 		b, err := yaml.Marshal(m)
@@ -355,7 +358,10 @@ func applySampleProbeSpecs(sampleDir, baseGroup string, crds []config.CRDConfig)
 			if err == io.EOF {
 				break
 			}
-			if err != nil || len(m) == 0 {
+			if err != nil {
+				break
+			}
+			if len(m) == 0 {
 				continue
 			}
 			u := unstructured.Unstructured{Object: m}

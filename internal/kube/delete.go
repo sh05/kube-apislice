@@ -316,14 +316,16 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 			}
 		}
 	}
-	if rec.OwnedResources.TLSCertificate != "" || rec.CertIssuerRef != nil {
+	if rec.OwnedResources.TLSCertificate != "" || (rec.CertIssuerRef != nil && rec.OwnedResources.TLSSecret != "") {
 		certName := rec.OwnedResources.TLSCertificate
 		if certName == "" {
 			certName = rec.OwnedResources.TLSSecret
 		}
-		if err := clients.Dynamic.Resource(certificateGVR).Namespace(expectedSysNS).Delete(ctx, certName, metav1.DeleteOptions{}); err != nil &&
-			!apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
-			return rec, fmt.Errorf("delete cert-manager Certificate: %w", err)
+		if certName != "" {
+			if err := clients.Dynamic.Resource(certificateGVR).Namespace(expectedSysNS).Delete(ctx, certName, metav1.DeleteOptions{}); err != nil &&
+				!apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
+				return rec, fmt.Errorf("delete cert-manager Certificate: %w", err)
+			}
 		}
 	}
 	if rec.OwnedResources.ProxyTLSSecret != "" {
