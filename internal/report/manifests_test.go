@@ -816,6 +816,7 @@ func TestBilingualDocsParityAndCIHygiene(t *testing.T) {
 		{"README.md", "README.ja.md"},
 		{filepath.Join("docs", "onboarding.md"), filepath.Join("docs", "onboarding.ja.md")},
 		{filepath.Join("docs", "threat-model.md"), filepath.Join("docs", "threat-model.ja.md")},
+		{filepath.Join("docs", "codebase-guide.md"), filepath.Join("docs", "codebase-guide.ja.md")},
 		{"SECURITY.md", "SECURITY.ja.md"},
 		{"CONTRIBUTING.md", "CONTRIBUTING.ja.md"},
 		{"CODE_OF_CONDUCT.md", "CODE_OF_CONDUCT.ja.md"},
@@ -836,6 +837,29 @@ func TestBilingualDocsParityAndCIHygiene(t *testing.T) {
 		}
 		if !strings.Contains(string(jaBytes), enBase) {
 			t.Fatalf("%s missing link to English counterpart %s", pair[1], enBase)
+		}
+	}
+
+	// Verify all relative Markdown links inside docs/codebase-guide*.md resolve to real files/dirs.
+	guideLinkRe := regexp.MustCompile(`\]\(([^)#\s]+)`)
+	for _, rel := range []string{filepath.Join("docs", "codebase-guide.md"), filepath.Join("docs", "codebase-guide.ja.md")} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		matches := guideLinkRe.FindAllStringSubmatch(string(raw), -1)
+		if len(matches) == 0 {
+			t.Fatalf("%s expected relative repository links", rel)
+		}
+		for _, m := range matches {
+			link := m[1]
+			if strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") || strings.HasPrefix(link, "#") {
+				continue
+			}
+			target := filepath.Join(repoRoot, "docs", filepath.FromSlash(link))
+			if _, err := os.Stat(target); err != nil {
+				t.Fatalf("%s has broken relative link %q (resolved %s): %v", rel, link, target, err)
+			}
 		}
 	}
 

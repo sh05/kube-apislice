@@ -162,6 +162,7 @@ flowchart LR
 | [`schemas/apislice.schema.json`](schemas/apislice.schema.json) | `apislice.yaml` 用 JSON Schema（Draft 2020-12、VS Code / Neovim 補完対応） |
 | [`docs/onboarding.ja.md`](docs/onboarding.ja.md) / [`docs/onboarding.md`](docs/onboarding.md) | 既存 Kubebuilder / Operator SDK プロジェクトへの 5 分導入ガイド（日本語 / 英語） |
 | [`docs/threat-model.ja.md`](docs/threat-model.ja.md) / [`docs/threat-model.md`](docs/threat-model.md) | 脅威モデルと 13 シナリオ多層防御マトリクス（日本語 / 英語、VAP 自己評価免除明記） |
+| [`docs/codebase-guide.ja.md`](docs/codebase-guide.ja.md) / [`docs/codebase-guide.md`](docs/codebase-guide.md) | リポジトリの歩き方・コードの読み方（日本語 / 英語、Mermaid 図・15 パッケージマップ・`v0.1.0` レビュー急所） |
 | [`deploy/base/`](deploy/base/) | 共通基盤 Kustomize（`Namespace/apislice-system`・`SA/apislice-platform`・5 種のプラットフォーム VAP）とルート [`deploy/kustomization.yaml`](deploy/kustomization.yaml)（本番統合スタック） |
 | [`deploy/operator/`](deploy/operator/) | `PreviewSlice` CRD、`manager.yaml`（`:8080/metrics`・`:v0.1.0`・`--proxy-image`）、`ci-submitter-rbac.yaml`、`kustomization.yaml`（`../base` 参照） |
 | [`deploy/platform/gc-cronjob.yaml`](deploy/platform/gc-cronjob.yaml) | `apislice-system/apislice-gc` CronJob・RBAC マニフェスト（`kustomization.yaml` は `../base` 参照） |
