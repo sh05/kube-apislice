@@ -3,6 +3,7 @@
 English | [日本語](CONTRIBUTING.ja.md)
 
 Thank you for contributing to `kube-apislice`! Please review these rules and workflows before opening a Pull Request.
+For a guided tour of the codebase architecture and package layout, see [docs/codebase-guide.md](docs/codebase-guide.md) ([日本語](docs/codebase-guide.ja.md)).
 
 ## Safety Rules
 
@@ -42,7 +43,7 @@ make kind-down
 ## Guidelines
 
 - Keep `examples/app-operator/*.go` compatible with `e2e/fixtures/pr-*.patch`.
-- **Bilingual Documentation Parity**: Every standalone Markdown document has an English (`*.md`) and a Japanese (`*.ja.md`) counterpart with bidirectional language switcher links at the top. When modifying any standalone doc (`README.md`, `docs/onboarding.md`, `docs/threat-model.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`), update both versions in the same PR. Automated drift tests in `internal/report/manifests_test.go` enforce link and invariant parity.
+- **Bilingual Documentation Parity**: Every standalone Markdown document has an English (`*.md`) and a Japanese (`*.ja.md`) counterpart with bidirectional language switcher links at the top. When modifying any standalone doc (`README.md`, `docs/onboarding.md`, `docs/threat-model.md`, `docs/codebase-guide.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`), update both versions in the same PR. Automated drift tests in `internal/report/manifests_test.go` enforce link and invariant parity.
 - Report security vulnerabilities privately via [SECURITY.md](SECURITY.md), never in public issues.
 
 ## PR Checklist
