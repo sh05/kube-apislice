@@ -44,6 +44,7 @@ func cmdRender(ctx context.Context, args []string) error {
 	if *sf.id == "" || *out == "" {
 		return fmt.Errorf("--id and --out are required")
 	}
+	defer withPlatformNamespace(*sf.platformNS)()
 	prepOpts, img, err := sf.toPrepareOptions(fs, *out)
 	if err != nil {
 		return err

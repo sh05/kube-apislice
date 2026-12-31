@@ -94,7 +94,7 @@ flowchart LR
     subgraph Shared["Un-duplicated Shared Staging"]
       VAP["ValidatingAdmissionPolicy<br/>(staging-deployment-policy)"]
       SPC["staging-policy-controller<br/>(Service -> NetworkPolicy)"]
-      FENCE["Platform VAPs<br/>(routing-label / namespace / workload fencing)"]
+      FENCE["5 Platform VAPs<br/>(routing-label / namespace / workload / gc-guard / state-guard)"]
     end
 
     Main["main (workloads.example.io)<br/>app-system -> team-alpha, team-beta<br/>-> payments-rt"]
@@ -133,7 +133,7 @@ flowchart LR
 
 | パス | 責務 |
 |---|---|
-| [`cmd/apislice/main.go`](cmd/apislice/main.go) | プラットフォーム CLI（`render` / `apply` / `wait` / `status` / `list` / `delete` / `gc` / `doctor` / `version`、`--cert-ttl`・`--emit-cr`・`--markdown` 出力対応） |
+| [`cmd/apislice/main.go`](cmd/apislice/main.go) | プラットフォーム CLI（分割ファイル群: `cmd_lifecycle.go` / `cmd_ops.go` / `cmd_proxy.go` / `completion.go`。全 16 サブコマンド: `render` / `diff` / `apply` / `wait` / `status` / `list` / `delete` / `gc` / `extend` / `logs` / `doctor` / `init` / `apiproxy` / `inject-proxy` / `completion` / `version`） |
 | [`cmd/apislice-operator/main.go`](cmd/apislice-operator/main.go) | `apislice-system` 内の `PreviewSlice` CRD を監視・Reconcile するインクラスタ Platform Operator（`:8080/metrics` 公開、`-version` 対応） |
 | [`cmd/staging-policy-controller/main.go`](cmd/staging-policy-controller/main.go) | 複製しない共有ステージング Controller（`staging.example.io/expose=true` な `Service` から `NetworkPolicy` を生成・注釈） |
 | [`api/v1alpha1/previewslice_types.go`](api/v1alpha1/previewslice_types.go) | `platform.apislice.sh05.dev/v1alpha1` `PreviewSlice` CRD 型定義 |
@@ -181,7 +181,7 @@ flowchart LR
 | [`SECURITY.ja.md`](SECURITY.ja.md) / [`SECURITY.md`](SECURITY.md) | OSS 向けセキュリティポリシー（日本語 / 英語、5 種 VAP・Private Vulnerability Reporting） |
 | [`examples/app-operator/`](examples/app-operator/) | 固定検証ターゲット（CRD 2 種: `AppWorkload` / `AppRoute`、Webhook 2 種、Kustomize overlay `config/apislice`、`apislice.yaml`） |
 | [`examples/vanilla-operator/`](examples/vanilla-operator/) | **プロダクション Go コード変更ゼロ** の標準 Kubebuilder 風 Operator（`Widget` CRD・Webhook なし・`apislice apiproxy` 連携検証用） |
-| [`e2e/e2e_test.go`](e2e/e2e_test.go) | 分離 `kind` クラスタ上で Proof #1〜#10（複数 CRD・Kustomize・ApplySet prune・VAP impersonation・自動 sharding・conversion webhook & 削除時 backend 維持・GC CronJob & Markdown・`PreviewSlice` CRD & `apislice-operator`・Helm Chart 実 API Server SSA dry-run 検証・`vanilla-operator` の `group`/`shard` 両モード無改造動作）を自動検証する E2E テスト |
+| [`e2e/e2e_test.go`](e2e/e2e_test.go) | 分離 `kind` クラスタ上で Proof #1〜#11（複数 CRD・Kustomize・ApplySet prune・VAP impersonation・自動 sharding・conversion webhook & 削除時 backend 維持・GC CronJob & Markdown・`PreviewSlice` CRD & `apislice-operator`・Helm Chart 実 API Server SSA dry-run 検証・`vanilla-operator` の `group`/`shard` 両モード無改造動作・`PreviewSlice` + `apiProxy` + `NetworkPolicy` + `logs --container` + `status --from-previewslice --events`）を自動検証する E2E テスト |
 | [`e2e/fixtures/`](e2e/fixtures/) | `demo-app`（最小 HTTP サーバ）および `pr-a.patch` / `pr-b.patch` / `pr-shard.patch` / `pr-conv.patch` |
 
 ---
@@ -208,7 +208,7 @@ flowchart LR
    - System NS (`as-<id>-system`)・Tenant NS 群 (`as-<id>-<tenant>`)・CRD・Secret・SA・ClusterRole/Binding・Deployment・Service・Webhook を合成し、全オブジェクトへ KEP-3659 ApplySet メンバーラベルを付与します。
    - 適用前に [guardrail/validate.go](internal/guardrail/validate.go) で全制約を検査します。
 6. **`ResidualAudit`（独立した残留検査）**:
-   - `DiffAudit` だけでは未変換の参照箇所を検出できないため、別途 **全 Go / YAML ファイル（`preview-target.yaml` 除く）およびレンダリング済み全マニフェスト** を検査します。
+   - `DiffAudit` だけでは未変換の参照箇所を検出できないため、別途 **全 Go / YAML ファイル（`apislice.yaml` / `preview-target.yaml` 除く）およびレンダリング済み全マニフェスト** を検査します。
    - 構造化チェック（CRD `spec.group` / `metadata.name`、RBAC `rules[*].apiGroups`、Webhook `name` / `path` / `rules[*].apiGroups`、Sample CR `apiVersion`）と、テキスト行スキャン（`targetGroup` をマスクしたうえで `baseGroup` / `baseGroupDashed` を検出、`sharedContractAllowlist` を考慮）の二重で実施します。
 7. **ビルド・ロード・Apply・自動 Prune (`internal/build`, `internal/kube/apply.go`)**:
    - Docker デーモンのアーキテクチャ（`arm64` / `amd64`）に合わせて `CGO_ENABLED=0 GOOS=linux` で静的ビルドし、`docker build`（＋指定時は `kind load`）を実行します。
@@ -281,9 +281,10 @@ CI から見た契約は **`apply / wait / delete`** です。CR や動的作成
 | 許可 | `<targetGroup>`（例: `pr-a.workloads.example.io`） | `<plural>`, `<plural>/status`, `<plural>/finalizers` | 許可（verbs に `*` 禁止） |
 | 許可 | `""` (core) | `namespaces`, `services`, `configmaps`, `resourcequotas`, `events` | 許可（実変更は下記 VAP で `as-<id>-*` に限定） |
 | 許可 | `apps` | `deployments` | 許可（実変更は下記 VAP で `as-<id>-*` に限定） |
+| 許可 | `coordination.k8s.io` | `leases` | 許可（実変更は下記 VAP で自 `system` NS に限定） |
 | 追加許可（任意） | `apislice.yaml` の `extraAllowedResources` 指定分 | 宣言された非禁止リソース | 許可（禁止 API Group、`group` モード時の `<baseGroup>`、`secrets`、`*` は上書き不可） |
-| 明示拒否 | `apiextensions.k8s.io`, `admissionregistration.k8s.io`, `rbac.authorization.k8s.io`, `certificates.k8s.io`, `*`, `<baseGroup>` | すべて | **拒否** |
-| 明示拒否 | `""` / 任意 | `secrets`, `*` | **拒否** |
+| 明示拒否 | `apiextensions.k8s.io`, `admissionregistration.k8s.io`, `rbac.authorization.k8s.io`, `certificates.k8s.io`, `apiregistration.k8s.io`, `authentication.k8s.io`, `authorization.k8s.io`, `flowcontrol.apiserver.k8s.io`, `node.k8s.io`, `scheduling.k8s.io`, `storage.k8s.io`, `*`, `<baseGroup>`（`group` モード時） | すべて | **拒否** |
+| 明示拒否 | `""` / 任意 | `secrets`, `*`, `serviceaccounts` (core), `nodes` (core), `nodes/status` (core), `persistentvolumes` (core), `*/token`, `*/exec`, `*/attach`, `*/portforward`, `*/proxy`, `*/finalize` | **拒否** |
 | Subject 制限 | `ClusterRoleBinding` | — | `as-<id>-system` 内の `ServiceAccount` のみ許可 |
 
 ### 2. 5 種のプラットフォーム `ValidatingAdmissionPolicy`（[`deploy/base/vaps.yaml`](deploy/base/vaps.yaml)）
@@ -584,10 +585,10 @@ kubectl -n apislice-system apply -f .tmp/op-render/previewslice.yaml
 OSS 公開を見据え、依存更新と脆弱性検知・サプライチェーン保護を標準ワークフローに組み込んでいます。
 
 - **Renovate ([`.github/renovate.json`](.github/renovate.json))**:
-  - `config:best-practices` ＋ 週次スケジュール（`Asia/Tokyo`）でルート / `examples/app-operator` 両方の `go.mod`、GitHub Actions、および `customManagers`（`Makefile` の `controller-gen`、`ci.yaml` の `KUSTOMIZE_VERSION`）を追従します。
+  - `config:best-practices` ＋ 週次スケジュール（`Asia/Tokyo`）で全 3 Go モジュール（ルート・`examples/app-operator`・`examples/vanilla-operator`）の `go.mod`、GitHub Actions、および `customManagers`（`Makefile` の `controller-gen`、`ci.yaml` の `KUSTOMIZE_VERSION`）を追従します。
   - `k8s.io/*` ＋ `sigs.k8s.io/controller-runtime` のグループ更新、`postUpdateOptions: ["gomodTidy"]`、`minimumReleaseAge: "3 days"`（通常更新のサプライチェーン保護）を設定しつつ、`osvVulnerabilityAlerts: true`（`vulnerabilityAlerts.minimumReleaseAge: null`）で脆弱性修正 PR は即時発行します。
 - **定期・PR セキュリティ検査 ([`.github/workflows/security.yaml`](.github/workflows/security.yaml))**:
-  - `govulncheck`（ルート＋`examples/app-operator` 両モジュール）、Trivy（`fs` / `vuln,secret,misconfig` — VAP フェンシング済みのプラットフォーム RBAC 向けに最小限の [`.trivyignore.yaml`](.trivyignore.yaml) を設定）、CodeQL（`go` / `actions`、public repo または手動実行時）、OpenSSF Scorecard（public repo のデフォルトブランチのみ）を実行します。
+  - `govulncheck`（全 3 Go モジュール: ルート・`examples/app-operator`・`examples/vanilla-operator`）、Trivy（`fs` / `vuln,secret,misconfig` — VAP フェンシング済みのプラットフォーム RBAC 向けに最小限の [`.trivyignore.yaml`](.trivyignore.yaml) を設定）、CodeQL（`go` / `actions`、public repo または手動実行時）、OpenSSF Scorecard（public repo のデフォルトブランチのみ）を実行します。
 - **ワークフロー・リリースハードニング**:
   - 全ワークフローでトップレベル `permissions: {}` ＋ ジョブ単位の最小権限、`actions/checkout@v7`（`persist-credentials: false`）を採用しています。
   - [`ci.yaml`](.github/workflows/ci.yaml) の `kustomize` 導入はバージョン固定＋`checksums.txt` の `sha256sum --check` 検証を行い、`curl | bash` を排除しています。

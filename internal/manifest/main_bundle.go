@@ -143,5 +143,3 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 		MutatingWebhook:    mwc,
 	}, nil
 }
-
-// RenderYAMLFiles marshals every object in the bundle to deterministic YAML documents keyed by filename.

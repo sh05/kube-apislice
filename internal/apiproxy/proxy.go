@@ -203,6 +203,14 @@ func (h *handler) rewriteNamespacePathIfNeeded(ctx context.Context, r *http.Requ
 	if !ok || ns == "" || strings.HasPrefix(ns, h.cfg.ManagedNamespacePrefix) || protectedSystemNamespaces[ns] {
 		return cleanPath
 	}
+	// Always rewrite direct Namespace requests (GET/PUT/PATCH/DELETE on the Namespace object itself
+	// and its status/finalize subresources) so Get-or-Create never collides with main's identically named namespace.
+	isDirectNamespaceReq := parts[0] == "api" && parts[1] == "v1" && parts[2] == "namespaces" &&
+		(len(parts) == 4 || (len(parts) == 5 && (parts[4] == "status" || parts[4] == "finalize")))
+	if isDirectNamespaceReq {
+		parts[idx] = h.cfg.ManagedNamespacePrefix + ns
+		return "/" + strings.Join(parts, "/")
+	}
 	target, known := h.lookupRewrittenNS(ns)
 	if !known {
 		// Probe upstream to handle proxy restarts or pre-existing slice-created namespaces transparently.

@@ -37,7 +37,7 @@ func (r *PreviewSliceReconciler) reconcileDelete(ctx context.Context, ps *platfo
 			Timeout:   r.deleteTimeout(),
 		}
 		shouldDelete := err == nil
-		if apierrors.IsNotFound(err) && ps.Spec.BaseGroup != "" && len(ps.Spec.CRDs) > 0 {
+		if apierrors.IsNotFound(err) && (ps.Status.ApplySetID != "" || ps.Status.SystemNamespace != "") && ps.Spec.BaseGroup != "" && len(ps.Spec.CRDs) > 0 {
 			c0 := ps.Spec.CRDs[0]
 			delOpts.FallbackBaseGroup = ps.Spec.BaseGroup
 			delOpts.FallbackVersion = c0.StorageVersion

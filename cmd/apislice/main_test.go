@@ -82,6 +82,49 @@ func TestCmdRenderShardEmitCR(t *testing.T) {
 	}
 }
 
+func TestCmdRenderCustomPlatformNamespaceEmitCR(t *testing.T) {
+	srcDir, err := filepath.Abs(filepath.Join("..", "..", "examples", "app-operator"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origNS := config.PlatformNamespace
+	outDir := t.TempDir()
+	_, err = captureStdout(t, func() error {
+		return cmdRender(context.Background(), []string{
+			"--id", "pr-custom",
+			"--mode", "shard",
+			"--platform-namespace", "custom-apislice",
+			"--source", srcDir,
+			"--tenant-namespaces", "team-alpha",
+			"--emit-cr",
+			"--out", outDir,
+		})
+	})
+	if err != nil {
+		t.Fatalf("cmdRender --platform-namespace --emit-cr failed: %v", err)
+	}
+	if config.PlatformNamespace != origNS {
+		t.Fatalf("expected config.PlatformNamespace restored to %q, got %q", origNS, config.PlatformNamespace)
+	}
+	for _, name := range []string{
+		"previewslice-bundle-cm.yaml",
+		"previewslice-cr.yaml",
+		"previewslice.yaml",
+	} {
+		data, err := os.ReadFile(filepath.Join(outDir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		text := string(data)
+		if !strings.Contains(text, "namespace: custom-apislice") {
+			t.Fatalf("%s missing namespace: custom-apislice:\n%s", name, text)
+		}
+		if strings.Contains(text, "namespace: apislice-system") {
+			t.Fatalf("%s unexpectedly contains namespace: apislice-system:\n%s", name, text)
+		}
+	}
+}
+
 func TestCmdDoctorOfflineJSON(t *testing.T) {
 	srcDir, err := filepath.Abs(filepath.Join("..", "..", "examples", "app-operator"))
 	if err != nil {
@@ -201,10 +244,17 @@ func TestCmdInitAndCompletion(t *testing.T) {
 		if err != nil || !strings.Contains(script, "doctor") || !strings.Contains(script, "extend") || !strings.Contains(script, "logs") || !strings.Contains(script, "completion") {
 			t.Fatalf("cmdCompletion %s failed: err=%v out=%s", shell, err, script)
 		}
-		for _, wantFlag := range []string{"enforce-psa-restricted", "network-policy", "events", "ttl", "tail"} {
+		for _, wantFlag := range []string{"enforce-psa-restricted", "network-policy", "events", "ttl", "tail", "platform-namespace"} {
 			if !strings.Contains(script, wantFlag) {
 				t.Fatalf("cmdCompletion %s missing flag %q:\n%s", shell, wantFlag, script)
 			}
+		}
+		if shell == "fish" {
+			if !strings.Contains(script, "__fish_seen_subcommand_from diff' -l 'platform-namespace'") {
+				t.Fatalf("fish completion for diff missing --platform-namespace:\n%s", script)
+			}
+		} else if idx := strings.Index(script, "diff)"); idx < 0 || !strings.Contains(script[idx:strings.Index(script[idx:], ";;")+idx], "--platform-namespace") {
+			t.Fatalf("%s completion for diff missing --platform-namespace:\n%s", shell, script)
 		}
 	}
 	if err := cmdCompletion([]string{"powershell"}); err == nil {
