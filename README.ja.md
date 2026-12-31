@@ -5,7 +5,7 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/sh05/kube-apislice/badge)](https://scorecard.dev/viewer/?uri=github.com/sh05/kube-apislice)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-[English](README.md) | [日本語](README.ja.md)
+[Webサイト](https://apislice.sh05.dev) | [English](README.md) | [日本語](README.ja.md)
 
 > **Carve out isolated API-group slices on a shared multi-tenant Kubernetes cluster for PR previews.**
 
@@ -173,6 +173,8 @@ flowchart LR
 | [`.github/workflows/security.yaml`](.github/workflows/security.yaml) | 脆弱性・静的解析ワークフロー（`govulncheck` / Trivy / CodeQL / OpenSSF Scorecard） |
 | [`.github/workflows/release.yaml`](.github/workflows/release.yaml) | `v*` タグでのバイナリ配布（`linux/{amd64,arm64}` + `darwin/{amd64,arm64}`）・SHA-256 `checksums.txt`・Trivy イメージスキャン・マルチアーキ（`linux/amd64,linux/arm64`）GHCR 公開・自動リリースノート・SLSA 来歴証明（`actions/attest@v4`） |
 | [`.github/workflows/apislice-preview.yaml`](.github/workflows/apislice-preview.yaml) | 再利用可能 GitHub Actions ワークフロー（`workflow_call`、分離 kubeconfig・sticky PR コメント upsert） |
+| [`.github/workflows/pages.yaml`](.github/workflows/pages.yaml) | ゼロ依存バイリンガル製品サイト（`https://apislice.sh05.dev/`）の GitHub Pages デプロイワークフロー |
+| [`website/`](website/) | ゼロ依存の静的製品 Web サイト（HTML/CSS/JS/SVG、日英切替・ダーク/ライト切替・インタラクティブ構成図・`CNAME`） |
 | [`.golangci.yml`](.golangci.yml) | `golangci-lint` v2 設定（`standard` + `bodyclose` / `misspell` / `nilerr`） |
 | [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) | GitHub Issue Form（`config.yml` / `bug_report.yml` / `feature_request.yml`） |
 | [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) | Pull Request テンプレート（検証チェックリスト付き） |

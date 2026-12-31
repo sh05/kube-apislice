@@ -324,7 +324,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 	}
 
 	// Validate all workflow YAML files parse cleanly and declare top-level permissions: {}.
-	for _, name := range []string{"security.yaml", "ci.yaml", "release.yaml", "apislice-preview.yaml"} {
+	for _, name := range []string{"security.yaml", "ci.yaml", "release.yaml", "apislice-preview.yaml", "pages.yaml"} {
 		raw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", name))
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
@@ -693,7 +693,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 
 	// Validate every `uses:` entry across all workflows is pinned by a 40-char commit SHA.
 	shaPinRe := regexp.MustCompile(`@[0-9a-f]{40}(\s|$)`)
-	for _, wfName := range []string{"ci.yaml", "security.yaml", "release.yaml", "apislice-preview.yaml"} {
+	for _, wfName := range []string{"ci.yaml", "security.yaml", "release.yaml", "apislice-preview.yaml", "pages.yaml"} {
 		raw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", wfName))
 		if err != nil {
 			t.Fatalf("read %s: %v", wfName, err)
@@ -906,6 +906,129 @@ func TestBilingualDocsParityAndCIHygiene(t *testing.T) {
 		}
 		if strings.Contains(rest, "go mod tidy") {
 			t.Fatal("Makefile test target must not run go mod tidy (use dedicated tidy target)")
+		}
+	}
+}
+
+func TestWebsiteAssetsAndPagesWorkflow(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	requiredFiles := []struct {
+		rel      string
+		nonEmpty bool
+	}{
+		{"website/index.html", true},
+		{"website/styles.css", true},
+		{"website/app.js", true},
+		{"website/favicon.svg", true},
+		{"website/CNAME", true},
+		{"website/.nojekyll", false},
+		{"website/robots.txt", true},
+		{"website/sitemap.xml", true},
+	}
+	for _, f := range requiredFiles {
+		info, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(f.rel)))
+		if err != nil {
+			t.Fatalf("expected %s to exist: %v", f.rel, err)
+		}
+		if f.nonEmpty && info.Size() == 0 {
+			t.Fatalf("expected %s to be non-empty", f.rel)
+		}
+	}
+
+	cnameRaw, err := os.ReadFile(filepath.Join(repoRoot, "website", "CNAME"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(cnameRaw)); got != "apislice.sh05.dev" {
+		t.Fatalf("expected website/CNAME to be apislice.sh05.dev, got %q", got)
+	}
+
+	htmlRaw, err := os.ReadFile(filepath.Join(repoRoot, "website", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(htmlRaw)
+	for _, ref := range []string{"styles.css", "app.js", "favicon.svg", "https://apislice.sh05.dev/"} {
+		if !strings.Contains(html, ref) {
+			t.Fatalf("website/index.html missing reference %q", ref)
+		}
+	}
+	for _, forbidden := range []string{"fonts.googleapis.com", "unpkg.com", "jsdelivr.net", "cdnjs.cloudflare.com"} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("website/index.html must not depend on external CDN %q", forbidden)
+		}
+	}
+
+	idRe := regexp.MustCompile(`\bid="([^"]+)"`)
+	ids := map[string]bool{}
+	for _, m := range idRe.FindAllStringSubmatch(html, -1) {
+		ids[m[1]] = true
+	}
+	anchorRe := regexp.MustCompile(`\bhref="#([^"]+)"`)
+	for _, m := range anchorRe.FindAllStringSubmatch(html, -1) {
+		if !ids[m[1]] {
+			t.Fatalf("website/index.html has broken anchor href=\"#%s\"", m[1])
+		}
+	}
+
+	jsRaw, err := os.ReadFile(filepath.Join(repoRoot, "website", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(jsRaw)
+	enStart := strings.Index(js, "    en: {")
+	jaStart := strings.Index(js, "    ja: {")
+	dictEnd := strings.Index(js, "  };\n\n  var ARCH_DIAGRAM_STATE")
+	if enStart < 0 || jaStart <= enStart || dictEnd <= jaStart {
+		t.Fatal("failed to locate TRANSLATIONS en/ja blocks in website/app.js")
+	}
+	keyRe := regexp.MustCompile(`(?m)^      ([a-z0-9_]+):`)
+	extractKeys := func(block string) map[string]bool {
+		out := map[string]bool{}
+		for _, m := range keyRe.FindAllStringSubmatch(block, -1) {
+			out[m[1]] = true
+		}
+		return out
+	}
+	enKeys := extractKeys(js[enStart:jaStart])
+	jaKeys := extractKeys(js[jaStart:dictEnd])
+	if len(enKeys) == 0 {
+		t.Fatal("expected non-empty translation key map in website/app.js")
+	}
+	for k := range enKeys {
+		if !jaKeys[k] {
+			t.Fatalf("website/app.js key %q exists in en but is missing in ja", k)
+		}
+	}
+	for k := range jaKeys {
+		if !enKeys[k] {
+			t.Fatalf("website/app.js key %q exists in ja but is missing in en", k)
+		}
+	}
+
+	i18nAttrRe := regexp.MustCompile(`\bdata-i18n(?:-(?:html|placeholder))?="([^"]+)"`)
+	for _, m := range i18nAttrRe.FindAllStringSubmatch(html, -1) {
+		k := m[1]
+		if !enKeys[k] {
+			t.Fatalf("website/index.html references i18n key %q missing from en translations", k)
+		}
+		if !jaKeys[k] {
+			t.Fatalf("website/index.html references i18n key %q missing from ja translations", k)
+		}
+	}
+
+	pagesRaw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "pages.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := string(pagesRaw)
+	for _, want := range []string{"persist-credentials: false", "path: website", "github-pages"} {
+		if !strings.Contains(pages, want) {
+			t.Fatalf(".github/workflows/pages.yaml missing %q", want)
 		}
 	}
 }
