@@ -840,6 +840,29 @@ func TestBilingualDocsParityAndCIHygiene(t *testing.T) {
 		}
 	}
 
+	// Verify all relative Markdown links inside docs/codebase-guide*.md resolve to real files/dirs.
+	guideLinkRe := regexp.MustCompile(`\]\(([^)#\s]+)`)
+	for _, rel := range []string{filepath.Join("docs", "codebase-guide.md"), filepath.Join("docs", "codebase-guide.ja.md")} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		matches := guideLinkRe.FindAllStringSubmatch(string(raw), -1)
+		if len(matches) == 0 {
+			t.Fatalf("%s expected relative repository links", rel)
+		}
+		for _, m := range matches {
+			link := m[1]
+			if strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") || strings.HasPrefix(link, "#") {
+				continue
+			}
+			target := filepath.Join(repoRoot, "docs", filepath.FromSlash(link))
+			if _, err := os.Stat(target); err != nil {
+				t.Fatalf("%s has broken relative link %q (resolved %s): %v", rel, link, target, err)
+			}
+		}
+	}
+
 	// 2. Threat model EN & JA invariants: 5 VAPs, T13, allowedProxyImages, ClusterIssuer, VAP self-evaluation exemption.
 	vaps := []string{"apislice-routing-label-guard", "apislice-namespace-fencing", "apislice-workload-fencing", "apislice-platform-gc-guard", "apislice-state-guard"}
 	for _, tc := range []struct {
@@ -907,25 +930,6 @@ func TestBilingualDocsParityAndCIHygiene(t *testing.T) {
 		}
 		if strings.Contains(rest, "go mod tidy") {
 			t.Fatal("Makefile test target must not run go mod tidy (use dedicated tidy target)")
-		}
-	}
-
-	// 5. Verify relative links inside docs/codebase-guide*.md resolve to real files/dirs.
-	guideLinkRe := regexp.MustCompile(`\]\((\.\./[^)#\s]+)`)
-	for _, rel := range []string{filepath.Join("docs", "codebase-guide.md"), filepath.Join("docs", "codebase-guide.ja.md")} {
-		raw, err := os.ReadFile(filepath.Join(repoRoot, rel))
-		if err != nil {
-			t.Fatal(err)
-		}
-		matches := guideLinkRe.FindAllStringSubmatch(string(raw), -1)
-		if len(matches) == 0 {
-			t.Fatalf("%s expected relative repository links", rel)
-		}
-		for _, m := range matches {
-			target := filepath.Join(repoRoot, "docs", filepath.FromSlash(m[1]))
-			if _, err := os.Stat(target); err != nil {
-				t.Fatalf("%s has broken relative link %q (resolved %s): %v", rel, m[1], target, err)
-			}
 		}
 	}
 }

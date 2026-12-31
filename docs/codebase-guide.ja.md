@@ -4,7 +4,7 @@
 
 `v0.1.0` をタグ打ちする前に、外出先や GitHub Web / モバイルアプリからコード全体を俯瞰・レビューするためのガイドです。すべてのファイルパスはリポジトリ内の該当ソースへのリンクになっています。
 
-> **なぜ HTML / Artifact ではなく Markdown？** GitHub の `blob/` 画面は `.html` を生ソース表示し、GitHub Actions Artifact は `.zip` ダウンロード展開が必要で外出先では読みにくいため、Mermaid 図と相対リンクがそのままレンダリングされる Markdown を専用 PR に配置しています。
+> **なぜ HTML / Artifact ではなく Markdown？** GitHub の `blob/` 画面は `.html` を生ソース表示し、GitHub Actions Artifact は `.zip` ダウンロード展開が必要で外出先では読みにくいため、Mermaid 図と相対リンクがそのままレンダリングされる Markdown で管理しています。
 
 ---
 
@@ -94,15 +94,15 @@ flowchart LR
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Phase1_DeleteCRs: "1. 所有 CR へ DELETE（shard は preview-id のみ）"
-  Phase1_DeleteCRs --> Phase2_WaitDrain: "2. 0 CR & 0 動的ランタイム NS を待機"
-  Phase2_WaitDrain --> DeleteStalled: "タイムアウト（Conversion backend 維持）"
-  DeleteStalled --> Phase2_WaitDrain: "Operator 再試行 / GC 再回収"
-  Phase2_WaitDrain --> DeleteWebhooks: "3. Validating / Mutating Webhook 削除"
-  DeleteWebhooks --> DeleteWorkload: "4. Deployment / Service / Secret / RBAC / SA"
-  DeleteWorkload --> DeleteCRDs: "5. CRD 削除（group モードのみ）"
-  DeleteCRDs --> DeleteNamespaces: "6. Tenant NS + System NS 削除"
-  DeleteNamespaces --> DeleteParent: "7. ApplySet 親 PreviewRecord 削除"
+  [*] --> Phase1_DeleteCRs: 1. 所有 CR へ DELETE（shard は preview-id のみ）
+  Phase1_DeleteCRs --> Phase2_WaitDrain: 2. 0 CR & 0 動的ランタイム NS を待機
+  Phase2_WaitDrain --> DeleteStalled: タイムアウト（Conversion backend 維持）
+  DeleteStalled --> Phase2_WaitDrain: Operator 再試行 / GC 再回収
+  Phase2_WaitDrain --> DeleteWebhooks: 3. Validating / Mutating Webhook 削除
+  DeleteWebhooks --> DeleteWorkload: 4. Deployment / Service / Secret / RBAC / SA
+  DeleteWorkload --> DeleteCRDs: 5. CRD 削除（group モードのみ）
+  DeleteCRDs --> DeleteNamespaces: 6. Tenant NS + System NS 削除
+  DeleteNamespaces --> DeleteParent: 7. ApplySet 親 PreviewRecord 削除
   DeleteParent --> [*]
 ```
 
@@ -110,21 +110,21 @@ stateDiagram-v2
 
 ```mermaid
 sequenceDiagram
-  participant CI as "CI (apislice-ci-submitter)"
-  participant API as "Kubernetes API Server"
-  participant OP as "apislice-operator"
-  participant GR as "guardrail + TLS"
-  participant SL as "as-<id>-* スライス"
+  participant CI as CI (apislice-ci-submitter)
+  participant API as Kubernetes API Server
+  participant OP as apislice-operator
+  participant GR as guardrail + TLS
+  participant SL as as-{id}-* スライス
 
-  CI->>API: "BundleConfigMap (gzip) + PreviewSlice CR を投入"
-  Note over CI,API: "Role は previewslices / configmaps のみ"
-  API-->>OP: "Watch 通知（BundleConfigMap 変更も監視）"
-  OP->>OP: "metadata.name == spec.previewID / quotaMu 枠確認"
-  OP->>OP: "AllowedProxyImages / AllowedExtraResources 検査"
-  OP->>GR: "TLS 発行・デュアル CA 回転（or ClusterIssuer）"
-  OP->>GR: "guardrail.ValidateBundle でクラスタ内再検証"
-  OP->>SL: "kube.Apply & Ready 確認 / Events 発行"
-  OP->>API: "PreviewSlice.status 更新（phase / certExpiresAt）"
+  CI->>API: BundleConfigMap (gzip) + PreviewSlice CR を投入
+  Note over CI,API: Role は previewslices / configmaps のみ
+  API-->>OP: Watch 通知（BundleConfigMap 変更も監視）
+  OP->>OP: metadata.name == spec.previewID / quotaMu 枠確認
+  OP->>OP: AllowedProxyImages / AllowedExtraResources 検査
+  OP->>GR: TLS 発行・デュアル CA 回転（or ClusterIssuer）
+  OP->>GR: guardrail.ValidateBundle でクラスタ内再検証
+  OP->>SL: kube.Apply & Ready 確認 / Events 発行
+  OP->>API: PreviewSlice.status 更新（phase / certExpiresAt）
 ```
 
 ### Flow 4: `apislice apiproxy` ネイティブサイドカー
@@ -132,7 +132,7 @@ sequenceDiagram
 ```mermaid
 flowchart LR
   CTRL["無改造 Controller Pod<br/>(manager コンテナ)"] -->|"HTTPS 127.0.0.1:16443<br/>localhost TLS"| PX["apislice apiproxy<br/>(native sidecar)"]
-  PX -->|"list/watch: labelSelector 注入<br/>単体操作: fail-closed 404<br/>NS 作成: as-<id>- 接頭辞"| APIS["Kubernetes API Server"]
+  PX -->|"list/watch: labelSelector 注入<br/>単体操作: fail-closed 404<br/>NS 作成: as-{id}- 接頭辞"| APIS["Kubernetes API Server"]
 ```
 
 ---

@@ -4,7 +4,7 @@ English | [日本語](codebase-guide.ja.md)
 
 A practical walkthrough for reviewing the codebase directly in GitHub's web or mobile UI before cutting `v0.1.0`. Every path links straight to the corresponding file in this repository.
 
-> **Why Markdown in a PR instead of HTML or an Actions artifact?** GitHub displays raw source for `.html` files in `blob/`, and GitHub Actions artifacts require downloading and unzipping locally. Markdown renders natively with Mermaid diagrams, tables, and clickable links from anywhere.
+> **Why Markdown instead of HTML or an Actions artifact?** GitHub displays raw source for `.html` files in `blob/`, and GitHub Actions artifacts require downloading and unzipping locally. Markdown renders natively with Mermaid diagrams, tables, and clickable links from anywhere.
 
 ---
 
@@ -94,15 +94,15 @@ flowchart LR
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Phase1_DeleteCRs: "1. DELETE owned CRs (shard filters preview-id)"
-  Phase1_DeleteCRs --> Phase2_WaitDrain: "2. Wait for 0 CRs & 0 runtime NSs"
-  Phase2_WaitDrain --> DeleteStalled: "Timeout (conversion backend kept alive)"
-  DeleteStalled --> Phase2_WaitDrain: "Operator requeue / GC retry"
-  Phase2_WaitDrain --> DeleteWebhooks: "3. Delete Validating / Mutating Webhooks"
-  DeleteWebhooks --> DeleteWorkload: "4. Deployment / Service / Secret / RBAC / SA"
-  DeleteWorkload --> DeleteCRDs: "5. Delete CRDs (group mode only)"
-  DeleteCRDs --> DeleteNamespaces: "6. Delete Tenant NSs + System NS"
-  DeleteNamespaces --> DeleteParent: "7. Delete ApplySet parent PreviewRecord"
+  [*] --> Phase1_DeleteCRs: 1. DELETE owned CRs (shard filters preview-id)
+  Phase1_DeleteCRs --> Phase2_WaitDrain: 2. Wait for 0 CRs & 0 runtime NSs
+  Phase2_WaitDrain --> DeleteStalled: Timeout (conversion backend kept alive)
+  DeleteStalled --> Phase2_WaitDrain: Operator requeue / GC retry
+  Phase2_WaitDrain --> DeleteWebhooks: 3. Delete Validating / Mutating Webhooks
+  DeleteWebhooks --> DeleteWorkload: 4. Deployment / Service / Secret / RBAC / SA
+  DeleteWorkload --> DeleteCRDs: 5. Delete CRDs (group mode only)
+  DeleteCRDs --> DeleteNamespaces: 6. Delete Tenant NSs + System NS
+  DeleteNamespaces --> DeleteParent: 7. Delete ApplySet parent PreviewRecord
   DeleteParent --> [*]
 ```
 
@@ -110,21 +110,21 @@ stateDiagram-v2
 
 ```mermaid
 sequenceDiagram
-  participant CI as "CI (apislice-ci-submitter)"
-  participant API as "Kubernetes API Server"
-  participant OP as "apislice-operator"
-  participant GR as "guardrail + TLS"
-  participant SL as "as-<id>-* slice"
+  participant CI as CI (apislice-ci-submitter)
+  participant API as Kubernetes API Server
+  participant OP as apislice-operator
+  participant GR as guardrail + TLS
+  participant SL as as-{id}-* slice
 
-  CI->>API: "Submit BundleConfigMap (gzip) + PreviewSlice CR"
-  Note over CI,API: "Role scoped to previewslices & configmaps only"
-  API-->>OP: "Watch event (also watches BundleConfigMap)"
-  OP->>OP: "Check name == spec.previewID & quotaMu slot"
-  OP->>OP: "Check AllowedProxyImages / AllowedExtraResources"
-  OP->>GR: "Mint/rotate dual-CA TLS (or ClusterIssuer)"
-  OP->>GR: "Re-run guardrail.ValidateBundle in-cluster"
-  OP->>SL: "kube.Apply, Wait Ready, emit Events"
-  OP->>API: "Update PreviewSlice.status (phase / certExpiresAt)"
+  CI->>API: Submit BundleConfigMap (gzip) + PreviewSlice CR
+  Note over CI,API: Role scoped to previewslices & configmaps only
+  API-->>OP: Watch event (also watches BundleConfigMap)
+  OP->>OP: Check name == spec.previewID & quotaMu slot
+  OP->>OP: Check AllowedProxyImages / AllowedExtraResources
+  OP->>GR: Mint/rotate dual-CA TLS (or ClusterIssuer)
+  OP->>GR: Re-run guardrail.ValidateBundle in-cluster
+  OP->>SL: kube.Apply, Wait Ready, emit Events
+  OP->>API: Update PreviewSlice.status (phase / certExpiresAt)
 ```
 
 ### Flow 4: `apislice apiproxy` Native Sidecar
@@ -132,7 +132,7 @@ sequenceDiagram
 ```mermaid
 flowchart LR
   CTRL["Unmodified Controller Pod<br/>(manager container)"] -->|"HTTPS 127.0.0.1:16443<br/>localhost TLS"| PX["apislice apiproxy<br/>(native sidecar)"]
-  PX -->|"list/watch: inject labelSelector<br/>single-item: fail-closed 404<br/>NS create: as-<id>- prefix"| APIS["Kubernetes API Server"]
+  PX -->|"list/watch: inject labelSelector<br/>single-item: fail-closed 404<br/>NS create: as-{id}- prefix"| APIS["Kubernetes API Server"]
 ```
 
 ---
