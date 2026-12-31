@@ -4,61 +4,70 @@
   var TRANSLATIONS = {
     en: {
       meta_title: "kube-apislice — Isolated API-Group Slices for Kubernetes PR Previews",
-      meta_desc: "Carve out isolated API-group slices on a shared multi-tenant Kubernetes cluster so concurrent Operator and CRD pull requests run end-to-end without duplicating the staging cluster.",
+      meta_desc: "Run concurrent Operator and CRD PR previews on a shared multi-tenant Kubernetes staging cluster using isolated API-group slices, KEP-3659 ApplySet lifecycle, and 5 fail-closed platform VAPs.",
       skip_link: "Skip to content",
       nav_why: "Why",
       nav_arch: "Architecture",
-      nav_features: "Features",
+      nav_features: "Capabilities",
       nav_quickstart: "Quick Start",
       nav_security: "Security",
       nav_cli: "CLI",
       nav_docs: "Docs",
-      hero_eyebrow: "Kubernetes >= 1.30 · KEP-3659 ApplySet · Apache-2.0",
-      hero_title_1: "Carve out isolated",
-      hero_title_accent: "API-group slices",
-      hero_title_2: "for PR previews.",
-      hero_subtitle: "Run concurrent end-to-end previews for Kubernetes Controller &amp; Operator PRs — including CRD schema and conversion webhook changes — on a shared multi-tenant staging cluster without duplicating the cluster or modifying production Go code.",
+      hero_meta: "Kubernetes >= 1.30 / KEP-3659 ApplySet / Apache-2.0",
+      hero_title: "Isolated API-group slices for Kubernetes PR previews.",
+      hero_subtitle: "Run concurrent Operator and CRD pull-request previews on a shared multi-tenant staging cluster — without spinning up a cluster per PR or modifying production Go code.",
       cta_quickstart: "Quick Start",
-      cta_onboarding: "5-Min Onboarding",
-      cta_github: "View on GitHub",
-      stat_prod_code: "Production Go code changes required",
-      stat_vaps: "Platform ValidatingAdmissionPolicies (Fail-closed)",
-      stat_teardown: "Two-phase ordered teardown &amp; DeleteStalled guard",
-      stat_e2e: "Automated live kind E2E proofs on every PR",
+      cta_onboarding: "5-min Onboarding",
+      cta_github: "GitHub →",
+      console_tab_group: "group",
+      console_tab_shard: "shard",
+      stat_prod_code: "Production Go code changes",
+      stat_vaps: "Fail-closed platform policies",
+      stat_teardown: "Ordered teardown & DeleteStalled",
+      stat_e2e: "Verified on live kind every PR",
       why_kicker: "Design Rationale",
-      why_title: "Why API-Group Slicing — not version separation?",
-      why_desc: "Adding a PR-only API <strong>version</strong> (<code>hoge/pr-v123</code>) does not isolate reconciliation on Kubernetes API Server: all versions share one CRD and one etcd key space, so <code>main</code> and PR controllers reconcile the exact same CRs and overwrite <code>spec.versions</code>. API-group slicing (<code>pr-123.hoge/v1</code>) gives every PR its own CRD and etcd key space while connecting directly to un-duplicated shared staging policies.",
+      why_title: "Why API-group slicing instead of version separation?",
+      why_desc: "Adding a PR-only API <strong>version</strong> (<code>hoge/pr-v123</code>) does not isolate controllers: every version shares one CRD object and one etcd key space, so <code>main</code> and PR controllers reconcile the same CRs and overwrite <code>spec.versions</code>. Slicing the <strong>API group</strong> (<code>pr-123.hoge/v1</code>) gives each PR its own CRD and etcd prefix while reusing un-duplicated shared staging policies.",
+      contrast_bad_title: "Version separation collides in etcd",
+      contrast_bad_note: "API server converts between v1 and pr-v123 on read/write. Both controllers fight over the same object and CRD spec.versions.",
+      contrast_good_title: "API-group slicing isolates CRD & etcd",
+      contrast_good_note: "Distinct GVKs mean zero cross-visibility between main and concurrent PRs, while standard Deployments/Services hit shared staging directly.",
       cmp_col_approach: "Approach",
       cmp_col_etcd: "CRD / etcd Space",
       cmp_col_main: "Isolation from main",
-      cmp_col_shared: "Shared Staging Policies",
-      cmp_col_best: "Best For",
-      cmp_row_ver_name: "Version separation",
-      cmp_row_ver_etcd: "Single shared CRD & etcd space",
-      cmp_row_ver_main: "Collides via conversion",
-      cmp_row_ver_shared: "Direct",
-      cmp_row_ver_best: "Not safe for concurrent PR isolation",
-      cmp_row_grp_name: "API-Group slicing",
+      cmp_col_shared: "Shared Staging",
+      cmp_col_best: "Recommended Use",
+      cmp_tag_primary: "kube-apislice · Default",
+      cmp_tag_secondary: "kube-apislice · Auto fast path",
+      cmp_tag_avoid: "Anti-pattern",
+      cmp_tag_alt: "Alternative",
+      cmp_row_grp_name: "API-group slicing",
       cmp_row_grp_etcd: "Independent CRD & etcd",
       cmp_row_grp_main: "Zero visibility across GVKs",
       cmp_row_grp_shared: "Direct (un-duplicated)",
-      cmp_row_grp_best: "PRs changing CRD schema, validation, or conversion webhooks",
+      cmp_row_grp_best: "PRs modifying CRD schema, validation, or conversion webhooks",
       cmp_row_shard_name: "Label sharding + apiproxy",
       cmp_row_shard_etcd: "Shared base CRD (unchanged)",
       cmp_row_shard_main: "Isolated via preview-id label",
       cmp_row_shard_shared: "Direct (un-duplicated)",
-      cmp_row_shard_best: "Controller logic PRs with zero API/CRD diffs",
+      cmp_row_shard_best: "Controller logic PRs with zero API/CRD diff",
+      cmp_row_ver_name: "Version separation",
+      cmp_row_ver_etcd: "Single shared CRD & etcd",
+      cmp_row_ver_main: "Collides via conversion",
+      cmp_row_ver_shared: "Direct",
+      cmp_row_ver_best: "Avoid for concurrent PR previews",
       cmp_row_vc_name: "vCluster / Dedicated cluster",
-      cmp_row_vc_etcd: "Separate API server / cluster",
+      cmp_row_vc_etcd: "Separate API server",
       cmp_row_vc_main: "Full isolation",
       cmp_row_vc_shared: "Separated or synced",
-      cmp_row_vc_best: "Untrusted PR code or fixed-GVK host integrations",
+      cmp_row_vc_best: "Untrusted external PRs or fixed-GVK host integrations",
+      why_decision: "<strong>Rule of thumb:</strong> Use <code>--mode=auto</code> on shared staging — it picks <strong>shard</strong> when API/CRD files are unchanged and switches automatically to <strong>group</strong> when schemas or webhooks change. Reserve dedicated clusters for untrusted fork PR code.",
       arch_kicker: "Topology",
-      arch_title: "Multi-tenant architecture that keeps staging real",
-      arch_desc: "Switch between slice execution modes to see how API groups, namespaces, platform VAPs, and optional zero-code sidecars fit together on one shared cluster.",
-      mode_group_tab: "Group Mode (CRD changes)",
-      mode_shard_tab: "Shard Mode + apiproxy",
-      mode_operator_tab: "PreviewSlice Operator (Zero-Trust CI)",
+      arch_title: "Multi-tenant topology on one staging cluster",
+      arch_desc: "Switch execution modes to inspect how control-plane privileges, API groups, sidecars, and un-duplicated staging policies connect.",
+      mode_group_tab: "Group Mode",
+      mode_shard_tab: "Shard + apiproxy",
+      mode_operator_tab: "PreviewSlice Operator",
       mode_group_title: "Group Mode — Full CRD Isolation",
       mode_group_desc: "Default safe mode when CRDs, schemas, or conversion webhooks change. Zero sidecar overhead is injected.",
       mode_group_b1: "Rewrites Go AST, kubebuilder markers, Kustomize YAML, and sample CRs to pr-<id>.<baseGroup>.",
@@ -77,6 +86,16 @@
       mode_operator_b2: "Operator re-runs guardrail.ValidateBundle and enforces --allowed-proxy-images and --max-active-slices.",
       mode_operator_b3: "Mints/rotates dual-CA TLS secrets (or delegates to cert-manager ClusterIssuer) and auto-requeues DeleteStalled.",
       mode_operator_badge: "In-cluster guardrail enforcement",
+      svg_cluster_label: "SHARED MULTI-TENANT STAGING CLUSTER (K8s >= 1.30)",
+      svg_legend_ctrl: "ApplySet / Operator control",
+      svg_legend_shared: "Standard Deployment / Service",
+      svg_isolation_group: "Distinct GVK (no cross-watch)",
+      svg_isolation_shard: "preview-id label fence",
+      svg_isolation_operator: "GVK or label fence (enforced)",
+      svg_shared_arrow_label: "Standard Deploy / Service",
+      svg_shared_title: "UN-DUPLICATED SHARED STAGING SUBSTRATE",
+      svg_shared_col1: "Prefix & label fencing",
+      svg_shared_col3: "Real admission rules",
       pipe_1_t: "Rewrite & Codegen",
       pipe_1_d: "Go AST + markers + controller-gen",
       pipe_2_t: "DiffAudit",
@@ -88,44 +107,60 @@
       pipe_5_t: "ApplySet & Teardown",
       pipe_5_d: "KEP-3659 prune + 7-stage delete",
       feat_kicker: "Capabilities",
-      feat_title: "Built for real multi-tenant Operator workflows",
-      feat_desc: "Everything needed to adopt API-group slicing safely from a single Kubebuilder repository to platform-wide CI automation.",
-      f1_t: "Multi-CRD & Kustomize Overlays",
-      f1_d: "Declare multiple CRDs, Validating/Mutating webhooks, and Kustomize overlays in apislice.yaml (JSON Schema validated). Scaffold it in seconds with apislice init.",
-      f2_t: "Zero Production Code Changes",
-      f2_d: "Use --mode=group with zero sidecar overhead, or --mode=shard via the PSA-restricted apislice-apiproxy native sidecar and staging-only inject-proxy transform.",
-      f3_t: "Conversion Webhooks & Multi-Version",
-      f3_d: "Automatically rewires spec.conversion.webhook to as-<id>-system with slice-local CA bundles, probes every API version on wait, and keeps conversion backends alive during DeleteStalled.",
-      f4_t: "KEP-3659 ApplySet & Safe Pruning",
-      f4_d: "Every slice tracks ownership via standard ApplySet parent/member labels, safely prunes removed tenant namespaces, and refuses to prune namespaces with live CRs.",
-      f5_t: "7-Stage Teardown & GC CronJob",
-      f5_d: "Drains CR finalizers and controller-created runtime namespaces before removing webhooks, workloads, or CRDs. Reclaims expired or stalled slices automatically with Prometheus metrics and webhook alerts.",
-      f6_t: "Zero-Trust PreviewSlice Operator",
-      f6_d: "CI submits only PreviewSlice CR + gzipped BundleConfigMap via a namespace-scoped Role. Operator re-validates guardrails, enforces --allowed-proxy-images and quotas, and rotates dual-CA TLS or delegates to cert-manager ClusterIssuer.",
+      feat_title: "Engineered for multi-tenant Operator workflows",
+      feat_desc: "Adopt API-group slicing incrementally — from a single Kubebuilder repository to platform-wide zero-trust CI.",
+      f1_t: "Multi-CRD & Kustomize overlays",
+      f1_d: "Declare multiple CRDs, Validating/Mutating webhooks, and Kustomize overlays in apislice.yaml (JSON Schema validated). Scaffold it with apislice init.",
+      f2_t: "Zero production Go changes",
+      f2_d: "Run --mode=group with no sidecar, or --mode=shard via the PSA-restricted apislice-apiproxy native sidecar and staging-only inject-proxy transform.",
+      f3_t: "Conversion webhooks & CA wiring",
+      f3_d: "Rewires spec.conversion.webhook to as-<id>-system with slice-local CA bundles, probes every API version on wait, and keeps backends alive during DeleteStalled.",
+      f4_t: "KEP-3659 ApplySet & safe pruning",
+      f4_d: "Tracks slice ownership with standard ApplySet parent/member labels, prunes removed tenant namespaces automatically, and refuses to prune namespaces with live CRs.",
+      f5_t: "7-stage delete & GC CronJob",
+      f5_d: "Drains CR finalizers and dynamic runtime namespaces before removing webhooks, workloads, or CRDs. Reclaims expired or stalled slices with Prometheus metrics and webhook alerts.",
+      f6_t: "PreviewSlice Operator",
+      f6_d: "CI submits only PreviewSlice CR + gzipped BundleConfigMap via a namespace-scoped Role. Operator re-runs guardrails, enforces --allowed-proxy-images and quotas, and rotates dual-CA TLS or delegates to cert-manager.",
+      proof_bar_text: "Every pull request executes 11 live E2E proofs on an isolated kind cluster — covering multi-CRD overlays, conversion webhooks, vanilla-operator zero-code sharding, and zero-trust Operator rejections.",
+      proof_bar_link: "See Proof #1–#11 →",
       qs_kicker: "Quick Start",
-      qs_title: "Up and running in minutes",
-      qs_desc: "Install the platform control plane once on your shared staging cluster (Kubernetes >= 1.30), then run previews via CLI or reusable GitHub Actions.",
+      qs_title: "Install once, preview every PR",
+      qs_desc: "Deploy the platform control plane on a shared staging cluster (Kubernetes >= 1.30), then launch previews from the CLI or reusable GitHub Actions.",
       qs_helm_note: "Installs the 5 platform VAPs, apislice-operator, GC CronJob, and low-privilege CI submitter RBAC via GHCR OCI.",
-      qs_kustomize_note: "Combined production Kustomize stack (zero staging demo resources, zero duplicate objects).",
-      qs_cli_note: "Scaffold apislice.yaml, validate prerequisites with doctor, preview offline with diff, then apply and cleanly delete.",
-      qs_gha_note: "Reusable workflow_call with SHA-256 verified binary download, isolated kubeconfig, step summary, and sticky PR status comments.",
+      qs_kustomize_note: "Combined production Kustomize stack — zero staging demo resources and zero duplicate objects.",
+      qs_cli_note: "Scaffold apislice.yaml, verify prerequisites with doctor, preview offline with diff, then apply and cleanly delete.",
+      qs_gha_note: "Reusable workflow_call with SHA-256 verified binary download, isolated kubeconfig, step summary, and sticky PR comments.",
+      qs_footnote: "<strong>Safety note:</strong> All cluster-facing commands accept explicit <code>--kubeconfig</code> and <code>--context</code> flags and never modify <code>~/.kube/config</code>. Run <code>make e2e</code> to test against an isolated <code>kind</code> cluster.",
       btn_copy: "Copy",
-      btn_copied: "Copied!",
+      btn_copied: "Copied",
       sec_kicker: "Defense in Depth",
-      sec_title: "5 platform VAPs + zero-trust guardrails",
-      sec_desc: "Pre-apply static guardrails, fail-closed Kubernetes ValidatingAdmissionPolicies, and supply-chain verification keep concurrent PR slices strictly fenced.",
-      vap_1: "Prevents spoofing apislice.sh05.dev/preview-id labels on main or foreign namespaces.",
-      vap_2: "Locks slice controller namespace CREATE/UPDATE/DELETE strictly to its own as-<id>-* prefix.",
-      vap_3: "Fences all namespaced mutations & subresources (*/*) inside matching preview-id namespaces.",
-      vap_4: "Restricts apislice-platform DELETEs solely to slice-owned resources carrying managed-by/created-by labels.",
-      vap_5: "Protects apislice-* PreviewRecord ConfigMaps from confused-deputy tampering (allows apislice-bundle-* only).",
+      sec_title: "5 platform ValidatingAdmissionPolicies",
+      sec_desc: "Pre-apply static guardrails run before YAML leaves CI; fail-closed admission policies enforce tenant and state boundaries inside the API server.",
+      vap_col_name: "Policy",
+      vap_col_scope: "Scope & Operations",
+      vap_col_rule: "Enforcement Rule",
+      vap_col_mode: "Failure Policy",
+      vap_1: "Blocks spoofing apislice.sh05.dev/preview-id on main or foreign namespaces.",
+      vap_2: "Locks slice controller namespace mutations strictly to its own as-<id>-* prefix (excluding -system).",
+      vap_3: "Fences all namespaced mutations and subresources inside matching preview-id namespaces; allows events/leases only in -system.",
+      vap_4: "Restricts apislice-platform DELETEs solely to slice-owned resources labeled managed-by=apislice or created-by=preview-controller.",
+      vap_5: "Protects apislice-* PreviewRecord ConfigMaps from confused-deputy tampering while allowing apislice-bundle-* submissions.",
+      ctrl_prov: "actions/attest@v4 SLSA + SBOM",
+      ctrl_static: "CodeQL (Go, Actions) · OpenSSF Scorecard",
+      ctrl_vuln: "govulncheck (3 modules) · Trivy fs/image",
+      ctrl_runtime: "distroless:nonroot (65532) · PSA restricted",
       nongoal_title: "Explicit Non-Goal: Not a sandbox for untrusted PR code",
-      nongoal_desc: "Shared-cluster API-group slicing is designed for trusted internal engineering teams — never run untrusted external fork PR binaries on a shared cluster. Note also that Kubernetes skips VAP self-evaluation on VAP objects themselves, so VAP deletion protection is enforced by RBAC.",
-      sec_cta: "Read 13-Scenario Threat Model",
+      nongoal_desc: "Shared-cluster API-group slicing targets trusted internal engineering teams — never run untrusted external fork PR binaries on a shared cluster. Because Kubernetes skips VAP self-evaluation on VAP objects themselves, VAP deletion protection is enforced via RBAC.",
+      sec_cta: "Read Threat Model (T1–T13)",
       cli_kicker: "CLI Reference",
       cli_title: "16 composable subcommands",
-      cli_desc: "Every cluster-facing command supports explicit --kubeconfig, --context, and --platform-namespace without touching your default kubeconfig.",
-      cli_filter_ph: "Filter commands (e.g. proxy, gc, doctor)...",
+      cli_desc: "Filter by category or keyword. Every cluster-facing command supports explicit --kubeconfig, --context, and --platform-namespace.",
+      cat_all: "All",
+      cat_lifecycle: "Lifecycle",
+      cat_inspect: "Inspect & Ops",
+      cat_proxy: "Zero-Code Proxy",
+      cat_setup: "Setup",
+      cli_filter_ph: "Search commands or flags...",
       cli_col_cmd: "Command",
       cli_col_purpose: "Purpose",
       cli_col_flags: "Key Flags",
@@ -145,9 +180,9 @@
       cmd_inject_proxy: "Inject apiproxy --mode=main and webhook exclusions into staging manifests",
       cmd_completion: "Generate shell completion script for bash, zsh, or fish",
       cmd_version: "Print build version, commit, date, and Go runtime version",
-      docs_kicker: "Documentation & Ecosystem",
-      docs_title: "Explore the guides, schemas, and operations assets",
-      docs_desc: "Every standalone guide is maintained in both English and Japanese with automated drift tests in CI.",
+      docs_kicker: "Documentation",
+      docs_title: "Guides, schemas, and operational assets",
+      docs_desc: "Every standalone guide is maintained in English and Japanese with automated drift tests in CI.",
       doc_onb_t: "5-Minute Onboarding Guide",
       doc_onb_d: "Enable API-group slicing on an existing Kubebuilder or Operator SDK repository.",
       doc_tm_t: "Threat Model (T1–T13)",
@@ -167,42 +202,45 @@
     },
     ja: {
       meta_title: "kube-apislice — Kubernetes PR プレビュー向けの隔離 API Group スライス",
-      meta_desc: "共有マルチテナント Kubernetes ステージングクラスタを複製せず、CRD や Conversion Webhook 変更を含む Controller / Operator PR を API Group 分離で安全に並行検証できます。",
+      meta_desc: "共有マルチテナント Kubernetes ステージングクラスタを複製せず、CRD や Conversion Webhook 変更を含む Controller / Operator PR を API Group 分離で並行検証できます。",
       skip_link: "本文へスキップ",
       nav_why: "背景",
       nav_arch: "アーキテクチャ",
-      nav_features: "特長",
+      nav_features: "機能",
       nav_quickstart: "クイックスタート",
       nav_security: "セキュリティ",
       nav_cli: "CLI",
       nav_docs: "ドキュメント",
-      hero_eyebrow: "Kubernetes >= 1.30 · KEP-3659 ApplySet · Apache-2.0",
-      hero_title_1: "共有クラスタから",
-      hero_title_accent: "API Group スライス",
-      hero_title_2: "を切り出して PR 検証。",
-      hero_subtitle: "共有マルチテナントのステージングクラスタを複製せず、プロダクション Go コードも変更せずに、CRD スキーマや Conversion Webhook 変更を含む Kubernetes Controller / Operator PR を安全に並行 E2E 検証できます。",
+      hero_meta: "Kubernetes >= 1.30 / KEP-3659 ApplySet / Apache-2.0",
+      hero_title: "共有クラスタで安全に PR 検証する API Group スライス。",
+      hero_subtitle: "PR ごとにクラスタを複製せず、プロダクション Go コードも変えずに、CRD や Conversion Webhook の変更を含む Operator PR を共有ステージング上で並行 E2E 検証できます。",
       cta_quickstart: "クイックスタート",
       cta_onboarding: "5 分導入ガイド",
-      cta_github: "GitHub で見る",
-      stat_prod_code: "プロダクション Go コードの変更行数",
-      stat_vaps: "Fail-closed のプラットフォーム VAP",
-      stat_teardown: "2 段階・7 ステージの順序付き撤去",
-      stat_e2e: "全 PR で自動検証する実 kind E2E 証明",
+      cta_github: "GitHub →",
+      console_tab_group: "group",
+      console_tab_shard: "shard",
+      stat_prod_code: "プロダクション Go コード変更",
+      stat_vaps: "Fail-closed プラットフォーム VAP",
+      stat_teardown: "順序付き撤去と DeleteStalled 保護",
+      stat_e2e: "全 PR で検証する実 kind E2E",
       why_kicker: "設計判断",
-      why_title: "なぜ Version 分離ではなく API Group 分離なのか？",
-      why_desc: "Kubernetes API Server 上で PR 専用の API <strong>Version</strong>（<code>hoge/pr-v123</code>）を追加しても Reconcile 対象は分離されません。同一 CRD・同一 etcd キー空間を共有するため、<code>main</code> と PR の両 Controller が同じ CR を処理し <code>spec.versions</code> を書き合います。API Group 分離（<code>pr-123.hoge/v1</code>）なら PR ごとに CRD / etcd を完全分離しつつ、複製不要な共有ステージングポリシーへ直結できます。",
+      why_title: "なぜ Version 分離ではなく API Group 分離なのか",
+      why_desc: "PR 専用の API <strong>Version</strong>（<code>hoge/pr-v123</code>）を追加しても、Controller の監視対象は分離されません。全 Version が単一の CRD と同一の etcd キー空間を共有するため、<code>main</code> と PR の両方が同じ CR を処理し <code>spec.versions</code> を書き合います。<strong>API Group</strong>（<code>pr-123.hoge/v1</code>）を切れば、CRD と etcd プレフィックスを完全分離しつつ共有ステージング基盤をそのまま利用できます。",
+      contrast_bad_title: "Version 分離は etcd 上で衝突する",
+      contrast_bad_note: "API Server が読み書きのたびに v1 と pr-v123 を相互変換するため、同じ CR と CRD spec.versions を取り合います。",
+      contrast_good_title: "API Group 分離なら CRD と etcd が独立する",
+      contrast_good_note: "GVK が別物になるため main や他の PR と相互に見えず、標準 Deployment / Service は共有ステージングへ直結します。",
       cmp_col_approach: "方式",
       cmp_col_etcd: "CRD / etcd 空間",
-      cmp_col_main: "main との分離性",
-      cmp_col_shared: "共有ステージング連携",
-      cmp_col_best: "最適な用途",
-      cmp_row_ver_name: "Version 分離",
-      cmp_row_ver_etcd: "単一の共有 CRD / etcd 空間",
-      cmp_row_ver_main: "自動変換で衝突する",
-      cmp_row_ver_shared: "直結",
-      cmp_row_ver_best: "並行 PR 隔離には不向き",
+      cmp_col_main: "main との分離",
+      cmp_col_shared: "共有ステージング",
+      cmp_col_best: "使いどころ",
+      cmp_tag_primary: "kube-apislice · 標準推奨",
+      cmp_tag_secondary: "kube-apislice · 自動高速パス",
+      cmp_tag_avoid: "非推奨",
+      cmp_tag_alt: "代替手段",
       cmp_row_grp_name: "API Group 分離",
-      cmp_row_grp_etcd: "独立した CRD / etcd",
+      cmp_row_grp_etcd: "CRD・etcd ともに独立",
       cmp_row_grp_main: "GVK が異なり相互に不可視",
       cmp_row_grp_shared: "直結（複製不要）",
       cmp_row_grp_best: "CRD スキーマ・検証・Conversion Webhook を変える PR",
@@ -211,35 +249,51 @@
       cmp_row_shard_main: "preview-id ラベルで分離",
       cmp_row_shard_shared: "直結（複製不要）",
       cmp_row_shard_best: "API / CRD 差分がない Controller ロジック PR",
+      cmp_row_ver_name: "Version 分離",
+      cmp_row_ver_etcd: "単一 CRD・同一 etcd キー",
+      cmp_row_ver_main: "自動変換で衝突する",
+      cmp_row_ver_shared: "直結",
+      cmp_row_ver_best: "並行 PR プレビューには使わない",
       cmp_row_vc_name: "vCluster / 専用クラスタ",
-      cmp_row_vc_etcd: "別 API Server / 別クラスタ",
+      cmp_row_vc_etcd: "別 API Server",
       cmp_row_vc_main: "完全分離",
-      cmp_row_vc_shared: "分離または同期",
-      cmp_row_vc_best: "信頼できない PR コード・元 GVK 固定の外部連携",
+      cmp_row_vc_shared: "分離または同期が必要",
+      cmp_row_vc_best: "未信頼の外部 PR や GVK 固定の外部連携",
+      why_decision: "<strong>選び方の目安:</strong> 共有ステージングでは <code>--mode=auto</code> を使えば、API / CRD 差分がない PR は <strong>shard</strong>、スキーマや Webhook 変更がある PR は <strong>group</strong> が自動で選ばれます。未信頼の外部フォーク PR は専用クラスタを使ってください。",
       arch_kicker: "トポロジ",
-      arch_title: "実ステージング境界を保ったマルチテナント構成",
-      arch_desc: "実行モードを切り替えて、API Group・Namespace・プラットフォーム VAP・任意の無改造サイドカーが 1 つの共有クラスタ上でどう連携するか確認できます。",
-      mode_group_tab: "Group モード（CRD 変更あり）",
-      mode_shard_tab: "Shard モード + apiproxy",
-      mode_operator_tab: "PreviewSlice Operator（ゼロトラスト CI）",
+      arch_title: "1 つの共有ステージング上でのマルチテナント構成",
+      arch_desc: "実行モードを切り替えると、コントロールプレーンの権限・API Group・サイドカー・共有ステージング基盤の接続関係を確認できます。",
+      mode_group_tab: "Group モード",
+      mode_shard_tab: "Shard + apiproxy",
+      mode_operator_tab: "PreviewSlice Operator",
       mode_group_title: "Group モード — CRD 完全分離",
-      mode_group_desc: "CRD・スキーマ・Conversion Webhook を変更する PR の安全なデフォルトモードです。サイドカー注入ゼロで稼働します。",
+      mode_group_desc: "CRD・スキーマ・Conversion Webhook を変更する PR の安全な標準モードです。サイドカー注入は行いません。",
       mode_group_b1: "Go AST・kubebuilder marker・Kustomize YAML・サンプル CR を pr-<id>.<baseGroup> へ書き換えます。",
-      mode_group_b2: "DiffAudit（逆正規化 byte-for-byte 検査）と独立 ResidualAudit の二重監査を実行します。",
+      mode_group_b2: "DiffAudit（逆正規化 byte-for-byte 検査）と独立 ResidualAudit の二重監査を通します。",
       mode_group_b3: "全 CR と動的ランタイム Namespace の削除完了まで Conversion backend を維持します。",
       mode_group_badge: "サイドカーオーバーヘッド 0",
       mode_shard_title: "Shard モード — 共有 CRD + ネイティブサイドカー",
-      mode_shard_desc: "API / CRD 差分がない PR では --mode=auto が自動選択します。Go や CRD の書き換えは一切不要です。",
+      mode_shard_desc: "API / CRD 差分がない PR では --mode=auto が自動選択します。Go や CRD の書き換えは不要です。",
       mode_shard_b1: "PSA restricted 準拠の apislice-apiproxy ネイティブサイドカーを 127.0.0.1:16443 に自動注入します。",
-      mode_shard_b2: "list/watch の labelSelector 注入、GET/HEAD/PUT/PATCH/DELETE の fail-closed 分離、動的 NS プレフィックス変換を実行します。",
-      mode_shard_b3: "共有ベース CRD の作成・削除を一切行わず、main 側は inject-proxy で preview-id を除外します。",
+      mode_shard_b2: "list/watch の labelSelector 注入、GET/HEAD/PUT/PATCH/DELETE の fail-closed 分離、動的 NS 接頭辞変換を実行します。",
+      mode_shard_b3: "共有ベース CRD は作成・削除せず、main 側は inject-proxy で preview-id を除外します。",
       mode_shard_badge: "本番コード変更 0 行",
       mode_operator_title: "PreviewSlice Operator — ゼロトラスト CI",
-      mode_operator_desc: "CI へ ClusterRole・CRD・TLS Secret 権限を渡さず、PreviewSlice CR と BundleConfigMap のみ投入する構成です。",
-      mode_operator_b1: "apislice-ci-submitter は apislice-system 内の previewslices / configmaps のみの最小 Role に限定されます。",
+      mode_operator_desc: "CI に ClusterRole・CRD・TLS Secret の権限を渡さず、PreviewSlice CR と BundleConfigMap のみ投入します。",
+      mode_operator_b1: "apislice-ci-submitter は apislice-system 内の previewslices と configmaps のみに絞った最小 Role です。",
       mode_operator_b2: "Operator がクラスタ内で guardrail.ValidateBundle・--allowed-proxy-images・--max-active-slices を再検証します。",
-      mode_operator_b3: "デュアル CA TLS 自動ローテーション（または cert-manager ClusterIssuer 委譲）と DeleteStalled 自動再試行を実行します。",
+      mode_operator_b3: "デュアル CA TLS 自動ローテーション（または cert-manager ClusterIssuer 委譲）と DeleteStalled 自動再試行を行います。",
       mode_operator_badge: "クラスタ内 guardrail 再検証",
+      svg_cluster_label: "共有マルチテナント ステージングクラスタ (K8s >= 1.30)",
+      svg_legend_ctrl: "ApplySet / Operator 制御",
+      svg_legend_shared: "標準 Deployment / Service",
+      svg_isolation_group: "別 GVK（相互 watch なし）",
+      svg_isolation_shard: "preview-id ラベル境界",
+      svg_isolation_operator: "GVK / ラベル境界（強制）",
+      svg_shared_arrow_label: "標準 Deploy / Service",
+      svg_shared_title: "複製しない共有ステージング基盤",
+      svg_shared_col1: "接頭辞・ラベル境界",
+      svg_shared_col3: "実運用の Admission 規約",
       pipe_1_t: "書き換え・再生成",
       pipe_1_d: "Go AST + marker + controller-gen",
       pipe_2_t: "DiffAudit",
@@ -250,45 +304,61 @@
       pipe_4_d: "元 baseGroup 残留ゼロ検査",
       pipe_5_t: "ApplySet & 撤去",
       pipe_5_d: "KEP-3659 prune + 7 段階削除",
-      feat_kicker: "主な特長",
-      feat_title: "実運用のマルチテナント Operator ワークフローに対応",
-      feat_desc: "単一の Kubebuilder リポジトリでの試行から、プラットフォーム全体の CI 自動化まで安全に導入できる機能群を備えています。",
-      f1_t: "複数 CRD・Kustomize オーバーレイ対応",
-      f1_d: "複数の CRD・Validating/Mutating Webhook・Kustomize オーバーレイを apislice.yaml（JSON Schema 検証付き）で宣言でき、apislice init で即座にひな形生成できます。",
-      f2_t: "プロダクションコード変更ゼロ",
+      feat_kicker: "機能",
+      feat_title: "実運用のマルチテナント Operator ワークフロー向け設計",
+      feat_desc: "単一の Kubebuilder リポジトリからプラットフォーム全体のゼロトラスト CI まで段階的に導入できます。",
+      f1_t: "複数 CRD・Kustomize オーバーレイ",
+      f1_d: "複数の CRD・Validating/Mutating Webhook・Kustomize オーバーレイを apislice.yaml（JSON Schema 検証付き）で宣言でき、apislice init で生成できます。",
+      f2_t: "プロダクション Go コード無変更",
       f2_d: "サイドカー不要の --mode=group に加え、PSA restricted 準拠の apislice-apiproxy ネイティブサイドカーと staging 限定 inject-proxy で無改造 sharding が可能です。",
-      f3_t: "Conversion Webhook・マルチバージョン",
-      f3_d: "spec.conversion.webhook を as-<id>-system とスライス専用 CA へ自動配線し、wait で全 API バージョンを疎通検証、DeleteStalled 中も backend を維持します。",
+      f3_t: "Conversion Webhook と CA 自動配線",
+      f3_d: "spec.conversion.webhook を as-<id>-system とスライス専用 CA へ配線し、wait で全 API バージョンを疎通確認、DeleteStalled 中も backend を維持します。",
       f4_t: "KEP-3659 ApplySet と安全な Prune",
-      f4_d: "全スライスを標準 ApplySet 親・メンバーラベルで追跡し、外されたテナント Namespace を自動削除しつつ、ライブ CR 残存時は安全のため拒否します。",
+      f4_d: "標準 ApplySet の親・メンバーラベルで所有資源を追跡し、不要になったテナント Namespace を自動削除しつつ、ライブ CR 残存時は拒否します。",
       f5_t: "7 段階撤去と GC CronJob",
-      f5_d: "finalizer と動的ランタイム Namespace の完了後に Webhook・Workload・CRD を撤去。期限切れや停止スライスを Prometheus メトリクス・Webhook 通知付きで自動回収します。",
-      f6_t: "ゼロトラスト PreviewSlice Operator",
-      f6_d: "低権限 Role で PreviewSlice CR + gzip 済み BundleConfigMap のみを投入可能。Operator が guardrail 再検証・プロキシ許可リスト・上限クォータ・デュアル CA ローテーションを一元管理します。",
+      f5_d: "finalizer と動的ランタイム Namespace の完了後に Webhook・Workload・CRD を撤去。期限切れや停止スライスを Prometheus メトリクスと Webhook 通知付きで回収します。",
+      f6_t: "PreviewSlice Operator",
+      f6_d: "低権限 Role で PreviewSlice CR + gzip 済み BundleConfigMap のみを投入。Operator が guardrail 再検証・プロキシ許可リスト・上限クォータ・デュアル CA ローテーションを管理します。",
+      proof_bar_text: "全 PR で分離した kind クラスタ上の 11 個の E2E 証明を自動実行しています（複数 CRD オーバーレイ、Conversion Webhook、vanilla-operator 無改造 sharding、ゼロトラスト拒否検証を含む）。",
+      proof_bar_link: "Proof #1〜#11 を読む →",
       qs_kicker: "クイックスタート",
-      qs_title: "数分で共有ステージングに導入",
-      qs_desc: "共有ステージングクラスタ（Kubernetes >= 1.30）へプラットフォーム基盤を一度だけインストールし、CLI または再利用可能 GitHub Actions からプレビューを起動します。",
+      qs_title: "基盤を一度だけ入れ、あとは PR ごとに起動",
+      qs_desc: "共有ステージングクラスタ（Kubernetes >= 1.30）へプラットフォーム基盤をインストールし、CLI または再利用可能 GitHub Actions からプレビューを実行します。",
       qs_helm_note: "5 種のプラットフォーム VAP、apislice-operator、GC CronJob、低権限 CI submitter RBAC を GHCR OCI から一括導入します。",
-      qs_kustomize_note: "本番向け統合 Kustomize スタック（staging デモ資源・重複オブジェクトなし）。",
-      qs_cli_note: "apislice.yaml 生成、doctor 前提検査、diff オフライン確認、apply / wait / delete の基本フロー。",
+      qs_kustomize_note: "本番向け統合 Kustomize スタックです（staging デモ資源・重複オブジェクトなし）。",
+      qs_cli_note: "apislice.yaml 生成、doctor 前提診断、diff オフライン確認、apply / wait / delete の基本フロー。",
       qs_gha_note: "SHA-256 検証付きバイナリ取得・分離 kubeconfig・Step Summary・sticky PR コメント更新を同梱した再利用可能 workflow_call。",
+      qs_footnote: "<strong>安全設計:</strong> クラスタ操作系の全コマンドは明示的な <code>--kubeconfig</code> と <code>--context</code> を受け取り、<code>~/.kube/config</code> を一切書き換えません。<code>make e2e</code> も分離した <code>kind</code> クラスタで実行されます。",
       btn_copy: "コピー",
-      btn_copied: "コピーしました",
+      btn_copied: "コピー済",
       sec_kicker: "多層防御",
-      sec_title: "5 種のプラットフォーム VAP + ゼロトラスト Guardrail",
-      sec_desc: "適用前静的検査、Fail-closed な Kubernetes ValidatingAdmissionPolicy、サプライチェーン検証によって並行スライスの境界を厳格に保護します。",
-      vap_1: "main や他スライスの Namespace への apislice.sh05.dev/preview-id ラベルなりすましを防止します。",
-      vap_2: "スライス Controller の Namespace 作成・更新・削除を自身の as-<id>-* 接頭辞配下に限定します。",
-      vap_3: "全 Namespaced リソースおよびサブリソース（*/*）の変更を一致する preview-id Namespace 内に閉じ込めます。",
-      vap_4: "apislice-platform の DELETE を managed-by / created-by ラベル付き所有資源のみに制限します。",
-      vap_5: "apislice-* PreviewRecord ConfigMap の改ざんを防ぎ、apislice-bundle-* のみ許可します。",
-      nongoal_title: "明示的な非対象: 信頼できない PR コードのサンドボックスではありません",
+      sec_title: "5 種のプラットフォーム ValidatingAdmissionPolicy",
+      sec_desc: "CI から YAML を送る前の静的 guardrail に加え、Fail-closed の Admission Policy で API Server 内のテナント境界と状態保護を強制します。",
+      vap_col_name: "ポリシー名",
+      vap_col_scope: "対象リソース・操作",
+      vap_col_rule: "強制ルール",
+      vap_col_mode: "Failure Policy",
+      vap_1: "main や他スライスの Namespace への apislice.sh05.dev/preview-id ラベルなりすましを拒否します。",
+      vap_2: "スライス Controller の Namespace 変更を自身の as-<id>-* 接頭辞配下（-system 除外）に限定します。",
+      vap_3: "全 Namespaced リソースおよびサブリソースの変更を一致する preview-id Namespace 内に閉じ込め、-system では events / leases のみ許可します。",
+      vap_4: "apislice-platform の DELETE を managed-by=apislice または created-by=preview-controller ラベル付き所有資源のみに制限します。",
+      vap_5: "apislice-* PreviewRecord ConfigMap の改ざんを防止し、apislice-bundle-* の投入のみ許可します。",
+      ctrl_prov: "actions/attest@v4 SLSA + SBOM",
+      ctrl_static: "CodeQL (Go, Actions) · OpenSSF Scorecard",
+      ctrl_vuln: "govulncheck (3 モジュール) · Trivy fs/image",
+      ctrl_runtime: "distroless:nonroot (65532) · PSA restricted",
+      nongoal_title: "明示的な非対象: 未信頼 PR コードのサンドボックスではありません",
       nongoal_desc: "共有クラスタ上の API Group 分離は信頼できる社内開発チーム向けです。外部フォーク PR の未信頼バイナリは共有クラスタで実行しないでください。なお Kubernetes は VAP 自体の自己評価をスキップするため、VAP の削除保護は RBAC で担保しています。",
-      sec_cta: "13 シナリオの脅威モデルを読む",
+      sec_cta: "脅威モデル（T1〜T13）を読む",
       cli_kicker: "CLI リファレンス",
       cli_title: "16 個の組み合わせ可能なサブコマンド",
-      cli_desc: "クラスタ操作系の全コマンドはデフォルト kubeconfig を書き換えず、明示的な --kubeconfig・--context・--platform-namespace を受け取ります。",
-      cli_filter_ph: "コマンドを検索（例: proxy, gc, doctor）...",
+      cli_desc: "カテゴリやキーワードで絞り込めます。クラスタ操作系の全コマンドは --kubeconfig・--context・--platform-namespace を明示指定できます。",
+      cat_all: "すべて",
+      cat_lifecycle: "ライフサイクル",
+      cat_inspect: "確認・運用",
+      cat_proxy: "無改造プロキシ",
+      cat_setup: "初期設定",
+      cli_filter_ph: "コマンドやフラグを検索...",
       cli_col_cmd: "コマンド",
       cli_col_purpose: "用途",
       cli_col_flags: "主なフラグ",
@@ -308,9 +378,9 @@
       cmd_inject_proxy: "staging マニフェストへ apiproxy --mode=main と Webhook 除外条件をオフライン注入",
       cmd_completion: "bash / zsh / fish 向けシェル補完スクリプトを生成",
       cmd_version: "ビルド時の version・commit・date・Go ランタイムバージョンを表示",
-      docs_kicker: "ドキュメント & エコシステム",
+      docs_kicker: "ドキュメント",
       docs_title: "導入ガイド・スキーマ・運用アセット",
-      docs_desc: "すべての独立ドキュメントは日英バイリンガルで管理され、CI の自動ドリフト検査で整合性が保たれています。",
+      docs_desc: "すべての独立ドキュメントは日英バイリンガルで管理し、CI のドリフト検査で整合性を維持しています。",
       doc_onb_t: "5 分導入ガイド",
       doc_onb_d: "既存の Kubebuilder / Operator SDK リポジトリへ API Group 分離を導入する手順。",
       doc_tm_t: "脅威モデル（T1〜T13）",
@@ -336,6 +406,7 @@
       descKey: "mode_group_desc",
       bullets: ["mode_group_b1", "mode_group_b2", "mode_group_b3"],
       badgeKey: "mode_group_badge",
+      isolationKey: "svg_isolation_group",
       svg: {
         platformLine1: "apislice CLI / ApplySet",
         platformLine2: "PreviewRecord + GC CronJob",
@@ -347,7 +418,8 @@
         sliceCrd: "Isolated PR CRD & etcd",
         arrowLabel: "KEP-3659 ApplySet + Guardrails",
         ciOpacity: "0.45",
-        ciStroke: "#475569"
+        ciStroke: "var(--svg-stroke)",
+        ciArrowOpacity: "0.35"
       }
     },
     shard: {
@@ -355,6 +427,7 @@
       descKey: "mode_shard_desc",
       bullets: ["mode_shard_b1", "mode_shard_b2", "mode_shard_b3"],
       badgeKey: "mode_shard_badge",
+      isolationKey: "svg_isolation_shard",
       svg: {
         platformLine1: "apislice CLI (shard mode)",
         platformLine2: "Zero Go / CRD rewrite",
@@ -366,7 +439,8 @@
         sliceCrd: "Shared CRD + label shard",
         arrowLabel: "Shard ApplySet (no CRDs owned)",
         ciOpacity: "0.45",
-        ciStroke: "#475569"
+        ciStroke: "var(--svg-stroke)",
+        ciArrowOpacity: "0.35"
       }
     },
     operator: {
@@ -374,6 +448,7 @@
       descKey: "mode_operator_desc",
       bullets: ["mode_operator_b1", "mode_operator_b2", "mode_operator_b3"],
       badgeKey: "mode_operator_badge",
+      isolationKey: "svg_isolation_operator",
       svg: {
         platformLine1: "apislice-operator (:8080)",
         platformLine2: "Dual-CA / cert-manager + Quota",
@@ -385,13 +460,15 @@
         sliceCrd: "Auto-requeued DeleteStalled",
         arrowLabel: "Reconciled PreviewSlice CR",
         ciOpacity: "1",
-        ciStroke: "#38bdf8"
+        ciStroke: "var(--svg-accent)",
+        ciArrowOpacity: "1"
       }
     }
   };
 
   var currentLang = "en";
   var currentArchMode = "group";
+  var currentCliCat = "all";
 
   function detectInitialLang() {
     var params = new URLSearchParams(window.location.search);
@@ -411,7 +488,7 @@
     return nav.indexOf("ja") === 0 ? "ja" : "en";
   }
 
-  function applyTranslations(lang) {
+  function applyTranslations(lang, syncUrl) {
     currentLang = lang === "ja" ? "ja" : "en";
     var dict = TRANSLATIONS[currentLang];
     document.documentElement.lang = currentLang;
@@ -450,12 +527,27 @@
       }
     });
 
+    document.querySelectorAll("[data-path-en]").forEach(function (el) {
+      var targetPath = currentLang === "ja" ? el.getAttribute("data-path-ja") : el.getAttribute("data-path-en");
+      if (targetPath) {
+        el.textContent = targetPath;
+      }
+    });
+
     document.querySelectorAll(".lang-btn").forEach(function (btn) {
       btn.setAttribute("aria-pressed", btn.getAttribute("data-lang") === currentLang ? "true" : "false");
     });
 
     setArchMode(currentArchMode);
     updateCliFilter();
+
+    if (syncUrl && window.history && window.history.replaceState) {
+      var url = new URL(window.location.href);
+      if (url.searchParams.has("lang")) {
+        url.searchParams.set("lang", currentLang);
+        window.history.replaceState(null, "", url.toString());
+      }
+    }
 
     try {
       window.localStorage.setItem("apislice-lang", currentLang);
@@ -465,7 +557,7 @@
   }
 
   function applyTheme(theme) {
-    var next = theme === "light" ? "light" : "dark";
+    var next = theme === "dark" ? "dark" : "light";
     document.documentElement.setAttribute("data-theme", next);
     var sun = document.getElementById("theme-icon-sun");
     var moon = document.getElementById("theme-icon-moon");
@@ -475,7 +567,7 @@
     }
     var metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
-      metaTheme.setAttribute("content", next === "light" ? "#f8fafc" : "#070d18");
+      metaTheme.setAttribute("content", next === "dark" ? "#0c0e12" : "#fafaf8");
     }
     try {
       window.localStorage.setItem("apislice-theme", next);
@@ -493,10 +585,10 @@
     } catch (_err) {
       // Ignore storage failures.
     }
-    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
-      return "light";
+    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+      return "dark";
     }
-    return "dark";
+    return "light";
   }
 
   function setArchMode(mode) {
@@ -508,7 +600,9 @@
     var dict = TRANSLATIONS[currentLang];
 
     document.querySelectorAll("[data-arch-mode]").forEach(function (btn) {
-      btn.setAttribute("aria-selected", btn.getAttribute("data-arch-mode") === mode ? "true" : "false");
+      var active = btn.getAttribute("data-arch-mode") === mode;
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.setAttribute("tabindex", active ? "0" : "-1");
     });
 
     var titleEl = document.getElementById("arch-mode-title");
@@ -536,7 +630,9 @@
       "svg-slice-ctrl": cfg.svg.sliceCtrl,
       "svg-slice-tls": cfg.svg.sliceTls,
       "svg-slice-crd": cfg.svg.sliceCrd,
-      "svg-arrow-label": cfg.svg.arrowLabel
+      "svg-arrow-label": cfg.svg.arrowLabel,
+      "svg-isolation-label": dict[cfg.isolationKey],
+      "svg-shared-arrow-label": dict.svg_shared_arrow_label
     };
     Object.keys(map).forEach(function (id) {
       var node = document.getElementById(id);
@@ -544,16 +640,28 @@
         node.textContent = map[id];
       }
     });
+
     var ciBox = document.getElementById("svg-ci");
     if (ciBox) {
       ciBox.setAttribute("opacity", cfg.svg.ciOpacity);
       ciBox.setAttribute("stroke", cfg.svg.ciStroke);
     }
+    var ciArrow = document.getElementById("svg-ci-arrow");
+    if (ciArrow) {
+      ciArrow.setAttribute("opacity", cfg.svg.ciArrowOpacity);
+      ciArrow.setAttribute("stroke", mode === "operator" ? "var(--svg-accent)" : "var(--svg-stroke)");
+    }
+    var platformBox = document.getElementById("svg-platform");
+    var sliceBox = document.getElementById("svg-slice");
+    if (platformBox && sliceBox) {
+      platformBox.setAttribute("stroke", "var(--svg-accent)");
+      sliceBox.setAttribute("stroke", mode === "operator" ? "var(--svg-accent)" : "var(--svg-ok)");
+    }
   }
 
-  function setupQuickStartTabs() {
-    var tabs = Array.prototype.slice.call(document.querySelectorAll(".qs-tab"));
-    var panes = Array.prototype.slice.call(document.querySelectorAll(".qs-pane"));
+  function setupTabGroup(tabSelector, paneSelector, onActivate) {
+    var tabs = Array.prototype.slice.call(document.querySelectorAll(tabSelector));
+    var panes = paneSelector ? Array.prototype.slice.call(document.querySelectorAll(paneSelector)) : [];
 
     function activate(targetTab) {
       var panelId = targetTab.getAttribute("aria-controls");
@@ -565,6 +673,9 @@
       panes.forEach(function (pane) {
         pane.hidden = pane.id !== panelId;
       });
+      if (onActivate) {
+        onActivate(targetTab);
+      }
     }
 
     tabs.forEach(function (tab, idx) {
@@ -651,7 +762,10 @@
     var rows = Array.prototype.slice.call(tbody.querySelectorAll("tr"));
     var shown = 0;
     rows.forEach(function (row) {
-      var match = q === "" || (row.textContent || "").toLowerCase().indexOf(q) !== -1;
+      var cat = row.getAttribute("data-category") || "";
+      var catOk = currentCliCat === "all" || cat === currentCliCat;
+      var textOk = q === "" || (row.textContent || "").toLowerCase().indexOf(q) !== -1;
+      var match = catOk && textOk;
       row.hidden = !match;
       if (match) {
         shown += 1;
@@ -672,42 +786,87 @@
     }
   }
 
+  function setupScrollSpy() {
+    if (!("IntersectionObserver" in window)) {
+      return;
+    }
+    var navLinks = Array.prototype.slice.call(document.querySelectorAll('.nav-links a[href^="#"]'));
+    var sections = navLinks.map(function (link) {
+      var id = link.getAttribute("href").slice(1);
+      return document.getElementById(id);
+    }).filter(Boolean);
+    if (sections.length === 0) {
+      return;
+    }
+
+    var observer = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        if (!entry.isIntersecting) {
+          return;
+        }
+        var targetHref = "#" + entry.target.id;
+        navLinks.forEach(function (link) {
+          if (link.getAttribute("href") === targetHref) {
+            link.setAttribute("aria-current", "location");
+          } else {
+            link.removeAttribute("aria-current");
+          }
+        });
+      });
+    }, { rootMargin: "-25% 0px -65% 0px", threshold: 0 });
+
+    sections.forEach(function (sec) {
+      observer.observe(sec);
+    });
+  }
+
   function setupMobileDrawer() {
     var toggle = document.getElementById("menu-toggle");
     var drawer = document.getElementById("mobile-drawer");
     if (!toggle || !drawer) {
       return;
     }
+    var closeDrawer = function () {
+      drawer.classList.remove("open");
+      toggle.setAttribute("aria-expanded", "false");
+    };
     toggle.addEventListener("click", function () {
       var open = drawer.classList.toggle("open");
       toggle.setAttribute("aria-expanded", open ? "true" : "false");
     });
     drawer.querySelectorAll("a").forEach(function (a) {
-      a.addEventListener("click", function () {
-        drawer.classList.remove("open");
-        toggle.setAttribute("aria-expanded", "false");
-      });
+      a.addEventListener("click", closeDrawer);
+    });
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && drawer.classList.contains("open")) {
+        closeDrawer();
+        toggle.focus();
+      }
     });
   }
 
   document.addEventListener("DOMContentLoaded", function () {
     document.querySelectorAll(".lang-btn").forEach(function (btn) {
       btn.addEventListener("click", function () {
-        applyTranslations(btn.getAttribute("data-lang"));
+        applyTranslations(btn.getAttribute("data-lang"), true);
       });
     });
 
     var themeBtn = document.getElementById("theme-toggle");
     if (themeBtn) {
       themeBtn.addEventListener("click", function () {
-        var cur = document.documentElement.getAttribute("data-theme") || "dark";
+        var cur = document.documentElement.getAttribute("data-theme") || "light";
         applyTheme(cur === "dark" ? "light" : "dark");
       });
     }
 
-    document.querySelectorAll("[data-arch-mode]").forEach(function (btn) {
+    document.querySelectorAll("[data-cli-cat]").forEach(function (btn) {
       btn.addEventListener("click", function () {
-        setArchMode(btn.getAttribute("data-arch-mode"));
+        currentCliCat = btn.getAttribute("data-cli-cat") || "all";
+        document.querySelectorAll("[data-cli-cat]").forEach(function (b) {
+          b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+        });
+        updateCliFilter();
       });
     });
 
@@ -716,10 +875,15 @@
       filterInput.addEventListener("input", updateCliFilter);
     }
 
-    setupQuickStartTabs();
+    setupTabGroup(".console-tab", ".console-pane");
+    setupTabGroup("[data-arch-mode]", null, function (tab) {
+      setArchMode(tab.getAttribute("data-arch-mode"));
+    });
+    setupTabGroup(".qs-tab", ".qs-pane");
     setupCopyButtons();
+    setupScrollSpy();
     setupMobileDrawer();
     applyTheme(detectInitialTheme());
-    applyTranslations(detectInitialLang());
+    applyTranslations(detectInitialLang(), false);
   });
 }());

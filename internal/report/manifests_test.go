@@ -1021,6 +1021,66 @@ func TestWebsiteAssetsAndPagesWorkflow(t *testing.T) {
 		}
 	}
 
+	// Verify data-doc-en/ja and data-path-en/ja pairs are always matched.
+	docPairRe := regexp.MustCompile(`<a\b[^>]*\bdata-doc-en="[^"]*"[^>]*>`)
+	for _, tag := range docPairRe.FindAllString(html, -1) {
+		if !strings.Contains(tag, `data-doc-ja="`) {
+			t.Fatalf("website/index.html link with data-doc-en is missing data-doc-ja: %s", tag)
+		}
+	}
+	pathPairRe := regexp.MustCompile(`<span\b[^>]*\bdata-path-en="[^"]*"[^>]*>`)
+	for _, tag := range pathPairRe.FindAllString(html, -1) {
+		if !strings.Contains(tag, `data-path-ja="`) {
+			t.Fatalf("website/index.html span with data-path-en is missing data-path-ja: %s", tag)
+		}
+	}
+
+	// Verify every document.getElementById("...") reference exists in website/index.html.
+	getElemRe := regexp.MustCompile(`document\.getElementById\("([^"]+)"\)`)
+	for _, m := range getElemRe.FindAllStringSubmatch(js, -1) {
+		if !ids[m[1]] {
+			t.Fatalf("website/app.js calls document.getElementById(%q) which does not exist in website/index.html", m[1])
+		}
+	}
+
+	// Verify ARCH_DIAGRAM_STATE translation keys exist in both en and ja dictionaries.
+	archStart := strings.Index(js, "var ARCH_DIAGRAM_STATE = {")
+	archEnd := strings.Index(js, "\n  var currentLang")
+	if archStart < 0 || archEnd <= archStart {
+		t.Fatal("failed to locate ARCH_DIAGRAM_STATE block in website/app.js")
+	}
+	archBlock := js[archStart:archEnd]
+	archKeyRe := regexp.MustCompile(`(?:titleKey|descKey|badgeKey|isolationKey):\s*"([^"]+)"`)
+	for _, m := range archKeyRe.FindAllStringSubmatch(archBlock, -1) {
+		k := m[1]
+		if !enKeys[k] || !jaKeys[k] {
+			t.Fatalf("ARCH_DIAGRAM_STATE references missing translation key %q", k)
+		}
+	}
+	bulletsRe := regexp.MustCompile(`bullets:\s*\[([^\]]+)\]`)
+	quotedRe := regexp.MustCompile(`"([^"]+)"`)
+	for _, bm := range bulletsRe.FindAllStringSubmatch(archBlock, -1) {
+		for _, qm := range quotedRe.FindAllStringSubmatch(bm[1], -1) {
+			k := qm[1]
+			if !enKeys[k] || !jaKeys[k] {
+				t.Fatalf("ARCH_DIAGRAM_STATE bullets references missing translation key %q", k)
+			}
+		}
+	}
+
+	// Verify CSS design invariants (anchored scroll offset, no gradient-clipped text clichés).
+	cssRaw, err := os.ReadFile(filepath.Join(repoRoot, "website", "styles.css"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	css := string(cssRaw)
+	if !strings.Contains(css, "scroll-margin-top") {
+		t.Fatal("website/styles.css must define scroll-margin-top for anchored sections")
+	}
+	if strings.Contains(css, "background-clip: text") {
+		t.Fatal("website/styles.css must not use background-clip: text gradient headlines")
+	}
+
 	pagesRaw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "pages.yaml"))
 	if err != nil {
 		t.Fatal(err)
