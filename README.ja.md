@@ -32,7 +32,7 @@ CLI コマンド名は短く扱える **`apislice`** を使用します（リポ
 8. [固定ターゲット（`examples/app-operator`）と検証マトリクス](#固定ターゲットexamplesapp-operatorと検証マトリクス)
 9. [クイックスタートと CLI リファレンス](#クイックスタートと-cli-リファレンス)
 10. [CI パイプライン連携例](#ci-パイプライン連携例)
-11. [非対象（Non-goals）と今後のロードマップ](#非対象non-goalsと今後のロードマップ)
+11. [非対象（Non-goals）](#非対象non-goals)
 
 ---
 
@@ -604,18 +604,9 @@ GitHub リポジトリを OSS 公開する際は、リポジトリ設定側で�
 
 ---
 
-## 非対象（Non-goals）と今後のロードマップ
+## 非対象（Non-goals）
 
-### 現段階の非対象
 - 任意の Kustomize build の自動分割・汎用依存発見
 - 共有 CRD の自動 expand / contract
 - Controller の負荷分散や既存オブジェクトの再割り当て
 - 信頼できない PR コードのサンドボックス実行（`outOfScope` にも明示）
-
-### 今後の拡張候補（ロードマップ進捗）
-1. ~~**Conversion webhook / storage version migration 対応**（PR 用 CRD の conversion backend を CR 削除完了まで維持したまま切り替える検証）~~ → Phase 2 実装済み（`wireCRDConversion`・guardrail・両バージョン `wait` プローブ・停止中 backend 維持証明）
-2. ~~**CRD 変更なし PR 向けのラベル sharding 併用モード**（書き換えゼロの最軽量パスと API Group 分離パスの自動選択）~~ → Phase 1 実装済み（`--mode=auto|group|shard`）
-3. ~~**既存 Kustomize 構成 / 複数 Controller・CRD ターゲットへの拡張**~~ → Phase 1 実装済み（`apislice.yaml`・複数 CRD・Kustomize overlay）
-4. ~~**運用・CI 連携**（`apislice gc`・CronJob・GitHub Actions 再利用可能ワークフロー・`--markdown` 出力）~~ → Phase 3 実装済み（`apislice gc`・`deploy/platform/gc-cronjob.yaml`・`.github/workflows/apislice-preview.yaml`・`--markdown`）
-5. ~~**ハードニング・一般化・観測性・リポジトリ CI/Release**~~ → Phase 4 実装済み（`--cert-ttl`・`apislice-platform-gc-guard` VAP・カスタム `operator` 名＆`extraAllowedResources`・`apislice list`・GC `--metrics-file`/`--webhook-url`・`ci.yaml`/`release.yaml`）
-6. ~~**状態・所有・削除順序を表す `PreviewSlice` CRD / Operator 化**~~ → Phase 5 実装済み（`api/v1alpha1`・`cmd/apislice-operator`・`--emit-cr`・`deploy/operator/`・Proof #8）
