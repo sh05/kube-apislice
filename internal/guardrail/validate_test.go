@@ -269,6 +269,23 @@ func TestValidateBundleRejections(t *testing.T) {
 		assertViolation(t, ValidateBundle(&b, opts), "clientConfig.service.namespace")
 	})
 
+	t.Run("Webhook external URL forbidden", func(t *testing.T) {
+		b := *base
+		vwc := base.ValidatingWebhook.DeepCopy()
+		extURL := "https://evil.example/validate"
+		vwc.Webhooks[0].ClientConfig.URL = &extURL
+		b.ValidatingWebhook = vwc
+		assertViolation(t, ValidateBundle(&b, opts), "clientConfig.url is forbidden")
+	})
+
+	t.Run("Webhook wrong service name", func(t *testing.T) {
+		b := *base
+		vwc := base.ValidatingWebhook.DeepCopy()
+		vwc.Webhooks[0].ClientConfig.Service.Name = "evil-svc"
+		b.ValidatingWebhook = vwc
+		assertViolation(t, ValidateBundle(&b, opts), "clientConfig.service.name")
+	})
+
 	t.Run("Webhook empty caBundle", func(t *testing.T) {
 		b := *base
 		vwc := base.ValidatingWebhook.DeepCopy()

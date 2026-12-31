@@ -37,6 +37,7 @@ type Bundle struct {
 	NamespacePrefix    string
 	SystemNSName       string
 	TenantNSNames      []string
+	PlatformNamespace  string
 	Image              string
 	Secret             *corev1.Secret
 	Certificate        *unstructured.Unstructured
@@ -526,6 +527,7 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		NamespacePrefix:    prefix,
 		SystemNSName:       systemNSName,
 		TenantNSNames:      tenantNSNames,
+		PlatformNamespace:  platNS,
 		Image:              opts.Image,
 		Secret:             secret,
 		Certificate:        certObj,
@@ -635,6 +637,7 @@ func (b *Bundle) AllNamespaces() []string {
 	sort.Strings(out)
 	return out
 }
+// RenderYAMLFiles marshals every object in the bundle to deterministic YAML documents keyed by filename.
 func (b *Bundle) RenderYAMLFiles() (map[string][]byte, error) {
 	files := map[string][]byte{}
 	add := func(name string, obj any) error {

@@ -655,6 +655,15 @@ func TestNamespacePathRewriteAndGenerateName(t *testing.T) {
 			_, _ = io.WriteString(w, `{"metadata":{"name":"as-pr-a-restart-ns","labels":{"apislice.sh05.dev/preview-id":"pr-a","apislice.sh05.dev/created-by":"preview-controller"}}}`)
 			return
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/payments-rt" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"metadata":{"name":"payments-rt"}}`)
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/as-pr-a-payments-rt") {
+			writeStatusJSON(w, http.StatusNotFound, "NotFound", "namespaces \"as-pr-a-payments-rt\" not found")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
@@ -709,5 +718,37 @@ func TestNamespacePathRewriteAndGenerateName(t *testing.T) {
 	_ = resp.Body.Close()
 	if len(seenPaths) != 1 || seenPaths[0] != "GET /api/v1/namespaces/kube-system/configmaps/bar" {
 		t.Fatalf("expected kube-system untouched, got %v", seenPaths)
+	}
+
+	// 4) Direct Namespace GET / status always rewrites to as-<id>-<ns> even if main already created <ns>.
+	seenPaths = nil
+	resp, err = http.Get(srv.URL + "/api/v1/namespaces/payments-rt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound || len(seenPaths) != 1 || seenPaths[0] != "GET /api/v1/namespaces/as-pr-a-payments-rt" {
+		t.Fatalf("expected direct Namespace GET rewritten to as-pr-a-payments-rt returning 404, got status=%d paths=%v", resp.StatusCode, seenPaths)
+	}
+
+	seenPaths = nil
+	resp, err = http.Get(srv.URL + "/api/v1/namespaces/payments-rt/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound || len(seenPaths) != 1 || seenPaths[0] != "GET /api/v1/namespaces/as-pr-a-payments-rt/status" {
+		t.Fatalf("expected direct Namespace /status GET rewritten to as-pr-a-payments-rt/status returning 404, got status=%d paths=%v", resp.StatusCode, seenPaths)
+	}
+
+	// 5) Protected system namespace direct GET stays untouched.
+	seenPaths = nil
+	resp, err = http.Get(srv.URL + "/api/v1/namespaces/default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if len(seenPaths) != 1 || seenPaths[0] != "GET /api/v1/namespaces/default" {
+		t.Fatalf("expected default namespace untouched, got %v", seenPaths)
 	}
 }

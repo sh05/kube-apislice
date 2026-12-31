@@ -149,10 +149,10 @@ func ValidateBundle(bundle *manifest.Bundle, opts ValidateOptions) error {
 	validateRBAC(bundle.ClusterRole, bundle.ClusterRoleBinding, opts, mode, systemNS, add)
 	validateWorkloadResources(bundle, opts, systemNS, opSA, opDep, webhookSvc, tlsSecretName, add)
 	if bundle.ValidatingWebhook != nil {
-		validateValidatingWebhook(bundle.ValidatingWebhook, opts, mode, systemNS, tlsSecretName, add)
+		validateValidatingWebhook(bundle.ValidatingWebhook, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
 	}
 	if bundle.MutatingWebhook != nil {
-		validateMutatingWebhook(bundle.MutatingWebhook, opts, mode, systemNS, tlsSecretName, add)
+		validateMutatingWebhook(bundle.MutatingWebhook, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
 	}
 
 	if len(violations) > 0 {
@@ -855,7 +855,7 @@ type webhookCheckInput struct {
 	clientConfig  admissionregistrationv1.WebhookClientConfig
 }
 
-func validateValidatingWebhook(vwc *admissionregistrationv1.ValidatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS, tlsSecretName string, add func(string, ...any)) {
+func validateValidatingWebhook(vwc *admissionregistrationv1.ValidatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
 	if vwc == nil {
 		add("ValidatingWebhookConfiguration is missing")
 		return
@@ -877,11 +877,11 @@ func validateValidatingWebhook(vwc *admissionregistrationv1.ValidatingWebhookCon
 			matchPolicy:   wh.MatchPolicy,
 			reviewVers:    wh.AdmissionReviewVersions,
 			clientConfig:  wh.ClientConfig,
-		}, opts, mode, systemNS, tlsSecretName, add)
+		}, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
 	}
 }
 
-func validateMutatingWebhook(mwc *admissionregistrationv1.MutatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS, tlsSecretName string, add func(string, ...any)) {
+func validateMutatingWebhook(mwc *admissionregistrationv1.MutatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
 	if len(mwc.Webhooks) == 0 {
 		add("MutatingWebhookConfiguration/%s must define at least one webhook", mwc.Name)
 		return
@@ -899,7 +899,7 @@ func validateMutatingWebhook(mwc *admissionregistrationv1.MutatingWebhookConfigu
 			matchPolicy:   wh.MatchPolicy,
 			reviewVers:    wh.AdmissionReviewVersions,
 			clientConfig:  wh.ClientConfig,
-		}, opts, mode, systemNS, tlsSecretName, add)
+		}, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
 	}
 }
 
@@ -908,6 +908,7 @@ func validateWebhookCommon(
 	opts ValidateOptions,
 	mode config.SliceMode,
 	systemNS string,
+	webhookSvc string,
 	tlsSecretName string,
 	add func(string, ...any),
 ) {
@@ -955,8 +956,18 @@ func validateWebhookCommon(
 	if !slices.Contains(in.reviewVers, "v1") {
 		add("%s: admissionReviewVersions must contain \"v1\"", in.prefix)
 	}
-	if in.clientConfig.Service == nil || in.clientConfig.Service.Namespace != systemNS {
-		add("%s: clientConfig.service.namespace must equal %q", in.prefix, systemNS)
+	if in.clientConfig.URL != nil && *in.clientConfig.URL != "" {
+		add("%s: clientConfig.url is forbidden (must use in-cluster Service in %q)", in.prefix, systemNS)
+	}
+	if in.clientConfig.Service == nil {
+		add("%s: clientConfig.service must reference an in-cluster Service in namespace %q", in.prefix, systemNS)
+	} else {
+		if in.clientConfig.Service.Namespace != systemNS {
+			add("%s: clientConfig.service.namespace must equal %q", in.prefix, systemNS)
+		}
+		if in.clientConfig.Service.Name != webhookSvc {
+			add("%s: clientConfig.service.name %q must equal %q", in.prefix, in.clientConfig.Service.Name, webhookSvc)
+		}
 	}
 	if opts.CertManagerEnabled {
 		wantInject := systemNS + "/" + tlsSecretName

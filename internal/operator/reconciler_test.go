@@ -1328,3 +1328,44 @@ func TestReconcileRejectsUnapprovedProxyImageAndTargetGroupMismatch(t *testing.T
 		t.Fatalf("expected unapproved proxy image rejection, got phase=%q msg=%q", gotImg.Status.Phase, gotImg.Status.Message)
 	}
 }
+
+func TestReconcileDeleteFailedNeverAppliedSkipsFallbackRecord(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme(t)
+
+	_, ps := newTestSubmission(t, "pr-never")
+	ps.Finalizers = []string{FinalizerName}
+	ps.Status.Phase = PhaseFailed
+	ps.Status.ApplySetID = ""
+	ps.Status.SystemNamespace = ""
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&platformv1alpha1.PreviewSlice{}).WithObjects(ps).Build()
+	if err := cl.Delete(ctx, ps); err != nil {
+		t.Fatalf("mark PreviewSlice for deletion: %v", err)
+	}
+
+	kc, kubeClient, _ := newFakeKubeClients("pr-never")
+	cmCreates := 0
+	kubeClient.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		cmCreates++
+		return true, nil, apierrors.NewInternalError(nil)
+	})
+
+	r := &PreviewSliceReconciler{
+		Client:      cl,
+		Scheme:      scheme,
+		KubeClients: kc,
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: config.PlatformNamespace, Name: "pr-never"}}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile delete failed: %v", err)
+	}
+	if cmCreates != 0 {
+		t.Fatalf("expected zero fallback PreviewRecord ConfigMap creates, got %d", cmCreates)
+	}
+	var got platformv1alpha1.PreviewSlice
+	err := cl.Get(ctx, req.NamespacedName, &got)
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("expected PreviewSlice removed once finalizer cleared, got err=%v phase=%q finalizers=%v", err, got.Status.Phase, got.Finalizers)
+	}
+}

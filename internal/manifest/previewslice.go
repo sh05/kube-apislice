@@ -182,12 +182,13 @@ func BuildPreviewSliceSubmissionWithOptions(
 		return nil, nil, err
 	}
 
+	platNS := config.ResolvePlatformNamespace(bundle.PlatformNamespace)
 	cmName := BundleConfigMapName(bundle.PreviewID)
 	cm := &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      cmName,
-			Namespace: config.PlatformNamespace,
+			Namespace: platNS,
 			Labels: map[string]string{
 				config.LabelPreviewID: bundle.PreviewID,
 				config.LabelManagedBy: config.LabelManagedByValue,
@@ -317,7 +318,7 @@ func BuildPreviewSliceSubmissionWithOptions(
 		},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      bundle.PreviewID,
-			Namespace: config.PlatformNamespace,
+			Namespace: platNS,
 			Labels: map[string]string{
 				config.LabelPreviewID: bundle.PreviewID,
 				config.LabelManagedBy: config.LabelManagedByValue,

@@ -64,7 +64,7 @@ func cmdInjectProxy(args []string) error {
 	group := fs.String("group", "", "Base API group to filter in main mode (required)")
 	proxyImage := fs.String("proxy-image", config.DefaultProxyImage, "Container image providing `apislice apiproxy`")
 	proxyPort := fs.Int("proxy-port", int(config.DefaultProxyPort), "Loopback HTTPS port for apiproxy")
-	certTTL := fs.Duration("cert-ttl", 0, "Optional localhost TLS certificate TTL (defaults to 24h)")
+	certTTL := fs.Duration("cert-ttl", 0, "Optional localhost TLS certificate TTL (defaults to 8760h / 365d)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
