@@ -33,6 +33,7 @@ type RewriteResult struct {
 	PreviewID      string
 	BaseGroup      string
 	TargetGroup    string
+	GroupMap       config.GroupMap
 	BaselineDir    string
 	OutputDir      string
 	RewrittenFiles []string
@@ -59,9 +60,9 @@ func Rewrite(ctx context.Context, opts Options) (*RewriteResult, error) {
 		return nil, err
 	}
 
-	targetGroup := config.TargetGroup(opts.PreviewID, opts.Target.BaseGroup)
-	baseDashed := config.GroupDashed(opts.Target.BaseGroup)
-	targetDashed := config.GroupDashed(targetGroup)
+	gm := opts.Target.GroupMap(opts.PreviewID, config.ModeGroup)
+	pairs := gm.PairsLongestFirst()
+	targetGroup := gm.TargetGroupFor(opts.Target.BaseGroup)
 
 	if err := resetAndCopyDir(opts.SourceDir, opts.BaselineDir); err != nil {
 		return nil, fmt.Errorf("copy baseline workspace: %w", err)
@@ -82,7 +83,7 @@ func Rewrite(ctx context.Context, opts Options) (*RewriteResult, error) {
 	var rewritten []string
 	for _, rel := range goFiles {
 		path := filepath.Join(opts.OutputDir, rel)
-		changed, err := rewriteGoFile(path, opts.Target.BaseGroup, targetGroup, baseDashed, targetDashed)
+		changed, err := rewriteGoFile(path, gm, pairs)
 		if err != nil {
 			return nil, fmt.Errorf("rewrite %s: %w", rel, err)
 		}
@@ -92,19 +93,19 @@ func Rewrite(ctx context.Context, opts Options) (*RewriteResult, error) {
 	}
 
 	sampleDir := filepath.Join(opts.OutputDir, opts.Target.SamplesDir())
-	sampleFiles, err := rewriteSampleDir(sampleDir, opts.Target.SamplesDir(), opts.Target.BaseGroup, targetGroup, opts.Target.AllVersions())
+	sampleFiles, err := rewriteSampleDir(sampleDir, opts.Target.SamplesDir(), pairs, opts.Target.AllVersions())
 	if err != nil {
 		return nil, fmt.Errorf("rewrite samples: %w", err)
 	}
 	rewritten = append(rewritten, sampleFiles...)
 
-	kustomizeFiles, err := rewriteKustomizeYAML(opts.OutputDir, opts.Target, opts.Target.BaseGroup, targetGroup, baseDashed, targetDashed)
+	kustomizeFiles, err := rewriteKustomizeYAML(opts.OutputDir, opts.Target, pairs)
 	if err != nil {
 		return nil, fmt.Errorf("rewrite kustomize manifests: %w", err)
 	}
 	rewritten = append(rewritten, kustomizeFiles...)
 
-	if err := removeBaseCRDFiles(filepath.Join(opts.OutputDir, opts.Target.CRDBasesDir()), opts.Target.BaseGroup); err != nil {
+	if err := removeBaseCRDFiles(filepath.Join(opts.OutputDir, opts.Target.CRDBasesDir()), gm.BaseGroups()); err != nil {
 		return nil, err
 	}
 
@@ -116,6 +117,7 @@ func Rewrite(ctx context.Context, opts Options) (*RewriteResult, error) {
 		PreviewID:      opts.PreviewID,
 		BaseGroup:      opts.Target.BaseGroup,
 		TargetGroup:    targetGroup,
+		GroupMap:       gm,
 		BaselineDir:    opts.BaselineDir,
 		OutputDir:      opts.OutputDir,
 		RewrittenFiles: rewritten,
@@ -176,7 +178,7 @@ func expandGoReferenceFiles(root string, patterns []string) ([]string, error) {
 	return out, nil
 }
 
-func removeBaseCRDFiles(crdBasesDir, baseGroup string) error {
+func removeBaseCRDFiles(crdBasesDir string, baseGroups []string) error {
 	entries, err := os.ReadDir(crdBasesDir)
 	if os.IsNotExist(err) {
 		return nil
@@ -184,15 +186,20 @@ func removeBaseCRDFiles(crdBasesDir, baseGroup string) error {
 	if err != nil {
 		return fmt.Errorf("read CRD bases dir %s: %w", crdBasesDir, err)
 	}
-	prefix := baseGroup + "_"
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
-		if strings.HasPrefix(e.Name(), prefix) && (strings.HasSuffix(e.Name(), ".yaml") || strings.HasSuffix(e.Name(), ".yml")) {
-			p := filepath.Join(crdBasesDir, e.Name())
-			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("remove old CRD %s: %w", p, err)
+		if !strings.HasSuffix(e.Name(), ".yaml") && !strings.HasSuffix(e.Name(), ".yml") {
+			continue
+		}
+		for _, bg := range baseGroups {
+			if strings.HasPrefix(e.Name(), bg+"_") {
+				p := filepath.Join(crdBasesDir, e.Name())
+				if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+					return fmt.Errorf("remove old CRD %s: %w", p, err)
+				}
+				break
 			}
 		}
 	}
@@ -249,7 +256,7 @@ func runControllerGen(ctx context.Context, bin, dir string, target *config.Targe
 	return nil
 }
 
-func rewriteGoFile(path, baseGroup, targetGroup, baseDashed, targetDashed string) (bool, error) {
+func rewriteGoFile(path string, gm config.GroupMap, pairs []config.GroupPair) (bool, error) {
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return false, err
@@ -270,6 +277,14 @@ func rewriteGoFile(path, baseGroup, targetGroup, baseDashed, targetDashed string
 		s := fset.Position(startPos).Offset
 		e := fset.Position(endPos).Offset
 		edits = append(edits, edit{start: s, end: e, text: text})
+	}
+	matchGroupLit := func(raw string) (string, bool) {
+		for _, p := range pairs {
+			if raw == `"`+p.BaseGroup+`"` || raw == "`"+p.BaseGroup+"`" {
+				return p.TargetGroup, true
+			}
+		}
+		return "", false
 	}
 
 	// 1. Rewrite schema.GroupVersion{,Kind,Resource} / GroupResource {Group: "<baseGroup>"} and const/var GroupName/Group/APIGroup literals via AST.
@@ -304,8 +319,8 @@ func rewriteGoFile(path, baseGroup, targetGroup, baseDashed, targetDashed string
 				if !ok || val.Kind != token.STRING {
 					continue
 				}
-				if val.Value == `"`+baseGroup+`"` || val.Value == "`"+baseGroup+"`" {
-					addEdit(val.Pos(), val.End(), `"`+targetGroup+`"`)
+				if tg, matched := matchGroupLit(val.Value); matched {
+					addEdit(val.Pos(), val.End(), `"`+tg+`"`)
 				}
 			}
 		case *ast.ValueSpec:
@@ -317,8 +332,8 @@ func rewriteGoFile(path, baseGroup, targetGroup, baseDashed, targetDashed string
 				if !ok || val.Kind != token.STRING {
 					continue
 				}
-				if val.Value == `"`+baseGroup+`"` || val.Value == "`"+baseGroup+"`" {
-					addEdit(val.Pos(), val.End(), `"`+targetGroup+`"`)
+				if tg, matched := matchGroupLit(val.Value); matched {
+					addEdit(val.Pos(), val.End(), `"`+tg+`"`)
 				}
 			}
 		}
@@ -329,7 +344,7 @@ func rewriteGoFile(path, baseGroup, targetGroup, baseDashed, targetDashed string
 	for _, cg := range file.Comments {
 		for _, c := range cg.List {
 			orig := c.Text
-			updated := rewriteKubebuilderComment(orig, baseGroup, targetGroup, baseDashed, targetDashed)
+			updated := rewriteKubebuilderComment(orig, gm, pairs)
 			if updated != orig {
 				addEdit(c.Pos(), c.End(), updated)
 			}
@@ -362,13 +377,13 @@ func rewriteGoFile(path, baseGroup, targetGroup, baseDashed, targetDashed string
 	return true, nil
 }
 
-func rewriteKubebuilderComment(text, baseGroup, targetGroup, baseDashed, targetDashed string) string {
+func rewriteKubebuilderComment(text string, gm config.GroupMap, pairs []config.GroupPair) string {
 	switch {
 	case strings.Contains(text, "+groupName="):
 		return groupNameMarkerRe.ReplaceAllStringFunc(text, func(m string) string {
 			sub := groupNameMarkerRe.FindStringSubmatch(m)
-			if len(sub) == 3 && sub[2] == baseGroup {
-				return sub[1] + targetGroup
+			if len(sub) == 3 && gm.HasBaseGroup(sub[2]) {
+				return sub[1] + gm.TargetGroupFor(sub[2])
 			}
 			return m
 		})
@@ -381,8 +396,8 @@ func rewriteKubebuilderComment(text, baseGroup, targetGroup, baseDashed, targetD
 			parts := strings.Split(sub[1], ";")
 			changed := false
 			for i, p := range parts {
-				if p == baseGroup {
-					parts[i] = targetGroup
+				if gm.HasBaseGroup(p) {
+					parts[i] = gm.TargetGroupFor(p)
 					changed = true
 				}
 			}
@@ -392,15 +407,15 @@ func rewriteKubebuilderComment(text, baseGroup, targetGroup, baseDashed, targetD
 			return "groups=" + strings.Join(parts, ";")
 		})
 	case strings.Contains(text, "+kubebuilder:webhook:"):
-		updated := replaceAvoidingTarget(text, baseGroup, targetGroup)
-		updated = replaceAvoidingTarget(updated, baseDashed, targetDashed)
+		updated := replaceMultiAvoidingTargets(text, pairs, false)
+		updated = replaceMultiAvoidingTargets(updated, pairs, true)
 		return updated
 	default:
 		return text
 	}
 }
 
-func rewriteSampleDir(sampleDir, relSampleDir, baseGroup, targetGroup string, versions []string) ([]string, error) {
+func rewriteSampleDir(sampleDir, relSampleDir string, pairs []config.GroupPair, versions []string) ([]string, error) {
 	entries, err := os.ReadDir(sampleDir)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -430,11 +445,13 @@ func rewriteSampleDir(sampleDir, relSampleDir, baseGroup, targetGroup string, ve
 			if len(sub) != 3 {
 				return m
 			}
-			prefix := baseGroup + "/"
-			if strings.HasPrefix(sub[2], prefix) {
-				ver := strings.TrimPrefix(sub[2], prefix)
-				if len(verSet) == 0 || verSet[ver] {
-					return sub[1] + targetGroup + "/" + ver
+			for _, pair := range pairs {
+				prefix := pair.BaseGroup + "/"
+				if strings.HasPrefix(sub[2], prefix) {
+					ver := strings.TrimPrefix(sub[2], prefix)
+					if len(verSet) == 0 || verSet[ver] {
+						return sub[1] + pair.TargetGroup + "/" + ver
+					}
 				}
 			}
 			return m
@@ -449,7 +466,7 @@ func rewriteSampleDir(sampleDir, relSampleDir, baseGroup, targetGroup string, ve
 	return changed, nil
 }
 
-func rewriteKustomizeYAML(outputDir string, target *config.TargetConfig, baseGroup, targetGroup, baseDashed, targetDashed string) ([]string, error) {
+func rewriteKustomizeYAML(outputDir string, target *config.TargetConfig, pairs []config.GroupPair) ([]string, error) {
 	skipFiles := map[string]bool{
 		filepath.Clean(target.RBACFile()):    true,
 		filepath.Clean(target.WebhookFile()): true,
@@ -499,8 +516,8 @@ func rewriteKustomizeYAML(outputDir string, target *config.TargetConfig, baseGro
 				return err
 			}
 			orig := string(data)
-			updated := replaceAvoidingTarget(orig, baseGroup, targetGroup)
-			updated = replaceAvoidingTarget(updated, baseDashed, targetDashed)
+			updated := replaceMultiAvoidingTargets(orig, pairs, false)
+			updated = replaceMultiAvoidingTargets(updated, pairs, true)
 			if updated != orig {
 				if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
 					return err
@@ -517,11 +534,45 @@ func rewriteKustomizeYAML(outputDir string, target *config.TargetConfig, baseGro
 	return changed, nil
 }
 
-func replaceAvoidingTarget(s, base, target string) string {
-	const placeholder = "\x00__APISLICE_TARGET__\x00"
-	masked := strings.ReplaceAll(s, target, placeholder)
-	masked = strings.ReplaceAll(masked, base, target)
-	return strings.ReplaceAll(masked, placeholder, target)
+func replaceMultiAvoidingTargets(s string, pairs []config.GroupPair, dashed bool) string {
+	if len(pairs) == 0 {
+		return s
+	}
+	type item struct {
+		base        string
+		target      string
+		placeholder string
+	}
+	items := make([]item, len(pairs))
+	for i, p := range pairs {
+		b, t := p.BaseGroup, p.TargetGroup
+		if dashed {
+			b = config.GroupDashed(b)
+			t = config.GroupDashed(t)
+		}
+		items[i] = item{
+			base:        b,
+			target:      t,
+			placeholder: fmt.Sprintf("\x00__APISLICE_TGT_%d__\x00", i),
+		}
+	}
+	out := s
+	for _, it := range items {
+		if it.target != "" {
+			out = strings.ReplaceAll(out, it.target, it.placeholder)
+		}
+	}
+	for _, it := range items {
+		if it.base != "" {
+			out = strings.ReplaceAll(out, it.base, it.placeholder)
+		}
+	}
+	for _, it := range items {
+		if it.target != "" {
+			out = strings.ReplaceAll(out, it.placeholder, it.target)
+		}
+	}
+	return out
 }
 
 func resetAndCopyDir(src, dst string) error {

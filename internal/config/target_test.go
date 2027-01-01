@@ -406,3 +406,81 @@ func TestAllowedProxyImagesAndResolveSliceConfig(t *testing.T) {
 		t.Fatalf("unexpected ResolvedSliceConfig: %+v", resolved)
 	}
 }
+
+func TestMultiGroupTargetConfigAndGroupMap(t *testing.T) {
+	t.Run("same plural across distinct groups allowed", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `name: multi-op
+baseGroup: apps.example.io
+crds:
+  - kind: Item
+    plural: items
+    versions: [v1alpha1]
+  - group: sub.apps.example.io
+    kind: SubItem
+    plural: items
+    versions: [v1alpha1]
+goReferenceFiles: [api/...]
+manifestDirs: [config]
+`
+		if err := os.WriteFile(filepath.Join(dir, TargetConfigFileName), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadTargetConfig(dir)
+		if err != nil {
+			t.Fatalf("expected multi-group same-plural config to be valid, got: %v", err)
+		}
+		if got := strings.Join(cfg.AllBaseGroups(), ","); got != "apps.example.io,sub.apps.example.io" {
+			t.Fatalf("unexpected AllBaseGroups: %s", got)
+		}
+		gm := cfg.GroupMap("pr-mg", ModeGroup)
+		if gm.TargetGroupFor("apps.example.io") != "pr-mg.apps.example.io" || gm.TargetGroupFor("sub.apps.example.io") != "pr-mg.sub.apps.example.io" {
+			t.Fatalf("unexpected GroupMap targets: %+v", gm.Pairs())
+		}
+		pairsLF := gm.PairsLongestFirst()
+		if len(pairsLF) != 2 || pairsLF[0].BaseGroup != "sub.apps.example.io" {
+			t.Fatalf("expected longest-first pair order, got: %+v", pairsLF)
+		}
+		if _, ok := cfg.FindCRDByGroupAndPlural("sub.apps.example.io", "items"); !ok {
+			t.Fatal("FindCRDByGroupAndPlural failed for secondary group")
+		}
+		if gm.BaseGroupsCSV() != "apps.example.io,sub.apps.example.io" ||
+			gm.TargetGroupsCSV() != "pr-mg.apps.example.io,pr-mg.sub.apps.example.io" ||
+			gm.MapString() != "apps.example.io=pr-mg.apps.example.io,sub.apps.example.io=pr-mg.sub.apps.example.io" {
+			t.Fatalf("unexpected CSV/MapString outputs: base=%q target=%q map=%q", gm.BaseGroupsCSV(), gm.TargetGroupsCSV(), gm.MapString())
+		}
+		bg, ok := gm.BaseGroupFor("pr-mg.sub.apps.example.io")
+		if !ok || bg != "sub.apps.example.io" {
+			t.Fatalf("unexpected BaseGroupFor result: bg=%q ok=%v", bg, ok)
+		}
+	})
+
+	t.Run("duplicate (group, plural) and invalid crd.group rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `name: bad-mg
+baseGroup: apps.example.io
+crds:
+  - group: net.example.io
+    kind: A
+    plural: routes
+    versions: [v1alpha1]
+  - group: net.example.io
+    kind: B
+    plural: routes
+    versions: [v1alpha1]
+  - group: INVALID_GROUP
+    kind: C
+    plural: cs
+    versions: [v1alpha1]
+goReferenceFiles: [api/...]
+manifestDirs: [config]
+`
+		if err := os.WriteFile(filepath.Join(dir, TargetConfigFileName), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadTargetConfig(dir)
+		if err == nil || !strings.Contains(err.Error(), "duplicated") || !strings.Contains(err.Error(), "DNS-1123 subdomain") {
+			t.Fatalf("expected duplicate (group,plural) and invalid group errors, got: %v", err)
+		}
+	})
+}

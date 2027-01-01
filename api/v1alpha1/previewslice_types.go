@@ -6,6 +6,8 @@ import (
 
 // PreviewSliceCRD describes one CRD managed by a PreviewSlice.
 type PreviewSliceCRD struct {
+	// Group optionally sets the original API group for this CRD (defaults to spec.baseGroup when omitted).
+	Group                 string            `json:"group,omitempty"`
 	Kind                  string            `json:"kind"`
 	Plural                string            `json:"plural"`
 	Versions              []string          `json:"versions"`

@@ -241,7 +241,8 @@ var GVK = schema.GroupVersionKind{Group: "workloads.example.io", Version: "v1alp
 	if err := os.WriteFile(goPath, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	changed, err := rewriteGoFile(goPath, "workloads.example.io", "pr-x.workloads.example.io", "workloads-example-io", "pr-x-workloads-example-io")
+	gm := config.NewGroupMapFromPairs([]config.GroupPair{{BaseGroup: "workloads.example.io", TargetGroup: "pr-x.workloads.example.io"}})
+	changed, err := rewriteGoFile(goPath, gm, gm.PairsLongestFirst())
 	if err != nil || !changed {
 		t.Fatalf("rewriteGoFile failed: changed=%v err=%v", changed, err)
 	}
@@ -275,5 +276,122 @@ var GVK = schema.GroupVersionKind{Group: "workloads.example.io", Version: "v1alp
 	}
 	if !rep.Passed() {
 		t.Fatalf("expected ResidualAudit to skip *_test.go files, got findings: %+v", rep.Findings)
+	}
+}
+
+func TestMultiGroupSuffixOverlapRewriteAndAudits(t *testing.T) {
+	gm := config.NewGroupMap("pr-mg", config.ModeGroup, []string{"apps.example.io", "sub.apps.example.io"})
+	pairs := gm.PairsLongestFirst()
+
+	tmp := t.TempDir()
+	goPath := filepath.Join(tmp, "multi.go")
+	src := `package v1alpha1
+
+import "k8s.io/apimachinery/pkg/runtime/schema"
+
+// +kubebuilder:rbac:groups=sub.apps.example.io;apps.example.io,resources=items,verbs=get;list
+// +kubebuilder:webhook:path=/validate-sub-apps-example-io-v1alpha1-item,groups=sub.apps.example.io,name=vsub.sub.apps.example.io
+// +kubebuilder:webhook:path=/validate-apps-example-io-v1alpha1-item,groups=apps.example.io,name=vapp.apps.example.io
+var (
+	G1 = schema.GroupVersion{Group: "apps.example.io", Version: "v1alpha1"}
+	G2 = schema.GroupVersion{Group: "sub.apps.example.io", Version: "v1alpha1"}
+)
+`
+	if err := os.WriteFile(goPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := rewriteGoFile(goPath, gm, pairs)
+	if err != nil || !changed {
+		t.Fatalf("rewriteGoFile multi-group failed: changed=%v err=%v", changed, err)
+	}
+	outBytes, err := os.ReadFile(goPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(outBytes)
+	for _, want := range []string{
+		`groups=pr-mg.sub.apps.example.io;pr-mg.apps.example.io`,
+		`/validate-pr-mg-sub-apps-example-io-v1alpha1-item`,
+		`/validate-pr-mg-apps-example-io-v1alpha1-item`,
+		`Group: "pr-mg.apps.example.io"`,
+		`Group: "pr-mg.sub.apps.example.io"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("multi-group rewrite missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "pr-mg.pr-mg.") {
+		t.Fatalf("detected double-prefixed group corruption:\n%s", out)
+	}
+
+	// Verify DiffAuditGroups passes with exact inverse normalization and ResidualAudit passes with zero leftovers.
+	baseDir := filepath.Join(tmp, "base")
+	rewDir := filepath.Join(tmp, "rew")
+	for _, d := range []string{
+		filepath.Join(baseDir, "config", "crd", "bases"),
+		filepath.Join(rewDir, "config", "crd", "bases"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "multi.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rewDir, "multi.go"), outBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	crdBase1 := "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: items.apps.example.io\nspec:\n  group: apps.example.io\n  names:\n    plural: items\n"
+	crdBase2 := "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: items.sub.apps.example.io\nspec:\n  group: sub.apps.example.io\n  names:\n    plural: items\n"
+	crdRew1 := replaceMultiAvoidingTargets(crdBase1, pairs, false)
+	crdRew2 := replaceMultiAvoidingTargets(crdBase2, pairs, false)
+	if err := os.WriteFile(filepath.Join(baseDir, "config", "crd", "bases", "apps.example.io_items.yaml"), []byte(crdBase1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "config", "crd", "bases", "sub.apps.example.io_items.yaml"), []byte(crdBase2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rewDir, "config", "crd", "bases", "pr-mg.apps.example.io_items.yaml"), []byte(crdRew1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rewDir, "config", "crd", "bases", "pr-mg.sub.apps.example.io_items.yaml"), []byte(crdRew2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	diffRep, err := DiffAuditGroups(baseDir, rewDir, gm, filepath.Join("config", "crd", "bases"))
+	if err != nil {
+		t.Fatalf("DiffAuditGroups: %v", err)
+	}
+	if !diffRep.Passed() {
+		t.Fatalf("DiffAuditGroups failed: %+v", diffRep)
+	}
+
+	target := &config.TargetConfig{
+		BaseGroup: "apps.example.io",
+		CRDs: []config.CRDConfig{
+			{Kind: "Item", Plural: "items", Versions: []string{"v1alpha1"}},
+			{Group: "sub.apps.example.io", Kind: "SubItem", Plural: "items", Versions: []string{"v1alpha1"}},
+		},
+		ManifestDirs: []string{"config"},
+	}
+	resRep, err := ResidualAudit(rewDir, target, "pr-mg.apps.example.io", nil)
+	if err != nil {
+		t.Fatalf("ResidualAudit: %v", err)
+	}
+	if !resRep.Passed() {
+		t.Fatalf("ResidualAudit failed: %+v", resRep.Findings)
+	}
+
+	// Introducing a leftover secondary baseGroup must fail ResidualAudit.
+	badPath := filepath.Join(rewDir, "extra.go")
+	if err := os.WriteFile(badPath, []byte("package main\nconst g = \"sub.apps.example.io\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resBad, err := ResidualAudit(rewDir, target, "pr-mg.apps.example.io", nil)
+	if err != nil {
+		t.Fatalf("ResidualAudit bad: %v", err)
+	}
+	if resBad.Passed() {
+		t.Fatal("expected ResidualAudit to catch leftover secondary baseGroup")
 	}
 }

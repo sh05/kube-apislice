@@ -35,6 +35,7 @@ type ResolvedSliceConfig struct {
 	ModeReason           string
 	ChangedFiles         []string
 	TargetGroup          string
+	GroupMap             GroupMap
 	SystemNamespace      string
 	PlatformNamespace    string
 	SliceTTL             time.Duration
@@ -143,6 +144,7 @@ func ResolveSliceConfig(ctx context.Context, in ResolveSliceConfigInput) (*Resol
 		ModeReason:            modeReason,
 		ChangedFiles:          changedFiles,
 		TargetGroup:           targetGroup,
+		GroupMap:              in.Target.GroupMap(in.PreviewID, mode),
 		SystemNamespace:       SystemNamespace(in.PreviewID),
 		PlatformNamespace:     ResolvePlatformNamespace(in.PlatformNamespace),
 		SliceTTL:              parsedTTL,

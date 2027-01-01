@@ -46,6 +46,17 @@ type Config struct {
 	UpstreamCAFile         string
 }
 
+func parseProxyGroups(raw string) map[string]bool {
+	out := map[string]bool{}
+	for _, entry := range strings.Split(raw, ",") {
+		g := strings.TrimSpace(entry)
+		if g != "" {
+			out[g] = true
+		}
+	}
+	return out
+}
+
 // Validate checks configuration completeness and invariants.
 func (c *Config) Validate() error {
 	if strings.TrimSpace(c.ListenAddr) == "" {
@@ -54,14 +65,14 @@ func (c *Config) Validate() error {
 	c.Mode = strings.ToLower(strings.TrimSpace(c.Mode))
 	switch c.Mode {
 	case "shard":
-		if strings.TrimSpace(c.Group) == "" {
+		if len(parseProxyGroups(c.Group)) == 0 {
 			return fmt.Errorf("--group is required in shard mode")
 		}
 		if err := config.ValidatePreviewID(c.PreviewID); err != nil {
 			return fmt.Errorf("--preview-id invalid for shard mode: %w", err)
 		}
 	case "main":
-		if strings.TrimSpace(c.Group) == "" {
+		if len(parseProxyGroups(c.Group)) == 0 {
 			return fmt.Errorf("--group is required in main mode")
 		}
 	case "group":
@@ -134,6 +145,7 @@ func NewHandler(cfg Config, upstream *url.URL, transport http.RoundTripper) (htt
 
 	return &handler{
 		cfg:              cfg,
+		groups:           parseProxyGroups(cfg.Group),
 		upstream:         upstream,
 		transport:        transport,
 		proxy:            proxy,
@@ -143,6 +155,7 @@ func NewHandler(cfg Config, upstream *url.URL, transport http.RoundTripper) (htt
 
 type handler struct {
 	cfg              Config
+	groups           map[string]bool
 	upstream         *url.URL
 	transport        http.RoundTripper
 	proxy            *httputil.ReverseProxy
@@ -283,8 +296,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if h.cfg.Group != "" && (h.cfg.Mode == "shard" || h.cfg.Mode == "main") {
-		info := parseTargetGroupPath(cleanPath, h.cfg.Group)
+	if len(h.groups) > 0 && (h.cfg.Mode == "shard" || h.cfg.Mode == "main") {
+		info := parseTargetGroupPath(cleanPath, h.groups)
 		if info.matched && info.kind != pathDiscovery {
 			q := r.URL.Query()
 			watchVal := strings.ToLower(strings.TrimSpace(q.Get("watch")))
@@ -340,13 +353,13 @@ type targetPathInfo struct {
 	itemPath  string
 }
 
-func parseTargetGroupPath(cleanPath, group string) targetPathInfo {
+func parseTargetGroupPath(cleanPath string, groups map[string]bool) targetPathInfo {
 	trimmed := strings.Trim(cleanPath, "/")
 	if trimmed == "" {
 		return targetPathInfo{}
 	}
 	parts := strings.Split(trimmed, "/")
-	if len(parts) < 2 || parts[0] != "apis" || parts[1] != group {
+	if len(parts) < 2 || parts[0] != "apis" || !groups[parts[1]] {
 		return targetPathInfo{}
 	}
 	if len(parts) <= 3 {

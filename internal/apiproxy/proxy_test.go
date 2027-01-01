@@ -752,3 +752,51 @@ func TestNamespacePathRewriteAndGenerateName(t *testing.T) {
 		t.Fatalf("expected default namespace untouched, got %v", seenPaths)
 	}
 }
+
+func TestMultiGroupCSVFiltering(t *testing.T) {
+	var gotQ string
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQ = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"items":[]}`)
+	}))
+	defer upstream.Close()
+	u, _ := url.Parse(upstream.URL)
+
+	cfg := Config{
+		Mode:        "shard",
+		Group:       "apps.example.io, net.example.io",
+		PreviewID:   "pr-mg",
+		TLSCertFile: "cert",
+		TLSKeyFile:  "key",
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected CSV --group to validate: %v", err)
+	}
+	h, err := NewHandler(cfg, u, upstream.Client().Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		path    string
+		wantSel string
+	}{
+		{"/apis/apps.example.io/v1alpha1/items", config.LabelPreviewID + "=pr-mg"},
+		{"/apis/net.example.io/v1alpha1/routes", config.LabelPreviewID + "=pr-mg"},
+		{"/apis/other.example.io/v1alpha1/things", ""},
+	} {
+		gotQ = ""
+		resp, err := http.Get(srv.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		_ = resp.Body.Close()
+		q, _ := url.ParseQuery(gotQ)
+		if q.Get("labelSelector") != tc.wantSel {
+			t.Fatalf("%s labelSelector=%q want=%q", tc.path, q.Get("labelSelector"), tc.wantSel)
+		}
+	}
+}

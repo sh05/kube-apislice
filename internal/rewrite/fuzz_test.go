@@ -2,15 +2,17 @@ package rewrite
 
 import (
 	"testing"
+
+	"github.com/sh05/kube-apislice/internal/config"
 )
 
 func FuzzRewriteKubebuilderComment(f *testing.F) {
 	const (
-		baseGroup    = "workloads.example.io"
-		targetGroup  = "pr-fuzz.workloads.example.io"
-		baseDashed   = "workloads-example-io"
-		targetDashed = "pr-fuzz-workloads-example-io"
+		baseGroup   = "workloads.example.io"
+		targetGroup = "pr-fuzz.workloads.example.io"
 	)
+	gm := config.NewGroupMapFromPairs([]config.GroupPair{{BaseGroup: baseGroup, TargetGroup: targetGroup}})
+	pairs := gm.PairsLongestFirst()
 	for _, seed := range []string{
 		"// +groupName=workloads.example.io",
 		"// +kubebuilder:rbac:groups=workloads.example.io,resources=appworkloads,verbs=get;list;watch",
@@ -21,8 +23,8 @@ func FuzzRewriteKubebuilderComment(f *testing.F) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, text string) {
-		once := rewriteKubebuilderComment(text, baseGroup, targetGroup, baseDashed, targetDashed)
-		twice := rewriteKubebuilderComment(once, baseGroup, targetGroup, baseDashed, targetDashed)
+		once := rewriteKubebuilderComment(text, gm, pairs)
+		twice := rewriteKubebuilderComment(once, gm, pairs)
 		if once != twice {
 			t.Fatalf("rewriteKubebuilderComment is not idempotent:\ninput: %q\nonce:  %q\ntwice: %q", text, once, twice)
 		}

@@ -66,12 +66,38 @@ func (e *ValidationError) Error() string {
 		len(e.Violations), strings.Join(e.Violations, "\n- "))
 }
 
+// ExpectedCRD describes one expected (baseGroup, targetGroup, plural) CRD mapping.
+type ExpectedCRD struct {
+	BaseGroup   string
+	TargetGroup string
+	Plural      string
+}
+
+// ExpectedCRDsFromTarget builds ExpectedCRD entries from target and gm.
+func ExpectedCRDsFromTarget(target *config.TargetConfig, gm config.GroupMap) []ExpectedCRD {
+	if target == nil {
+		return nil
+	}
+	out := make([]ExpectedCRD, 0, len(target.CRDs))
+	for _, c := range target.CRDs {
+		bg := c.EffectiveGroup(target.BaseGroup)
+		out = append(out, ExpectedCRD{
+			BaseGroup:   bg,
+			TargetGroup: gm.TargetGroupFor(bg),
+			Plural:      c.Plural,
+		})
+	}
+	return out
+}
+
 // ValidateOptions specifies expected invariants for ValidateBundle.
 type ValidateOptions struct {
 	BaseGroup             string
 	TargetGroup           string
+	GroupMap              config.GroupMap
 	PreviewID             string
 	Plurals               []string
+	ExpectedCRDs          []ExpectedCRD
 	Mode                  config.SliceMode
 	ServiceAccountName    string
 	DeploymentName        string
@@ -82,6 +108,36 @@ type ValidateOptions struct {
 	NetworkPolicyEnabled  bool
 	APIProxyEnabled       bool
 	ExtraAllowedResources []config.AllowedResourceRule
+}
+
+func effectiveGroupMap(opts ValidateOptions, mode config.SliceMode) config.GroupMap {
+	if opts.GroupMap.Len() > 0 {
+		return opts.GroupMap
+	}
+	tg := opts.TargetGroup
+	if mode == config.ModeShard {
+		tg = opts.BaseGroup
+	}
+	return config.NewGroupMapFromPairs([]config.GroupPair{{BaseGroup: opts.BaseGroup, TargetGroup: tg}})
+}
+
+func effectiveExpectedCRDs(opts ValidateOptions, mode config.SliceMode, gm config.GroupMap) []ExpectedCRD {
+	if len(opts.ExpectedCRDs) > 0 {
+		return opts.ExpectedCRDs
+	}
+	tg := gm.TargetGroupFor(opts.BaseGroup)
+	if mode == config.ModeShard {
+		tg = opts.BaseGroup
+	}
+	out := make([]ExpectedCRD, 0, len(opts.Plurals))
+	for _, p := range opts.Plurals {
+		out = append(out, ExpectedCRD{
+			BaseGroup:   opts.BaseGroup,
+			TargetGroup: tg,
+			Plural:      p,
+		})
+	}
+	return out
 }
 
 // ValidateBundle enforces platform-managed cluster-scoped guardrails for multi-tenant apislice bundles:
@@ -143,16 +199,19 @@ func ValidateBundle(bundle *manifest.Bundle, opts ValidateOptions) error {
 		tlsSecretName = config.WebhookTLSSecretName
 	}
 
+	gm := effectiveGroupMap(opts, mode)
+	expectedCRDs := effectiveExpectedCRDs(opts, mode, gm)
+
 	validateNamespaces(bundle, opts.PreviewID, systemNS, prefix, opts.EnforcePSARestricted, add)
 	validateTLS(bundle, opts, systemNS, webhookSvc, tlsSecretName, add)
-	validateCRDs(bundle.CRDs, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
-	validateRBAC(bundle.ClusterRole, bundle.ClusterRoleBinding, opts, mode, systemNS, add)
-	validateWorkloadResources(bundle, opts, systemNS, opSA, opDep, webhookSvc, tlsSecretName, add)
+	validateCRDs(bundle.CRDs, opts, gm, expectedCRDs, mode, systemNS, webhookSvc, tlsSecretName, add)
+	validateRBAC(bundle.ClusterRole, bundle.ClusterRoleBinding, opts, gm, expectedCRDs, mode, systemNS, add)
+	validateWorkloadResources(bundle, opts, gm, systemNS, opSA, opDep, webhookSvc, tlsSecretName, add)
 	if bundle.ValidatingWebhook != nil {
-		validateValidatingWebhook(bundle.ValidatingWebhook, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
+		validateValidatingWebhook(bundle.ValidatingWebhook, opts, gm, mode, systemNS, webhookSvc, tlsSecretName, add)
 	}
 	if bundle.MutatingWebhook != nil {
-		validateMutatingWebhook(bundle.MutatingWebhook, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
+		validateMutatingWebhook(bundle.MutatingWebhook, opts, gm, mode, systemNS, webhookSvc, tlsSecretName, add)
 	}
 
 	if len(violations) > 0 {
@@ -179,6 +238,7 @@ func bundleNeedsWebhookTLS(bundle *manifest.Bundle) bool {
 func validateWorkloadResources(
 	bundle *manifest.Bundle,
 	opts ValidateOptions,
+	gm config.GroupMap,
 	systemNS, opSA, opDep, webhookSvc, tlsSecretName string,
 	add func(string, ...any),
 ) {
@@ -322,7 +382,7 @@ func validateWorkloadResources(
 			if len(ic.Args) == 0 || ic.Args[0] != "apiproxy" {
 				add("%s initContainer %q args[0] must be \"apiproxy\" (got %v)", owner, ic.Name, ic.Args)
 			} else {
-				proxyListenPort = validateProxySidecarArgs(owner+" initContainer "+ic.Name, ic.Args, opts, bundle.Mode, add)
+				proxyListenPort = validateProxySidecarArgs(owner+" initContainer "+ic.Name, ic.Args, opts, gm, bundle.Mode, add)
 			}
 			validateContainerSecurityContext(owner+" initContainer", ic, add)
 			validateContainerHardening(owner+" initContainer", ic, add)
@@ -486,7 +546,7 @@ func hasValidPEMCert(raw string) bool {
 	return false
 }
 
-func validateProxySidecarArgs(owner string, args []string, opts ValidateOptions, bundleMode config.SliceMode, add func(string, ...any)) string {
+func validateProxySidecarArgs(owner string, args []string, opts ValidateOptions, gm config.GroupMap, bundleMode config.SliceMode, add func(string, ...any)) string {
 	effectiveMode := opts.Mode
 	if effectiveMode == "" || effectiveMode == config.ModeAuto {
 		effectiveMode = bundleMode
@@ -533,8 +593,9 @@ func validateProxySidecarArgs(owner string, args []string, opts ValidateOptions,
 		if gotPreviewID != opts.PreviewID {
 			add("%s --preview-id must equal %q in shard mode (got %q)", owner, opts.PreviewID, gotPreviewID)
 		}
-		if gotGroup != opts.BaseGroup {
-			add("%s --group must equal %q in shard mode (got %q)", owner, opts.BaseGroup, gotGroup)
+		wantGroups := gm.BaseGroupsCSV()
+		if gotGroup != wantGroups {
+			add("%s --group must equal %q in shard mode (got %q)", owner, wantGroups, gotGroup)
 		}
 	}
 	return listenPort
@@ -635,7 +696,7 @@ func validateNamespaces(bundle *manifest.Bundle, previewID, systemNS, prefix str
 	}
 }
 
-func validateCRDs(crds []*apiextensionsv1.CustomResourceDefinition, opts ValidateOptions, mode config.SliceMode, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
+func validateCRDs(crds []*apiextensionsv1.CustomResourceDefinition, opts ValidateOptions, gm config.GroupMap, expectedCRDs []ExpectedCRD, mode config.SliceMode, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
 	if mode == config.ModeShard {
 		if len(crds) > 0 {
 			add("shard mode bundle must not include CRDs (found %d)", len(crds))
@@ -646,26 +707,26 @@ func validateCRDs(crds []*apiextensionsv1.CustomResourceDefinition, opts Validat
 		add("CRD is missing")
 		return
 	}
-	allowedPlurals := map[string]bool{}
-	for _, p := range opts.Plurals {
-		allowedPlurals[p] = true
+	allowedGroupPlurals := map[string]bool{}
+	for _, e := range expectedCRDs {
+		allowedGroupPlurals[e.TargetGroup+"/"+e.Plural] = true
 	}
 	for _, crd := range crds {
 		if crd == nil {
 			add("CRD entry is nil")
 			continue
 		}
-		if crd.Spec.Group == opts.BaseGroup {
-			add("CRD/%s spec.group must not be base group %q", crd.Name, opts.BaseGroup)
+		if gm.HasBaseGroup(crd.Spec.Group) {
+			add("CRD/%s spec.group must not be base group %q", crd.Name, crd.Spec.Group)
 		}
-		if crd.Spec.Group != opts.TargetGroup {
-			add("CRD/%s spec.group %q must equal %q", crd.Name, crd.Spec.Group, opts.TargetGroup)
+		if !gm.HasTargetGroup(crd.Spec.Group) {
+			add("CRD/%s spec.group %q must be one of %v", crd.Name, crd.Spec.Group, gm.TargetGroups())
 		}
 		plural := crd.Spec.Names.Plural
-		if len(allowedPlurals) > 0 && !allowedPlurals[plural] {
-			add("CRD/%s plural %q is not declared in target config (%v)", crd.Name, plural, opts.Plurals)
+		if len(allowedGroupPlurals) > 0 && !allowedGroupPlurals[crd.Spec.Group+"/"+plural] {
+			add("CRD/%s plural %q in group %q is not declared in target config", crd.Name, plural, crd.Spec.Group)
 		}
-		expectedName := config.PreviewCRDName(plural, opts.TargetGroup)
+		expectedName := config.PreviewCRDName(plural, crd.Spec.Group)
 		if crd.Name != expectedName {
 			add("CRD metadata.name %q must equal %q", crd.Name, expectedName)
 		}
@@ -725,22 +786,13 @@ func validateRBAC(
 	cr *rbacv1.ClusterRole,
 	crb *rbacv1.ClusterRoleBinding,
 	opts ValidateOptions,
+	gm config.GroupMap,
+	expectedCRDs []ExpectedCRD,
 	mode config.SliceMode,
 	systemNS string,
 	add func(string, ...any),
 ) {
-	crdAllowed := map[string]bool{}
-	for _, p := range opts.Plurals {
-		crdAllowed[p] = true
-		crdAllowed[p+"/status"] = true
-		crdAllowed[p+"/finalizers"] = true
-	}
-	allowedGroup := opts.TargetGroup
-	if mode == config.ModeShard {
-		allowedGroup = opts.BaseGroup
-	}
 	allowedResources := map[string]map[string]bool{
-		allowedGroup: crdAllowed,
 		"": {
 			"namespaces":     true,
 			"services":       true,
@@ -755,9 +807,35 @@ func validateRBAC(
 			"leases": true,
 		},
 	}
+	for _, e := range expectedCRDs {
+		g := e.TargetGroup
+		if mode == config.ModeShard {
+			g = e.BaseGroup
+		}
+		if allowedResources[g] == nil {
+			allowedResources[g] = map[string]bool{}
+		}
+		allowedResources[g][e.Plural] = true
+		allowedResources[g][e.Plural+"/status"] = true
+		allowedResources[g][e.Plural+"/finalizers"] = true
+	}
+	// Ensure every target group (or base group in shard mode) exists in the map even when expectedCRDs is empty.
+	if mode == config.ModeShard {
+		for _, bg := range gm.BaseGroups() {
+			if allowedResources[bg] == nil {
+				allowedResources[bg] = map[string]bool{}
+			}
+		}
+	} else {
+		for _, tg := range gm.TargetGroups() {
+			if allowedResources[tg] == nil {
+				allowedResources[tg] = map[string]bool{}
+			}
+		}
+	}
 	// Merge declared extra allowed resources while refusing forbidden groups/resources/wildcards.
 	for _, extra := range opts.ExtraAllowedResources {
-		if forbiddenRBACGroups[extra.APIGroup] || (mode == config.ModeGroup && extra.APIGroup == opts.BaseGroup) {
+		if forbiddenRBACGroups[extra.APIGroup] || (mode == config.ModeGroup && gm.HasBaseGroup(extra.APIGroup)) {
 			continue
 		}
 		if allowedResources[extra.APIGroup] == nil {
@@ -793,8 +871,8 @@ func validateRBAC(
 					add("%s rules[%d]: forbidden apiGroup %q", owner, i, g)
 					continue
 				}
-				if mode == config.ModeGroup && g == opts.BaseGroup {
-					add("%s rules[%d]: must not grant access to base apiGroup %q", owner, i, opts.BaseGroup)
+				if mode == config.ModeGroup && gm.HasBaseGroup(g) {
+					add("%s rules[%d]: must not grant access to base apiGroup %q", owner, i, g)
 					continue
 				}
 				allowedRes, ok := allowedResources[g]
@@ -855,7 +933,7 @@ type webhookCheckInput struct {
 	clientConfig  admissionregistrationv1.WebhookClientConfig
 }
 
-func validateValidatingWebhook(vwc *admissionregistrationv1.ValidatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
+func validateValidatingWebhook(vwc *admissionregistrationv1.ValidatingWebhookConfiguration, opts ValidateOptions, gm config.GroupMap, mode config.SliceMode, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
 	if vwc == nil {
 		add("ValidatingWebhookConfiguration is missing")
 		return
@@ -877,11 +955,11 @@ func validateValidatingWebhook(vwc *admissionregistrationv1.ValidatingWebhookCon
 			matchPolicy:   wh.MatchPolicy,
 			reviewVers:    wh.AdmissionReviewVersions,
 			clientConfig:  wh.ClientConfig,
-		}, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
+		}, opts, gm, mode, systemNS, webhookSvc, tlsSecretName, add)
 	}
 }
 
-func validateMutatingWebhook(mwc *admissionregistrationv1.MutatingWebhookConfiguration, opts ValidateOptions, mode config.SliceMode, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
+func validateMutatingWebhook(mwc *admissionregistrationv1.MutatingWebhookConfiguration, opts ValidateOptions, gm config.GroupMap, mode config.SliceMode, systemNS, webhookSvc, tlsSecretName string, add func(string, ...any)) {
 	if len(mwc.Webhooks) == 0 {
 		add("MutatingWebhookConfiguration/%s must define at least one webhook", mwc.Name)
 		return
@@ -899,33 +977,36 @@ func validateMutatingWebhook(mwc *admissionregistrationv1.MutatingWebhookConfigu
 			matchPolicy:   wh.MatchPolicy,
 			reviewVers:    wh.AdmissionReviewVersions,
 			clientConfig:  wh.ClientConfig,
-		}, opts, mode, systemNS, webhookSvc, tlsSecretName, add)
+		}, opts, gm, mode, systemNS, webhookSvc, tlsSecretName, add)
 	}
 }
 
 func validateWebhookCommon(
 	in webhookCheckInput,
 	opts ValidateOptions,
+	gm config.GroupMap,
 	mode config.SliceMode,
 	systemNS string,
 	webhookSvc string,
 	tlsSecretName string,
 	add func(string, ...any),
 ) {
-	expectedGroup := opts.TargetGroup
-	if mode == config.ModeShard {
-		expectedGroup = opts.BaseGroup
-	}
 	if len(in.rules) == 0 {
 		add("%s: rules must not be empty", in.prefix)
 	}
 	for j, rule := range in.rules {
-		if len(rule.APIGroups) != 1 || rule.APIGroups[0] != expectedGroup {
-			add("%s rules[%d]: apiGroups must be strictly [%q], got %v", in.prefix, j, expectedGroup, rule.APIGroups)
+		if len(rule.APIGroups) == 0 {
+			add("%s rules[%d]: apiGroups must not be empty", in.prefix, j)
 		}
 		for _, g := range rule.APIGroups {
-			if g == "*" || (mode == config.ModeGroup && g == opts.BaseGroup) {
+			if g == "*" || (mode == config.ModeGroup && gm.HasBaseGroup(g)) {
 				add("%s rules[%d]: forbidden apiGroup %q", in.prefix, j, g)
+				continue
+			}
+			if mode == config.ModeGroup && !gm.HasTargetGroup(g) {
+				add("%s rules[%d]: apiGroups must contain only %v, got %v", in.prefix, j, gm.TargetGroups(), rule.APIGroups)
+			} else if mode == config.ModeShard && !gm.HasBaseGroup(g) {
+				add("%s rules[%d]: apiGroups must contain only %v, got %v", in.prefix, j, gm.BaseGroups(), rule.APIGroups)
 			}
 		}
 	}

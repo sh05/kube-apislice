@@ -36,8 +36,20 @@ func statusFromPreviewSlice(ps *platformv1alpha1.PreviewSlice) report.StatusRepo
 	}
 	crds := make([]state.CRDRecord, 0, len(ps.Spec.CRDs))
 	for _, c := range ps.Spec.CRDs {
+		bg := c.Group
+		if bg == "" {
+			bg = ps.Spec.BaseGroup
+		}
+		tg := targetGroup
+		if mode == config.ModeShard {
+			tg = bg
+		} else if bg != ps.Spec.BaseGroup {
+			tg = config.TargetGroup(ps.Spec.PreviewID, bg)
+		}
 		crds = append(crds, state.CRDRecord{
-			Name:              config.PreviewCRDName(c.Plural, targetGroup),
+			Name:              config.PreviewCRDName(c.Plural, tg),
+			Group:             bg,
+			TargetGroup:       tg,
 			Kind:              c.Kind,
 			Plural:            c.Plural,
 			Versions:          append([]string(nil), c.Versions...),
@@ -192,7 +204,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 			crForbidden := false
 			countsByCRD := map[string]int{}
 			for _, crdRec := range rec.EffectiveCRDs() {
-				gvr := schema.GroupVersionResource{Group: rec.TargetGroup, Version: crdRec.StorageVersion, Resource: crdRec.Plural}
+				gvr := schema.GroupVersionResource{Group: crdRec.EffectiveTargetGroup(rec.TargetGroup), Version: crdRec.StorageVersion, Resource: crdRec.Plural}
 				if list, err := clients.Dynamic.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, listOpts); err == nil {
 					countsByCRD[crdRec.Plural] = len(list.Items)
 					crCount += len(list.Items)

@@ -1369,3 +1369,30 @@ func TestReconcileDeleteFailedNeverAppliedSkipsFallbackRecord(t *testing.T) {
 		t.Fatalf("expected PreviewSlice removed once finalizer cleared, got err=%v phase=%q finalizers=%v", err, got.Status.Phase, got.Finalizers)
 	}
 }
+
+func TestCountLiveCRsMultiGroup(t *testing.T) {
+	ctx := context.Background()
+	listKinds := map[schema.GroupVersionResource]string{
+		{Group: "pr-mg.apps.example.io", Version: "v1alpha1", Resource: "spokeapps"}:   "SpokeAppList",
+		{Group: "pr-mg.net.example.io", Version: "v1alpha1", Resource: "spokeroutes"}: "SpokeRouteList",
+	}
+	dynClient := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds,
+		&unstructured.Unstructured{Object: map[string]any{"apiVersion": "pr-mg.apps.example.io/v1alpha1", "kind": "SpokeApp", "metadata": map[string]any{"name": "a1", "namespace": "as-pr-mg-team-alpha"}}},
+		&unstructured.Unstructured{Object: map[string]any{"apiVersion": "pr-mg.net.example.io/v1alpha1", "kind": "SpokeRoute", "metadata": map[string]any{"name": "r1", "namespace": "as-pr-mg-team-alpha"}}},
+		&unstructured.Unstructured{Object: map[string]any{"apiVersion": "pr-mg.net.example.io/v1alpha1", "kind": "SpokeRoute", "metadata": map[string]any{"name": "r2", "namespace": "as-pr-mg-team-alpha"}}},
+	)
+	r := &PreviewSliceReconciler{KubeClients: &kube.Clients{Dynamic: dynClient}}
+	rec := &state.PreviewRecord{
+		PreviewID:   "pr-mg",
+		Mode:        config.ModeGroup,
+		BaseGroup:   "apps.example.io",
+		TargetGroup: "pr-mg.apps.example.io",
+		CRDs: []state.CRDRecord{
+			{Group: "apps.example.io", TargetGroup: "pr-mg.apps.example.io", Plural: "spokeapps", StorageVersion: "v1alpha1"},
+			{Group: "net.example.io", TargetGroup: "pr-mg.net.example.io", Plural: "spokeroutes", StorageVersion: "v1alpha1"},
+		},
+	}
+	if got := r.countLiveCRs(ctx, rec); got != 3 {
+		t.Fatalf("expected 3 live CRs across two API groups, got %d", got)
+	}
+}

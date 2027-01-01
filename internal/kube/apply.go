@@ -197,7 +197,7 @@ func pruneRemovedMembers(ctx context.Context, clients *Clients, rec *state.Previ
 			// Refuse to prune a tenant namespace if live preview CRs still exist inside it.
 			for _, crd := range crds {
 				gvr := schema.GroupVersionResource{
-					Group:    rec.TargetGroup,
+					Group:    crd.EffectiveTargetGroup(rec.TargetGroup),
 					Version:  crd.StorageVersion,
 					Resource: crd.Plural,
 				}
@@ -277,7 +277,7 @@ func CheckReady(ctx context.Context, clients *Clients, rec *state.PreviewRecord)
 	for _, crdRec := range crds {
 		crdName := crdRec.Name
 		if crdName == "" {
-			crdName = config.PreviewCRDName(crdRec.Plural, rec.TargetGroup)
+			crdName = config.PreviewCRDName(crdRec.Plural, crdRec.EffectiveTargetGroup(rec.TargetGroup))
 		}
 		crd, err := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, crdName, metav1.GetOptions{})
 		if err != nil {
@@ -375,16 +375,17 @@ func CheckReady(ctx context.Context, clients *Clients, rec *state.PreviewRecord)
 					config.LabelPreviewID: rec.PreviewID,
 				}
 			}
+			crdTargetGroup := crdRec.EffectiveTargetGroup(rec.TargetGroup)
 			probeObj := &unstructured.Unstructured{
 				Object: map[string]any{
-					"apiVersion": rec.TargetGroup + "/" + ver,
+					"apiVersion": crdTargetGroup + "/" + ver,
 					"kind":       crdRec.Kind,
 					"metadata":   meta,
 					"spec":       spec,
 				},
 			}
 			gvr := schema.GroupVersionResource{
-				Group:    rec.TargetGroup,
+				Group:    crdTargetGroup,
 				Version:  ver,
 				Resource: crdRec.Plural,
 			}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -40,6 +41,8 @@ const (
 // CRDRecord describes one CRD tracked by a PreviewRecord.
 type CRDRecord struct {
 	Name              string                    `json:"name"`
+	Group             string                    `json:"group,omitempty"`
+	TargetGroup       string                    `json:"targetGroup,omitempty"`
 	Kind              string                    `json:"kind"`
 	Plural            string                    `json:"plural"`
 	Versions          []string                  `json:"versions"`
@@ -47,6 +50,22 @@ type CRDRecord struct {
 	ConversionEnabled bool                      `json:"conversionEnabled,omitempty"`
 	ProbeSpec         map[string]any            `json:"probeSpec,omitempty"`
 	VersionProbeSpecs map[string]map[string]any `json:"versionProbeSpecs,omitempty"`
+}
+
+// EffectiveGroup returns the CRD's original API group, falling back to fallback when unset.
+func (c CRDRecord) EffectiveGroup(fallback string) string {
+	if g := strings.TrimSpace(c.Group); g != "" {
+		return g
+	}
+	return fallback
+}
+
+// EffectiveTargetGroup returns the CRD's effective slice API group, falling back to fallback when unset.
+func (c CRDRecord) EffectiveTargetGroup(fallback string) string {
+	if g := strings.TrimSpace(c.TargetGroup); g != "" {
+		return g
+	}
+	return fallback
 }
 
 // ProbeSpecForVersion returns the readiness DryRun probe spec for a version.
@@ -198,12 +217,16 @@ func (r *PreviewRecord) EffectiveCRDs() []CRDRecord {
 	return nil
 }
 
-// NewCRDRecords builds CRDRecord entries from TargetConfig and targetGroup.
-func NewCRDRecords(target *config.TargetConfig, targetGroup string) []CRDRecord {
+// NewCRDRecordsForGroups builds CRDRecord entries using per-CRD GroupMap resolution.
+func NewCRDRecordsForGroups(target *config.TargetConfig, gm config.GroupMap) []CRDRecord {
 	out := make([]CRDRecord, 0, len(target.CRDs))
 	for _, c := range target.CRDs {
+		bg := c.EffectiveGroup(target.BaseGroup)
+		tg := gm.TargetGroupFor(bg)
 		out = append(out, CRDRecord{
-			Name:              config.PreviewCRDName(c.Plural, targetGroup),
+			Name:              config.PreviewCRDName(c.Plural, tg),
+			Group:             bg,
+			TargetGroup:       tg,
 			Kind:              c.Kind,
 			Plural:            c.Plural,
 			Versions:          append([]string(nil), c.Versions...),
@@ -216,6 +239,25 @@ func NewCRDRecords(target *config.TargetConfig, targetGroup string) []CRDRecord 
 	return out
 }
 
+// NewCRDRecords builds CRDRecord entries from TargetConfig and targetGroup.
+func NewCRDRecords(target *config.TargetConfig, targetGroup string) []CRDRecord {
+	var gm config.GroupMap
+	switch {
+	case targetGroup == target.BaseGroup:
+		gm = target.GroupMap("", config.ModeShard)
+	case strings.HasSuffix(targetGroup, "."+target.BaseGroup):
+		prefixID := strings.TrimSuffix(targetGroup, "."+target.BaseGroup)
+		gm = target.GroupMap(prefixID, config.ModeGroup)
+	default:
+		pairs := make([]config.GroupPair, 0, len(target.AllBaseGroups()))
+		for _, bg := range target.AllBaseGroups() {
+			pairs = append(pairs, config.GroupPair{BaseGroup: bg, TargetGroup: targetGroup})
+		}
+		gm = config.NewGroupMapFromPairs(pairs)
+	}
+	return NewCRDRecordsForGroups(target, gm)
+}
+
 // NewVerificationScope returns the explicit staging verification matrix for a slice.
 func NewVerificationScope(mode config.SliceMode, baseGroup, targetGroup string, crds []CRDRecord) VerificationScope {
 	verified := []string{
@@ -224,7 +266,19 @@ func NewVerificationScope(mode config.SliceMode, baseGroup, targetGroup string, 
 		"Slice teardown preserves CRs, webhooks, conversion backends, and namespaces until CR finalizers and managed runtime namespaces finish deleting",
 	}
 	if mode == config.ModeShard {
-		verified = append(verified, fmt.Sprintf("Shared base CRDs (%s) are unchanged; webhooks and reconcilers are isolated via %s label", baseGroup, config.LabelPreviewID))
+		seenBase := map[string]bool{}
+		var baseGroups []string
+		for _, c := range crds {
+			bg := c.EffectiveGroup(baseGroup)
+			if bg != "" && !seenBase[bg] {
+				seenBase[bg] = true
+				baseGroups = append(baseGroups, bg)
+			}
+		}
+		if len(baseGroups) == 0 && baseGroup != "" {
+			baseGroups = []string{baseGroup}
+		}
+		verified = append(verified, fmt.Sprintf("Shared base CRDs (%s) are unchanged; webhooks and reconcilers are isolated via %s label", strings.Join(baseGroups, ", "), config.LabelPreviewID))
 		return VerificationScope{
 			VerifiedAgainstStaging: verified,
 			OutOfScope: []string{
@@ -234,12 +288,23 @@ func NewVerificationScope(mode config.SliceMode, baseGroup, targetGroup string, 
 		}
 	}
 	var kinds []string
+	seenTarget := map[string]bool{}
+	var targetGroups []string
 	hasConv := false
 	for _, c := range crds {
-		kinds = append(kinds, fmt.Sprintf("%s/%s %s", baseGroup, c.StorageVersion, c.Kind))
+		bg := c.EffectiveGroup(baseGroup)
+		tg := c.EffectiveTargetGroup(targetGroup)
+		kinds = append(kinds, fmt.Sprintf("%s/%s %s", bg, c.StorageVersion, c.Kind))
+		if tg != "" && !seenTarget[tg] {
+			seenTarget[tg] = true
+			targetGroups = append(targetGroups, tg)
+		}
 		if c.ConversionEnabled {
 			hasConv = true
 		}
+	}
+	if len(targetGroups) == 0 && targetGroup != "" {
+		targetGroups = []string{targetGroup}
 	}
 	if hasConv {
 		verified = append(verified, "Multi-version CRD conversion webhook traffic is served from as-<id>-system with slice-local CA bundle and preserved until CR teardown completes")
@@ -247,7 +312,7 @@ func NewVerificationScope(mode config.SliceMode, baseGroup, targetGroup string, 
 	return VerificationScope{
 		VerifiedAgainstStaging: verified,
 		OutOfScope: []string{
-			fmt.Sprintf("Shared cluster components watching the original GVK(s) (%v) directly will not observe slice CRs under %s", kinds, targetGroup),
+			fmt.Sprintf("Shared cluster components watching the original GVK(s) (%v) directly will not observe slice CRs under %s", kinds, strings.Join(targetGroups, ", ")),
 			"Untrusted PR code execution (shared cluster slicing is not a security sandbox)",
 		},
 	}

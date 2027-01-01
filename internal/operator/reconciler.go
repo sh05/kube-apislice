@@ -416,12 +416,16 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return r.markFailed(ctx, &ps, "BundleBuildFailed", err.Error())
 	}
 
+	gm := target.GroupMap(ps.Spec.PreviewID, mode)
+
 	// Zero-trust in-cluster guardrail check before creating ANY resource.
 	if err := guardrail.ValidateBundle(bundle, guardrail.ValidateOptions{
 		BaseGroup:             target.BaseGroup,
 		TargetGroup:           targetGroup,
+		GroupMap:              gm,
 		PreviewID:             ps.Spec.PreviewID,
 		Plurals:               target.AllPlurals(),
+		ExpectedCRDs:          guardrail.ExpectedCRDsFromTarget(target, gm),
 		Mode:                  mode,
 		ServiceAccountName:    opCfg.ServiceAccountName,
 		DeploymentName:        opCfg.DeploymentName,
@@ -463,7 +467,7 @@ func (r *PreviewSliceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	digest := computeBundleDigest(&ps, docs, digestTLS, proxyTLS, proxyImage, certIssuerRef, certTTL)
-	crdRecords := state.NewCRDRecords(target, targetGroup)
+	crdRecords := state.NewCRDRecordsForGroups(target, gm)
 	primary := target.PrimaryCRD()
 	owned := manifest.OwnedResourcesFromBundle(bundle, opCfg, certIssuerRef)
 	var apiProxyRec *config.APIProxyConfig
@@ -627,7 +631,7 @@ func (r *PreviewSliceReconciler) countLiveCRs(ctx context.Context, rec *state.Pr
 	}
 	total := 0
 	for _, crdRec := range rec.EffectiveCRDs() {
-		gvr := schema.GroupVersionResource{Group: rec.TargetGroup, Version: crdRec.StorageVersion, Resource: crdRec.Plural}
+		gvr := schema.GroupVersionResource{Group: crdRec.EffectiveTargetGroup(rec.TargetGroup), Version: crdRec.StorageVersion, Resource: crdRec.Plural}
 		if list, err := r.KubeClients.Dynamic.Resource(gvr).Namespace(metav1.NamespaceAll).List(ctx, listOpts); err == nil {
 			total += len(list.Items)
 		}
