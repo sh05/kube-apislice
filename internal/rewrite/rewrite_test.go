@@ -395,3 +395,53 @@ var (
 		t.Fatal("expected ResidualAudit to catch leftover secondary baseGroup")
 	}
 }
+
+func TestResidualAuditWithOptionsRenderedOnlyAndPreserveWebhookPaths(t *testing.T) {
+	target := &config.TargetConfig{
+		BaseGroup: "apps.spoke.example.io",
+		CRDs: []config.CRDConfig{
+			{Kind: "SpokeApp", Plural: "spokeapps", Versions: []string{"v1alpha1"}},
+		},
+	}
+	whYAML := []byte(`apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: apislice-pr-mo-validating
+webhooks:
+  - name: vspokeapp.pr-mo.apps.spoke.example.io
+    clientConfig:
+      service:
+        name: app-operator-webhook
+        namespace: as-pr-mo-system
+        path: /validate-apps-spoke-example-io-v1alpha1-spokeapp
+    rules:
+      - apiGroups: ["pr-mo.apps.spoke.example.io"]
+`)
+	rep, err := ResidualAuditWithOptions("", target, "pr-mo.apps.spoke.example.io", map[string][]byte{
+		"50-validatingwebhook.yaml": whYAML,
+	}, ResidualAuditOptions{
+		RenderedOnly:         true,
+		PreserveWebhookPaths: true,
+	})
+	if err != nil {
+		t.Fatalf("ResidualAuditWithOptions: %v", err)
+	}
+	if !rep.Passed() {
+		t.Fatalf("expected preserved webhook path to pass, got findings: %+v", rep.Findings)
+	}
+
+	// Non-path leftover inside webhook manifest must still fail strictly.
+	badWH := strings.Replace(string(whYAML), "vspokeapp.pr-mo.apps.spoke.example.io", "vspokeapp.apps.spoke.example.io", 1)
+	badRep, err := ResidualAuditWithOptions("", target, "pr-mo.apps.spoke.example.io", map[string][]byte{
+		"50-validatingwebhook.yaml": []byte(badWH),
+	}, ResidualAuditOptions{
+		RenderedOnly:         true,
+		PreserveWebhookPaths: true,
+	})
+	if err != nil {
+		t.Fatalf("ResidualAuditWithOptions bad: %v", err)
+	}
+	if badRep.Passed() {
+		t.Fatal("expected webhook name leftover to fail even when PreserveWebhookPaths=true")
+	}
+}

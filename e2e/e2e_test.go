@@ -1518,6 +1518,330 @@ subjects:
 			return e
 		}, t)
 	})
+
+	// =========================================================================
+	// PROOF #12: manifest-only multi-group + --manifest-source + preserved webhook path + apislice transform-cr
+	// =========================================================================
+	t.Run("Proof_12_ManifestOnly_MultiGroup_TransformCR", func(t *testing.T) {
+		const (
+			m12SliceID   = "pr-m12"
+			m12AppsBase  = "apps.spoke.example.io"
+			m12NetBase   = "net.spoke.example.io"
+			m12AppsTgt   = m12SliceID + "." + m12AppsBase
+			m12NetTgt    = m12SliceID + "." + m12NetBase
+			m12NS        = "as-" + m12SliceID + "-team-alpha"
+			m12Image     = "example.local/injectable-operator:v1"
+			m12WHPath    = "/validate-apps-spoke-example-io-v1alpha1-spokeapp"
+		)
+		t.Cleanup(func() {
+			cmd := exec.CommandContext(context.Background(), cliBin, "delete", "--id", m12SliceID, "--timeout", "90s", "--kubeconfig", kubeconfig, "--context", kubeContext)
+			_ = cmd.Run()
+		})
+
+		if err := buildInjectableOperatorImage(ctx, repoRoot, m12Image, kindCluster); err != nil {
+			t.Fatalf("build injectable-operator image: %v", err)
+		}
+
+		// Two completely separate directories: contract-only dir + external manifest repo dir.
+		contractDir := filepath.Join(tmp, "m12-contract")
+		manifestRepoDir := filepath.Join(tmp, "m12-manifest-repo")
+		overlayDir := filepath.Join(manifestRepoDir, "overlay")
+		if err := os.MkdirAll(contractDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(overlayDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		contractYAML := `apiVersion: apislice.sh05.dev/v1alpha1
+kind: SliceConfig
+name: injectable-operator
+defaultMode: group
+rewriteStrategy: manifest-only
+baseGroup: apps.spoke.example.io
+crds:
+  - kind: SpokeApp
+    plural: spokeapps
+    versions: [v1alpha1]
+    storageVersion: v1alpha1
+    probeSpec:
+      message: ok-probe
+  - group: net.spoke.example.io
+    kind: SpokeRoute
+    plural: spokeroutes
+    versions: [v1alpha1]
+    storageVersion: v1alpha1
+    probeSpec:
+      host: probe.example.local
+kustomize:
+  overlay: overlay
+operator:
+  serviceAccountName: injectable-operator
+  deploymentName: injectable-operator
+  webhookServiceName: injectable-operator-webhook
+  webhookTLSSecretName: injectable-operator-webhook-tls
+  healthPort: 8081
+`
+		if err := os.WriteFile(filepath.Join(contractDir, "apislice.yaml"), []byte(contractYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		kustomizationYAML := `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - manifests.yaml
+`
+		if err := os.WriteFile(filepath.Join(overlayDir, "kustomization.yaml"), []byte(kustomizationYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		manifestsYAML := fmt.Sprintf(`apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: spokeapps.%s
+spec:
+  group: %s
+  names:
+    kind: SpokeApp
+    listKind: SpokeAppList
+    plural: spokeapps
+    singular: spokeapp
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                message:
+                  type: string
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                reconciledGroup:
+                  type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: spokeroutes.%s
+spec:
+  group: %s
+  names:
+    kind: SpokeRoute
+    listKind: SpokeRouteList
+    plural: spokeroutes
+    singular: spokeroute
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                host:
+                  type: string
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                reconciledGroup:
+                  type: string
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: injectable-operator
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: injectable-operator-role
+rules:
+  - apiGroups: ["%s"]
+    resources: ["spokeapps", "spokeapps/status"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["%s"]
+    resources: ["spokeroutes", "spokeroutes/status"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: injectable-operator
+spec:
+  template:
+    spec:
+      containers:
+        - name: manager
+          image: %s
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: injectable-operator-validating
+webhooks:
+  - name: vspokeapp.%s
+    admissionReviewVersions: ["v1"]
+    clientConfig:
+      service:
+        name: injectable-operator-webhook
+        namespace: injectable-system
+        path: %s
+    failurePolicy: Fail
+    rules:
+      - apiGroups: ["%s"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["spokeapps"]
+    sideEffects: None
+`, m12AppsBase, m12AppsBase, m12NetBase, m12NetBase, m12AppsBase, m12NetBase, m12Image, m12AppsBase, m12WHPath, m12AppsBase)
+		if err := os.WriteFile(filepath.Join(overlayDir, "manifests.yaml"), []byte(manifestsYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Notice: NO --skip-build, NO --controller-gen required for manifest-only strategy!
+		runCmd(t, repoRoot, cliBin, "apply",
+			"--id", m12SliceID,
+			"--source", contractDir,
+			"--manifest-source", manifestRepoDir,
+			"--image", m12Image,
+			"--tenant-namespaces", "team-alpha",
+			"--kubeconfig", kubeconfig, "--context", kubeContext)
+		runCmd(t, repoRoot, cliBin, "wait",
+			"--id", m12SliceID,
+			"--timeout", "180s",
+			"--kubeconfig", kubeconfig, "--context", kubeContext)
+
+		// Transform raw multi-group production CR YAML offline and apply.
+		rawCRs := fmt.Sprintf(`apiVersion: %s/v1alpha1
+kind: SpokeApp
+metadata:
+  name: app-one
+  namespace: team-alpha
+spec:
+  message: hello-m12
+---
+apiVersion: %s/v1alpha1
+kind: SpokeRoute
+metadata:
+  name: route-one
+  namespace: team-alpha
+spec:
+  host: app-one.example.local
+`, m12AppsBase, m12NetBase)
+		txCmd := exec.CommandContext(ctx, cliBin, "transform-cr",
+			"--id", m12SliceID,
+			"--source", contractDir,
+			"--prefix-namespaces",
+			"--input", "-")
+		txCmd.Dir = repoRoot
+		txCmd.Stdin = strings.NewReader(rawCRs)
+		txOut, err := txCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("apislice transform-cr failed: %v\n%s", err, string(txOut))
+		}
+		txFile := filepath.Join(tmp, "m12-transformed-crs.yaml")
+		if err := os.WriteFile(txFile, txOut, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runCmd(t, repoRoot, "kubectl", "--kubeconfig", kubeconfig, "--context", kubeContext,
+			"apply", "-f", txFile)
+
+		for _, check := range []struct {
+			group     string
+			resource  string
+			name      string
+			cmName    string
+		}{
+			{m12AppsTgt, "spokeapps", "app-one", "spokeapp-app-one"},
+			{m12NetTgt, "spokeroutes", "route-one", "spokeroute-route-one"},
+		} {
+			gvr := schema.GroupVersionResource{Group: check.group, Version: "v1alpha1", Resource: check.resource}
+			deadline := time.Now().Add(60 * time.Second)
+			var last string
+			for {
+				obj, gErr := clients.Dynamic.Resource(gvr).Namespace(m12NS).Get(ctx, check.name, metav1.GetOptions{})
+				if gErr == nil {
+					ph, _, _ := unstructured.NestedString(obj.Object, "status", "phase")
+					rg, _, _ := unstructured.NestedString(obj.Object, "status", "reconciledGroup")
+					last = fmt.Sprintf("phase=%q reconciledGroup=%q", ph, rg)
+					if ph == "Ready" && rg == check.group {
+						if cm, cmErr := clients.Kube.CoreV1().ConfigMaps(m12NS).Get(ctx, check.cmName, metav1.GetOptions{}); cmErr == nil && cm.Data["reconciledGroup"] == check.group {
+							break
+						}
+					}
+				} else {
+					last = gErr.Error()
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for %s %s/%s Ready in %s; last=%s", check.resource, check.group, check.name, m12NS, last)
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+		}
+
+		// Verify webhook on the preserved hardcoded path rejects spec.message="deny-me".
+		denyObj := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": m12AppsTgt + "/v1alpha1",
+				"kind":       "SpokeApp",
+				"metadata": map[string]any{
+					"name":      "denied-app",
+					"namespace": m12NS,
+				},
+				"spec": map[string]any{
+					"message": "deny-me",
+				},
+			},
+		}
+		appsGVR := schema.GroupVersionResource{Group: m12AppsTgt, Version: "v1alpha1", Resource: "spokeapps"}
+		_, denyErr := clients.Dynamic.Resource(appsGVR).Namespace(m12NS).Create(ctx, denyObj, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+		if denyErr == nil || !strings.Contains(denyErr.Error(), "denied by injectable-operator webhook") {
+			t.Fatalf("expected preserved webhook path to deny spec.message=deny-me, got: %v", denyErr)
+		}
+
+		// Delete slice and assert BOTH CRDs, webhook, and namespaces are removed cleanly.
+		runCmd(t, repoRoot, cliBin, "delete",
+			"--id", m12SliceID,
+			"--timeout", "120s",
+			"--kubeconfig", kubeconfig, "--context", kubeContext)
+		for _, crdName := range []string{"spokeapps." + m12AppsTgt, "spokeroutes." + m12NetTgt} {
+			assertNotFound("m12 CRD "+crdName, func() error {
+				_, e := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, crdName, metav1.GetOptions{})
+				return e
+			}, t)
+		}
+		assertNotFound("m12 webhook", func() error {
+			_, e := clients.Kube.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, config.PreviewWebhookConfigName(m12SliceID), metav1.GetOptions{})
+			return e
+		}, t)
+		for _, ns := range []string{"as-" + m12SliceID + "-system", m12NS} {
+			assertNotFound("m12 namespace "+ns, func() error {
+				_, e := clients.Kube.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+				return e
+			}, t)
+		}
+	})
 }
 
 func singlePodName(t *testing.T, ctx context.Context, clients *kube.Clients, ns, selector string) string {
@@ -1678,6 +2002,40 @@ func backdateRecord(t *testing.T, ctx context.Context, clients *kube.Clients, pr
 	if _, err := clients.Kube.CoreV1().ConfigMaps(config.PlatformNamespace).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func buildInjectableOperatorImage(ctx context.Context, repoRoot, image, kindCluster string) error {
+	arch, err := build.DetectDockerArch(ctx)
+	if err != nil {
+		return err
+	}
+	tmpCtx, err := os.MkdirTemp("", "apislice-injectable-img-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(tmpCtx) }()
+
+	linuxBin := filepath.Join(tmpCtx, "manager")
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", linuxBin, "./e2e/fixtures/injectable-operator/main.go")
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+arch)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("build injectable-operator linux binary: %w\n%s", err, string(out))
+	}
+	df := "FROM scratch\nCOPY manager /manager\nUSER 65532:65532\nENTRYPOINT [\"/manager\"]\n"
+	if err := os.WriteFile(filepath.Join(tmpCtx, "Dockerfile"), []byte(df), 0o644); err != nil {
+		return err
+	}
+	dockerCmd := exec.CommandContext(ctx, "docker", "build", "-t", image, ".")
+	dockerCmd.Dir = tmpCtx
+	if out, err := dockerCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("docker build %s: %w\n%s", image, err, string(out))
+	}
+	loadCmd := exec.CommandContext(ctx, "kind", "load", "docker-image", image, "--name", kindCluster)
+	if out, err := loadCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("kind load %s: %w\n%s", image, err, string(out))
+	}
+	return nil
 }
 
 func buildAPISliceImage(ctx context.Context, repoRoot, image, kindCluster string) error {

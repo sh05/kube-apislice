@@ -320,6 +320,26 @@ func ParseSliceMode(s string) (SliceMode, error) {
 	}
 }
 
+// RewriteStrategy selects between Go AST + controller-gen rewriting and pure manifest object rewriting.
+type RewriteStrategy string
+
+const (
+	RewriteStrategyGoAST        RewriteStrategy = "go-ast"
+	RewriteStrategyManifestOnly RewriteStrategy = "manifest-only"
+)
+
+// ParseRewriteStrategy parses and validates a rewrite strategy string.
+func ParseRewriteStrategy(s string) (RewriteStrategy, error) {
+	switch RewriteStrategy(strings.ToLower(strings.TrimSpace(s))) {
+	case "", RewriteStrategyGoAST:
+		return RewriteStrategyGoAST, nil
+	case RewriteStrategyManifestOnly:
+		return RewriteStrategyManifestOnly, nil
+	default:
+		return "", fmt.Errorf("invalid rewriteStrategy %q (must be go-ast or manifest-only)", s)
+	}
+}
+
 // DefaultTenantNamespaces lists the default logical tenant names provisioned for each slice.
 var DefaultTenantNamespaces = []string{"team-alpha", "team-beta"}
 
@@ -675,6 +695,8 @@ type TargetConfig struct {
 	Kind                    string                `json:"kind,omitempty"`
 	Name                    string                `json:"name"`
 	DefaultMode             SliceMode             `json:"defaultMode,omitempty"`
+	RewriteStrategy         RewriteStrategy       `json:"rewriteStrategy,omitempty"`
+	ManifestSource          string                `json:"manifestSource,omitempty"`
 	BaseGroup               string                `json:"baseGroup"`
 	Version                 string                `json:"version,omitempty"`
 	Plural                  string                `json:"plural,omitempty"`
@@ -758,16 +780,33 @@ func (c *TargetConfig) Validate() error {
 	if err := c.ValidateCore(); err != nil {
 		errs = append(errs, err.Error())
 	}
-	if len(c.GoReferenceFiles) == 0 {
-		errs = append(errs, "goReferenceFiles must not be empty")
+	if strings.TrimSpace(string(c.RewriteStrategy)) != "" {
+		if _, err := ParseRewriteStrategy(string(c.RewriteStrategy)); err != nil {
+			errs = append(errs, err.Error())
+		}
 	}
-	if len(c.ManifestDirs) == 0 {
-		errs = append(errs, "manifestDirs must not be empty")
+	if c.EffectiveRewriteStrategy() == RewriteStrategyGoAST {
+		if len(c.GoReferenceFiles) == 0 {
+			errs = append(errs, "goReferenceFiles must not be empty")
+		}
+		if len(c.ManifestDirs) == 0 {
+			errs = append(errs, "manifestDirs must not be empty")
+		}
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("%s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// EffectiveRewriteStrategy returns the configured rewriteStrategy, defaulting safely to go-ast.
+func (c *TargetConfig) EffectiveRewriteStrategy() RewriteStrategy {
+	if c != nil && strings.TrimSpace(string(c.RewriteStrategy)) != "" {
+		if rs, err := ParseRewriteStrategy(string(c.RewriteStrategy)); err == nil {
+			return rs
+		}
+	}
+	return RewriteStrategyGoAST
 }
 
 // ValidateCore checks contract fields shared by both CLI apislice.yaml and in-cluster PreviewSlice CRs.
