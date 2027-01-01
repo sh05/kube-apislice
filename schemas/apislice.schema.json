@@ -198,7 +198,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Optional CLI arguments injected into the operator container (supports {{.PreviewID}}, {{.HandlerID}}, {{.ShardMode}}, {{.ManagedNamespacePrefix}}, {{.SystemNamespace}}, {{.WebhookCertDir}}, {{.WebhookPort}}, {{.TargetGroup}}, {{.BaseGroup}})."
+          "description": "Optional CLI arguments injected into the operator container (supports {{.PreviewID}}, {{.HandlerID}}, {{.ShardMode}}, {{.ManagedNamespacePrefix}}, {{.SystemNamespace}}, {{.WebhookCertDir}}, {{.WebhookPort}}, {{.TargetGroup}}, {{.TargetGroups}}, {{.GroupMap}}, {{.BaseGroup}})."
         },
         "webhookCertDir": {
           "type": "string",
@@ -277,7 +277,7 @@
     },
     "extraAllowedResources": {
       "type": "array",
-      "description": "Extra non-forbidden RBAC resources permitted for this operator. Cannot override forbidden groups, baseGroup in group mode, secrets, or '*'.",
+      "description": "Extra non-forbidden RBAC resources permitted for this operator. Read-only-eligible cluster groups/resources (storage.k8s.io, scheduling.k8s.io, node.k8s.io, apiextensions.k8s.io, core nodes/persistentvolumes) require readOnly: true and get/list/watch verbs only. Cannot override always-forbidden groups, baseGroup in group mode, secrets, or '*'.",
       "items": {
         "type": "object",
         "required": [
@@ -296,6 +296,10 @@
               "type": "string",
               "minLength": 1
             }
+          },
+          "readOnly": {
+            "type": "boolean",
+            "description": "Restrict allowed verbs to get/list/watch and unlock read-only-eligible cluster resources (storage.k8s.io, scheduling.k8s.io, node.k8s.io, apiextensions.k8s.io, core nodes/persistentvolumes). Never unlocks secrets or always-forbidden groups."
           }
         }
       }

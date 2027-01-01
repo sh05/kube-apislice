@@ -1396,3 +1396,31 @@ func TestCountLiveCRsMultiGroup(t *testing.T) {
 		t.Fatalf("expected 3 live CRs across two API groups, got %d", got)
 	}
 }
+
+func TestFindUnapprovedExtraResourcesAccessLevels(t *testing.T) {
+	approved := []config.AllowedResourceRule{
+		{APIGroup: "storage.k8s.io", Resources: []string{"storageclasses"}, ReadOnly: true},
+		{APIGroup: "batch", Resources: []string{"jobs"}, ReadOnly: false},
+	}
+
+	// Read-only approval permits read-only request.
+	if got := findUnapprovedExtraResources([]config.AllowedResourceRule{
+		{APIGroup: "storage.k8s.io", Resources: []string{"storageclasses"}, ReadOnly: true},
+	}, approved); len(got) != 0 {
+		t.Fatalf("expected read-only request to pass, got rejected: %v", got)
+	}
+
+	// Read-only approval rejects write request.
+	if got := findUnapprovedExtraResources([]config.AllowedResourceRule{
+		{APIGroup: "storage.k8s.io", Resources: []string{"storageclasses"}, ReadOnly: false},
+	}, approved); len(got) != 1 || !strings.Contains(got[0], "storage.k8s.io/storageclasses") {
+		t.Fatalf("expected write request to be rejected under read-only approval, got: %v", got)
+	}
+
+	// Write approval permits read-only request.
+	if got := findUnapprovedExtraResources([]config.AllowedResourceRule{
+		{APIGroup: "batch", Resources: []string{"jobs"}, ReadOnly: true},
+	}, approved); len(got) != 0 {
+		t.Fatalf("expected read-only request under write approval to pass, got rejected: %v", got)
+	}
+}

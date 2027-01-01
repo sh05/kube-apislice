@@ -51,7 +51,7 @@ func main() {
 	flag.DurationVar(&deleteTimeout, "delete-timeout", 10*time.Second, "Per-reconcile teardown wait before reporting DeleteStalled and requeuing.")
 	flag.IntVar(&maxActiveSlices, "max-active-slices", 0, "Maximum concurrent active PreviewSlices (0 means unlimited).")
 	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 4, "Maximum concurrent PreviewSlice reconciles.")
-	flag.StringVar(&allowedExtraResources, "allowed-extra-resources", "", "Comma-separated platform-approved extra RBAC resources (<group>:<resource>, e.g. batch:jobs,networking.k8s.io:ingresses).")
+	flag.StringVar(&allowedExtraResources, "allowed-extra-resources", "", "Comma-separated platform-approved extra RBAC resources (<group>:<resource>[:readonly], e.g. batch:jobs,storage.k8s.io:storageclasses:readonly).")
 	flag.StringVar(&allowedProxyImages, "allowed-proxy-images", "", "Comma-separated allowed container image prefixes for CI spec.apiProxy.image overrides.")
 	flag.StringVar(&proxyImage, "proxy-image", os.Getenv("APISLICE_PROXY_IMAGE"), "Default container image providing `apislice apiproxy` sidecar.")
 	flag.BoolVar(&leaderElect, "leader-elect", false, "Enable leader election for multi-replica operator deployments.")

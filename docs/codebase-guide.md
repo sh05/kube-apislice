@@ -17,14 +17,14 @@ The repository contains **3 Go modules** and **3 binaries**:
   2. [`examples/app-operator/`](../examples/app-operator/) — multi-CRD (`AppWorkload` / `AppRoute`), 2 webhooks, and Kustomize overlay test target
   3. [`examples/vanilla-operator/`](../examples/vanilla-operator/) — **zero-production-code-change** standard operator (`Widget` CRD, no webhooks) for `apiproxy` sharding proofs
 - **Binaries ([`cmd/`](../cmd/))**
-  - [`cmd/apislice/`](../cmd/apislice/main.go) — developer/CI CLI (16 subcommands; `apiproxy` also serves as the native sidecar binary)
+  - [`cmd/apislice/`](../cmd/apislice/main.go) — developer/CI CLI (17 subcommands; `apiproxy` also serves as the native sidecar binary)
   - [`cmd/apislice-operator/`](../cmd/apislice-operator/main.go) — in-cluster zero-trust `PreviewSlice` Operator
   - [`cmd/staging-policy-controller/`](../cmd/staging-policy-controller/main.go) — minimal shared staging demo controller (`Service` -> `NetworkPolicy`)
 
 ```mermaid
 flowchart TD
   subgraph Entry["Entrypoints (cmd/)"]
-    CLI["cmd/apislice<br/>16 subcommands + apiproxy"]
+    CLI["cmd/apislice<br/>17 subcommands + apiproxy"]
     OP["cmd/apislice-operator<br/>PreviewSlice Reconciler"]
     SPC["cmd/staging-policy-controller<br/>Shared staging demo"]
   end
@@ -149,6 +149,7 @@ flowchart LR
 | [`cmd/apislice/cmd_lifecycle.go`](../cmd/apislice/cmd_lifecycle.go) | `render` / `diff` / `apply` / `wait` / `delete` (`--emit-cr`, `--from-previewslice`, `PreviewSlice` delegation) |
 | [`cmd/apislice/cmd_ops.go`](../cmd/apislice/cmd_ops.go) | `status` / `list` / `gc` / `extend` / `logs` / `doctor` / `init` / `version` |
 | [`cmd/apislice/cmd_proxy.go`](../cmd/apislice/cmd_proxy.go) | `apiproxy` / `inject-proxy` |
+| [`cmd/apislice/cmd_transform.go`](../cmd/apislice/cmd_transform.go) | `transform-cr` (offline multi-document CR YAML rewriting for `group`/`shard` & namespace prefix/map) |
 | [`cmd/apislice/completion.go`](../cmd/apislice/completion.go) | `completion` (`bash`, `zsh`, `fish`) |
 | [`cmd/apislice-operator/main.go`](../cmd/apislice-operator/main.go) | Operator manager bootstrap (`--allowed-proxy-images`, `--max-active-slices`, `--leader-elect`) |
 | [`cmd/staging-policy-controller/main.go`](../cmd/staging-policy-controller/main.go) | Shared staging demo controller |
@@ -161,7 +162,7 @@ flowchart LR
 | 2 | `rewrite` | [`rewrite.go`](../internal/rewrite/rewrite.go), [`audit.go`](../internal/rewrite/audit.go), [`fuzz_test.go`](../internal/rewrite/fuzz_test.go) | Go AST + kubebuilder marker + Kustomize YAML rewriting, `DiffAudit`, and `ResidualAudit` |
 | 3 | `certs` | [`tls.go`](../internal/certs/tls.go) | ECDSA P-256 webhook/localhost TLS generation, expiry checks, and CA bundle merging |
 | 4 | `applyset` | [`applyset.go`](../internal/applyset/applyset.go) | KEP-3659 ApplySet ID hashing, parent annotations, and member removal diff |
-| 5 | `manifest` | [`bundle.go`](../internal/manifest/bundle.go), [`kustomize.go`](../internal/manifest/kustomize.go), [`deployment.go`](../internal/manifest/deployment.go), [`webhooks.go`](../internal/manifest/webhooks.go), [`artifacts.go`](../internal/manifest/artifacts.go), [`main_bundle.go`](../internal/manifest/main_bundle.go), [`inject.go`](../internal/manifest/inject.go), [`previewslice.go`](../internal/manifest/previewslice.go) | `Bundle` assembly, Kustomize execution, PSA-restricted Deployment normalization + `apiproxy` injection, webhooks, gzipped `BundleConfigMap`, and `inject-proxy` |
+| 5 | `manifest` | [`bundle.go`](../internal/manifest/bundle.go), [`kustomize.go`](../internal/manifest/kustomize.go), [`deployment.go`](../internal/manifest/deployment.go), [`webhooks.go`](../internal/manifest/webhooks.go), [`artifacts.go`](../internal/manifest/artifacts.go), [`main_bundle.go`](../internal/manifest/main_bundle.go), [`inject.go`](../internal/manifest/inject.go), [`previewslice.go`](../internal/manifest/previewslice.go), [`rewrite_objects.go`](../internal/manifest/rewrite_objects.go), [`transform_cr.go`](../internal/manifest/transform_cr.go) | `Bundle` assembly, Kustomize execution, `manifest-only` object rewriting, `transform-cr` offline CR rewriting, PSA-restricted Deployment normalization + `apiproxy` injection, webhooks, gzipped `BundleConfigMap`, and `inject-proxy` |
 | 6 | `guardrail` | [`validate.go`](../internal/guardrail/validate.go) | Shared static validator (forbidden RBAC groups/`secrets`/`*`, webhook `url` denial, conversion limits, shard invariants, PSA restricted) |
 | 7 | `apiproxy` | [`proxy.go`](../internal/apiproxy/proxy.go) | Loopback HTTPS reverse proxy (`list/watch` selector injection, single-item fail-closed 404, dynamic/direct Namespace prefix rewriting, cert reload) |
 | 8 | `build` | [`image.go`](../internal/build/image.go) | Docker arch detection, static Linux cross-build, `docker build`, `kind load` |
@@ -186,12 +187,12 @@ flowchart LR
 | [`charts/kube-apislice/`](../charts/kube-apislice/) | Production Helm Chart (`values.yaml`, `values.schema.json`, `templates/`) |
 | [`examples/app-operator/`](../examples/app-operator/) | Multi-CRD, 2-webhook, Kustomize overlay test target |
 | [`examples/vanilla-operator/`](../examples/vanilla-operator/) | Unmodified Kubebuilder-style Operator (`group` & `shard` proofs) |
-| [`e2e/e2e_test.go`](../e2e/e2e_test.go) | Isolated `kind` E2E suite Proofs #1–#11 (paired with `e2e/fixtures/pr-*.patch`) |
+| [`e2e/e2e_test.go`](../e2e/e2e_test.go) | Isolated `kind` E2E suite Proofs #1–#12 (paired with `e2e/fixtures/pr-*.patch`) |
 | [`schemas/apislice.schema.json`](../schemas/apislice.schema.json) | Draft 2020-12 JSON Schema for `apislice.yaml` |
 | [`packaging/`](../packaging/) & [`scripts/render_release_packages.py`](../scripts/render_release_packages.py) | Krew / Homebrew templates and release checksum renderer |
 | [`.github/workflows/`](../.github/workflows/) | `ci.yaml`, `security.yaml`, `release.yaml`, `apislice-preview.yaml` |
 
-### E2E Proof #1–#11 Index ([`e2e/e2e_test.go`](../e2e/e2e_test.go))
+### E2E Proof #1–#12 Index ([`e2e/e2e_test.go`](../e2e/e2e_test.go))
 
 - **#1–#4**: Multi-CRD + Kustomize + ApplySet prune + 5 VAPs + 22-case matrix + shared `staging-policy-controller` + 2-phase teardown & `DeleteStalled` ([`pr-a.patch`](../e2e/fixtures/pr-a.patch), [`pr-b.patch`](../e2e/fixtures/pr-b.patch))
 - **#5**: `--mode=auto` label sharding & shared CRD protection ([`pr-shard.patch`](../e2e/fixtures/pr-shard.patch))
@@ -201,6 +202,7 @@ flowchart LR
 - **#9**: Helm Chart live API-server Server-Side Apply dry-run validation
 - **#10**: Zero-code-change [`examples/vanilla-operator/`](../examples/vanilla-operator/) in both `group` and `shard` modes
 - **#11**: `PreviewSlice` + `apiProxy` + `NetworkPolicy` + `logs --container=apislice-apiproxy` + `status --from-previewslice --events --markdown`
+- **#12**: `rewriteStrategy: manifest-only` multi-API-group (`apps.spoke.example.io` + `net.spoke.example.io`) + `--manifest-source` + preserved webhook path + `apislice transform-cr` + read-only `extraAllowedResources` (`storage.k8s.io:storageclasses:readonly`)
 
 ---
 

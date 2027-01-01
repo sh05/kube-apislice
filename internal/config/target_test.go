@@ -525,3 +525,28 @@ crds:
 		t.Fatalf("expected invalid rewriteStrategy error, got: %v", err)
 	}
 }
+
+func TestParseAllowedExtraResourcesFlagReadOnly(t *testing.T) {
+	got, err := ParseAllowedExtraResourcesFlag("batch:jobs,storage.k8s.io:storageclasses:readonly,:nodes:READONLY,batch:cronjobs,storage.k8s.io:storageclasses:readonly")
+	if err != nil {
+		t.Fatalf("ParseAllowedExtraResourcesFlag: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 grouped rules, got %d: %+v", len(got), got)
+	}
+	if got[0].APIGroup != "batch" || got[0].ReadOnly || strings.Join(got[0].Resources, ",") != "jobs,cronjobs" {
+		t.Fatalf("unexpected rule[0]: %+v", got[0])
+	}
+	if got[1].APIGroup != "storage.k8s.io" || !got[1].ReadOnly || strings.Join(got[1].Resources, ",") != "storageclasses" {
+		t.Fatalf("unexpected rule[1]: %+v", got[1])
+	}
+	if got[2].APIGroup != "" || !got[2].ReadOnly || strings.Join(got[2].Resources, ",") != "nodes" {
+		t.Fatalf("unexpected rule[2]: %+v", got[2])
+	}
+
+	for _, bad := range []string{"a:b:write", "a:b:c:d", "a:b:read only", "a::readonly", "single"} {
+		if _, err := ParseAllowedExtraResourcesFlag(bad); err == nil {
+			t.Fatalf("expected error for %q, got nil", bad)
+		}
+	}
+}

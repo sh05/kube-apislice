@@ -162,45 +162,61 @@ func envOrDefault(key, def string) string {
 	return def
 }
 
-// ParseAllowedExtraResourcesFlag parses comma-separated "<group>:<resource>" entries
-// (e.g. "batch:jobs,networking.k8s.io:ingresses") for platform-approved extra RBAC permissions.
+// ParseAllowedExtraResourcesFlag parses comma-separated "<group>:<resource>[:readonly]" entries
+// (e.g. "batch:jobs,storage.k8s.io:storageclasses:readonly,:nodes:readonly") for platform-approved extra RBAC permissions.
 func ParseAllowedExtraResourcesFlag(raw string) ([]AllowedResourceRule, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, nil
 	}
-	byGroup := map[string][]string{}
-	seen := map[string]map[string]bool{}
-	var order []string
+	type ruleKey struct {
+		group    string
+		readOnly bool
+	}
+	byKey := map[ruleKey][]string{}
+	seen := map[ruleKey]map[string]bool{}
+	var order []ruleKey
 	for _, entry := range strings.Split(trimmed, ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
 		}
-		parts := strings.SplitN(entry, ":", 2)
-		if len(parts) != 2 {
-			return nil, fmt.Errorf("invalid allowed-extra-resources entry %q (expected <group>:<resource>)", entry)
+		parts := strings.Split(entry, ":")
+		if len(parts) < 2 || len(parts) > 3 {
+			return nil, fmt.Errorf("invalid allowed-extra-resources entry %q (expected <group>:<resource> or <group>:<resource>:readonly)", entry)
 		}
 		group := strings.TrimSpace(parts[0])
 		res := strings.TrimSpace(parts[1])
+		readOnly := false
+		if len(parts) == 3 {
+			modeTok := strings.TrimSpace(parts[2])
+			if strings.ContainsAny(modeTok, " \t\r\n") {
+				return nil, fmt.Errorf("invalid allowed-extra-resources entry %q: whitespace is forbidden", entry)
+			}
+			if !strings.EqualFold(modeTok, "readonly") {
+				return nil, fmt.Errorf("invalid allowed-extra-resources entry %q: third segment must be \"readonly\"", entry)
+			}
+			readOnly = true
+		}
 		if res == "" {
 			return nil, fmt.Errorf("invalid allowed-extra-resources entry %q: resource name is required", entry)
 		}
 		if strings.ContainsAny(group, " \t\r\n") || strings.ContainsAny(res, " \t\r\n") {
 			return nil, fmt.Errorf("invalid allowed-extra-resources entry %q: whitespace is forbidden", entry)
 		}
-		if seen[group] == nil {
-			seen[group] = map[string]bool{}
-			order = append(order, group)
+		k := ruleKey{group: group, readOnly: readOnly}
+		if seen[k] == nil {
+			seen[k] = map[string]bool{}
+			order = append(order, k)
 		}
-		if !seen[group][res] {
-			seen[group][res] = true
-			byGroup[group] = append(byGroup[group], res)
+		if !seen[k][res] {
+			seen[k][res] = true
+			byKey[k] = append(byKey[k], res)
 		}
 	}
 	out := make([]AllowedResourceRule, 0, len(order))
-	for _, g := range order {
-		out = append(out, AllowedResourceRule{APIGroup: g, Resources: byGroup[g]})
+	for _, k := range order {
+		out = append(out, AllowedResourceRule{APIGroup: k.group, Resources: byKey[k], ReadOnly: k.readOnly})
 	}
 	return out, nil
 }
@@ -685,6 +701,7 @@ func ValidateAPIProxyConfig(p *APIProxyConfig) error {
 type AllowedResourceRule struct {
 	APIGroup  string   `json:"apiGroup"`
 	Resources []string `json:"resources"`
+	ReadOnly  bool     `json:"readOnly,omitempty"`
 }
 
 // TargetConfig describes the API-dependent slice contract managed by apislice (apislice.yaml).

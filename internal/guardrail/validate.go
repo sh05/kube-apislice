@@ -22,8 +22,7 @@ import (
 	"github.com/sh05/kube-apislice/internal/manifest"
 )
 
-var forbiddenRBACGroups = map[string]bool{
-	"apiextensions.k8s.io":         true,
+var alwaysForbiddenRBACGroups = map[string]bool{
 	"admissionregistration.k8s.io": true,
 	"rbac.authorization.k8s.io":    true,
 	"certificates.k8s.io":          true,
@@ -31,15 +30,27 @@ var forbiddenRBACGroups = map[string]bool{
 	"authentication.k8s.io":        true,
 	"authorization.k8s.io":         true,
 	"flowcontrol.apiserver.k8s.io": true,
-	"node.k8s.io":                  true,
-	"scheduling.k8s.io":            true,
-	"storage.k8s.io":               true,
 	"*":                            true,
 }
 
-func isForbiddenResource(apiGroup, resource string) bool {
+var readOnlyEligibleRBACGroups = map[string]bool{
+	"apiextensions.k8s.io": true,
+	"storage.k8s.io":       true,
+	"scheduling.k8s.io":    true,
+	"node.k8s.io":          true,
+}
+
+type rbacAccess int
+
+const (
+	accessNone rbacAccess = iota
+	accessReadOnly
+	accessReadWrite
+)
+
+func isAlwaysForbiddenResource(apiGroup, resource string) bool {
 	r := strings.ToLower(strings.TrimSpace(resource))
-	if r == "*" || strings.Contains(r, "*") || r == "secrets" {
+	if r == "*" || strings.Contains(r, "*") || r == "secrets" || strings.HasPrefix(r, "secrets/") {
 		return true
 	}
 	for _, suffix := range []string{"/token", "/exec", "/attach", "/portforward", "/proxy", "/finalize"} {
@@ -49,11 +60,37 @@ func isForbiddenResource(apiGroup, resource string) bool {
 	}
 	if apiGroup == "" {
 		switch r {
-		case "serviceaccounts", "nodes", "nodes/status", "persistentvolumes":
+		case "serviceaccounts", "nodes/status":
 			return true
 		}
 	}
 	return false
+}
+
+func isReadOnlyEligibleCoreResource(apiGroup, resource string) bool {
+	if apiGroup != "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(resource)) {
+	case "nodes", "persistentvolumes":
+		return true
+	default:
+		return false
+	}
+}
+
+func isReadOnlyVerbs(verbs []string) bool {
+	if len(verbs) == 0 {
+		return false
+	}
+	for _, v := range verbs {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "get", "list", "watch":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // ValidationError collects all guardrail violations found in an apislice bundle.
@@ -792,19 +829,19 @@ func validateRBAC(
 	systemNS string,
 	add func(string, ...any),
 ) {
-	allowedResources := map[string]map[string]bool{
+	allowedResources := map[string]map[string]rbacAccess{
 		"": {
-			"namespaces":     true,
-			"services":       true,
-			"configmaps":     true,
-			"resourcequotas": true,
-			"events":         true,
+			"namespaces":     accessReadWrite,
+			"services":       accessReadWrite,
+			"configmaps":     accessReadWrite,
+			"resourcequotas": accessReadWrite,
+			"events":         accessReadWrite,
 		},
 		"apps": {
-			"deployments": true,
+			"deployments": accessReadWrite,
 		},
 		"coordination.k8s.io": {
-			"leases": true,
+			"leases": accessReadWrite,
 		},
 	}
 	for _, e := range expectedCRDs {
@@ -813,39 +850,52 @@ func validateRBAC(
 			g = e.BaseGroup
 		}
 		if allowedResources[g] == nil {
-			allowedResources[g] = map[string]bool{}
+			allowedResources[g] = map[string]rbacAccess{}
 		}
-		allowedResources[g][e.Plural] = true
-		allowedResources[g][e.Plural+"/status"] = true
-		allowedResources[g][e.Plural+"/finalizers"] = true
+		allowedResources[g][e.Plural] = accessReadWrite
+		allowedResources[g][e.Plural+"/status"] = accessReadWrite
+		allowedResources[g][e.Plural+"/finalizers"] = accessReadWrite
 	}
 	// Ensure every target group (or base group in shard mode) exists in the map even when expectedCRDs is empty.
 	if mode == config.ModeShard {
 		for _, bg := range gm.BaseGroups() {
 			if allowedResources[bg] == nil {
-				allowedResources[bg] = map[string]bool{}
+				allowedResources[bg] = map[string]rbacAccess{}
 			}
 		}
 	} else {
 		for _, tg := range gm.TargetGroups() {
 			if allowedResources[tg] == nil {
-				allowedResources[tg] = map[string]bool{}
+				allowedResources[tg] = map[string]rbacAccess{}
 			}
 		}
 	}
-	// Merge declared extra allowed resources while refusing forbidden groups/resources/wildcards.
+	// Merge declared extra allowed resources while refusing always-forbidden groups/resources/wildcards.
+	// Read-only-eligible cluster groups/resources are unlocked strictly for read-only (get/list/watch) grants.
 	for _, extra := range opts.ExtraAllowedResources {
-		if forbiddenRBACGroups[extra.APIGroup] || (mode == config.ModeGroup && gm.HasBaseGroup(extra.APIGroup)) {
+		if alwaysForbiddenRBACGroups[extra.APIGroup] || (mode == config.ModeGroup && gm.HasBaseGroup(extra.APIGroup)) {
+			continue
+		}
+		if readOnlyEligibleRBACGroups[extra.APIGroup] && !extra.ReadOnly {
 			continue
 		}
 		if allowedResources[extra.APIGroup] == nil {
-			allowedResources[extra.APIGroup] = map[string]bool{}
+			allowedResources[extra.APIGroup] = map[string]rbacAccess{}
 		}
 		for _, r := range extra.Resources {
-			if isForbiddenResource(extra.APIGroup, r) {
+			if isAlwaysForbiddenResource(extra.APIGroup, r) {
 				continue
 			}
-			allowedResources[extra.APIGroup][r] = true
+			if isReadOnlyEligibleCoreResource(extra.APIGroup, r) && !extra.ReadOnly {
+				continue
+			}
+			level := accessReadWrite
+			if extra.ReadOnly || readOnlyEligibleRBACGroups[extra.APIGroup] || isReadOnlyEligibleCoreResource(extra.APIGroup, r) {
+				level = accessReadOnly
+			}
+			if level > allowedResources[extra.APIGroup][r] {
+				allowedResources[extra.APIGroup][r] = level
+			}
 		}
 	}
 
@@ -867,7 +917,7 @@ func validateRBAC(
 				add("%s rules[%d]: apiGroups must not be empty", owner, i)
 			}
 			for _, g := range rule.APIGroups {
-				if forbiddenRBACGroups[g] {
+				if alwaysForbiddenRBACGroups[g] {
 					add("%s rules[%d]: forbidden apiGroup %q", owner, i, g)
 					continue
 				}
@@ -877,16 +927,29 @@ func validateRBAC(
 				}
 				allowedRes, ok := allowedResources[g]
 				if !ok {
-					add("%s rules[%d]: apiGroup %q is not in preview allowlist", owner, i, g)
+					if readOnlyEligibleRBACGroups[g] {
+						add("%s rules[%d]: forbidden apiGroup %q (only allowed via explicit readOnly extraAllowedResources)", owner, i, g)
+					} else {
+						add("%s rules[%d]: apiGroup %q is not in preview allowlist", owner, i, g)
+					}
 					continue
 				}
 				for _, res := range rule.Resources {
 					if res == "*" {
 						add("%s rules[%d]: wildcard resource \"*\" is forbidden", owner, i)
-					} else if isForbiddenResource(g, res) {
+					} else if isAlwaysForbiddenResource(g, res) {
 						add("%s rules[%d]: resource %q in apiGroup %q is forbidden", owner, i, res, g)
-					} else if !allowedRes[res] {
-						add("%s rules[%d]: resource %q in apiGroup %q is not in preview allowlist", owner, i, res, g)
+					} else {
+						access := allowedRes[res]
+						if access == accessNone {
+							if isReadOnlyEligibleCoreResource(g, res) {
+								add("%s rules[%d]: resource %q in apiGroup %q is forbidden (only allowed via explicit readOnly extraAllowedResources)", owner, i, res, g)
+							} else {
+								add("%s rules[%d]: resource %q in apiGroup %q is not in preview allowlist", owner, i, res, g)
+							}
+						} else if access == accessReadOnly && !isReadOnlyVerbs(rule.Verbs) {
+							add("%s rules[%d]: resource %q in apiGroup %q is restricted to read-only verbs (get, list, watch), got %v", owner, i, res, g, rule.Verbs)
+						}
 					}
 				}
 			}

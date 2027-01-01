@@ -508,6 +508,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			"--set", "operator.maxActiveSlices=5",
 			"--set", "operator.maxConcurrentReconciles=6",
 			"--set", "operator.allowedExtraResources[0]=batch:jobs",
+			"--set", "operator.allowedExtraResources[1]=storage.k8s.io:storageclasses:readonly",
 			"--set", "operator.allowedProxyImages[0]=ghcr.io/my-org/",
 			"--set-string", "operator.podAnnotations.example\\.io/scrape=true",
 			"--set", "operator.extraEnv[0].name=LOG_LEVEL",
@@ -530,7 +531,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			t.Fatalf("helm template failed: err=%v\n%s", err, string(out))
 		}
 		tmplStr := string(out)
-		for _, want := range []string{"ghcr-creds", "LOG_LEVEL", "nodeSelector:", "tolerations:", "affinity:", "example.io/scrape", "APISLICE_NAMESPACE", "apislice-state-guard", "--max-concurrent-reconciles=6", "--allowed-extra-resources=batch:jobs", "--allowed-proxy-images=ghcr.io/my-org/", "--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`, "< 14400", `"*/*"`, `"statefulsets"`, `"certificates"`} {
+		for _, want := range []string{"ghcr-creds", "LOG_LEVEL", "nodeSelector:", "tolerations:", "affinity:", "example.io/scrape", "APISLICE_NAMESPACE", "apislice-state-guard", "--max-concurrent-reconciles=6", "--allowed-extra-resources=batch:jobs,storage.k8s.io:storageclasses:readonly", "--allowed-proxy-images=ghcr.io/my-org/", "--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`, "< 14400", `"*/*"`, `"statefulsets"`, `"certificates"`} {
 			if !strings.Contains(tmplStr, want) {
 				t.Fatalf("helm template missing %q", want)
 			}

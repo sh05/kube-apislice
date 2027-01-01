@@ -1581,6 +1581,10 @@ operator:
   webhookServiceName: injectable-operator-webhook
   webhookTLSSecretName: injectable-operator-webhook-tls
   healthPort: 8081
+extraAllowedResources:
+  - apiGroup: storage.k8s.io
+    resources: [storageclasses]
+    readOnly: true
 `
 		if err := os.WriteFile(filepath.Join(contractDir, "apislice.yaml"), []byte(contractYAML), 0o644); err != nil {
 			t.Fatal(err)
@@ -1683,6 +1687,9 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get", "list", "watch"]
 ---
 apiVersion: apps/v1
 kind: Deployment

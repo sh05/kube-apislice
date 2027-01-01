@@ -49,6 +49,7 @@ baseGroup: widgets.example.io
 
 crds:
   - kind: Widget
+    # group: net.example.io  # 任意: 複数 API Group Operator で baseGroup を上書き
     plural: widgets
     versions:
       - v1alpha1
@@ -72,7 +73,10 @@ operator:
   # extraPodLabels: {}
 
 # 任意: Controller が必要とする非禁止 RBAC リソースを追加許可
-# （禁止 API Group、group モード時の baseGroup、secrets、'*' は上書き不可）
+# Read-Only 対象クラスタグループ／リソース（storage.k8s.io, scheduling.k8s.io, node.k8s.io,
+# apiextensions.k8s.io, core nodes/persistentvolumes）は readOnly: true（get/list/watch のみ）必須。
+# PreviewSlice Operator 利用時は --allowed-extra-resources=<group>:<resource>[:readonly] でも許可が必要。
+# （常時禁止グループ、group モード時の baseGroup、secrets、'*' は Read-Only でも上書き不可）
 extraAllowedResources: []
 
 kustomize:
@@ -175,6 +179,42 @@ spec:
 3. **Controller-runtime `Predicate` + Cache selector**: `os.Getenv("APISLICE_SHARDING_ENABLED") == "true"` のときのみ、`main` 側で `apislice.sh05.dev/preview-id` 付きオブジェクトを除外します。
 
 完全なリファレンス実装とユニットテストは [`examples/app-operator/internal/controller/shard.go`](../examples/app-operator/internal/controller/shard.go) を参照してください。
+
+### Option C: `manifest-only` モード（マニフェストリポジトリ分離 / Hub-Spoke / 事前ビルド済み注入可能 Operator）
+
+マニフェストが別リポジトリに分かれている場合や、Operator バイナリが実行時に `APISLICE_TARGET_GROUPS` を受け取る場合（Go AST 書き換え・`controller-gen` 不要）は、`apislice.yaml` に `rewriteStrategy: manifest-only` を設定し `--manifest-source` を指定します。
+
+```yaml
+apiVersion: apislice.sh05.dev/v1alpha1
+kind: SliceConfig
+name: spoke-operator
+defaultMode: group
+rewriteStrategy: manifest-only
+# manifestSource: ../manifests-repo  # 任意: apislice.yaml からの相対パスデフォルト
+baseGroup: apps.spoke.example.io
+crds:
+  - kind: SpokeApp
+    plural: spokeapps
+    versions: [v1alpha1]
+  - group: net.spoke.example.io
+    kind: SpokeRoute
+    plural: spokeroutes
+    versions: [v1alpha1]
+```
+
+```bash
+# 事前ビルド済みイメージで展開（Go AST 書き換え・controller-gen・docker build をスキップ）
+apislice apply --id pr-123 \
+  --source ./contract \
+  --manifest-source ./manifests-repo \
+  --image ghcr.io/org/spoke-operator:pr-123 \
+  --kubeconfig /path/to/staging-kubeconfig.yaml --context staging-ctx
+
+# 複数ドキュメント CR YAML をオフライン変換（group 時は apiVersion 書き換え、shard 時はラベル付与）
+apislice transform-cr --id pr-123 --source ./contract --prefix-namespaces --input raw-crs.yaml --output slice-crs.yaml
+```
+
+`manifest-only` モードでは CRD・ClusterRole・Webhook の `name` / `rules[*].apiGroups`・サンプル CR を書き換えつつ **Webhook の `clientConfig.service.path` を保持** するため、事前ビルド済みハンドラをそのまま活かせます。描画済みマニフェストのそれ以外の行は引き続き `ResidualAuditWithOptions` で元グループ残留ゼロを検証します。
 
 ---
 
