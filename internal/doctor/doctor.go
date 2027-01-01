@@ -129,6 +129,8 @@ func Run(ctx context.Context, opts Options) Report {
 	// 3. controller-gen
 	if cgPath, ok := findExecutable(opts.ControllerGenPath, filepath.Join("bin", "controller-gen"), lookPath); ok {
 		add(Check{Name: "controller-gen", Status: StatusPass, Message: fmt.Sprintf("found controller-gen at %s", cgPath)})
+	} else if target != nil && target.EffectiveRewriteStrategy() == config.RewriteStrategyManifestOnly {
+		add(Check{Name: "controller-gen", Status: StatusPass, Message: "controller-gen not required (rewriteStrategy=manifest-only)"})
 	} else {
 		add(Check{
 			Name:        "controller-gen",

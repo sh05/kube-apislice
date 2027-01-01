@@ -184,9 +184,23 @@ func deriveResidualGroupMap(target *config.TargetConfig, targetGroup string) con
 	return config.NewGroupMapFromPairs([]config.GroupPair{{BaseGroup: target.BaseGroup, TargetGroup: targetGroup}})
 }
 
+// ResidualAuditOptions configures optional ResidualAudit scoping for manifest-only pipelines.
+type ResidualAuditOptions struct {
+	// RenderedOnly skips scanning outputDir on disk and audits renderedManifests strictly.
+	RenderedOnly bool
+	// PreserveWebhookPaths exempts webhook clientConfig.service.path (and matching `path: /...`
+	// lines in rendered webhook YAML) so pre-built operators keep their hardcoded HTTP routes.
+	PreserveWebhookPaths bool
+}
+
 // ResidualAudit independently checks that no unconverted baseGroup references remain in outputDir
 // or renderedManifests (respecting target.SharedContractAllowlist).
 func ResidualAudit(outputDir string, target *config.TargetConfig, targetGroup string, renderedManifests map[string][]byte) (*ResidualAuditReport, error) {
+	return ResidualAuditWithOptions(outputDir, target, targetGroup, renderedManifests, ResidualAuditOptions{})
+}
+
+// ResidualAuditWithOptions runs ResidualAudit with optional RenderedOnly and PreserveWebhookPaths settings.
+func ResidualAuditWithOptions(outputDir string, target *config.TargetConfig, targetGroup string, renderedManifests map[string][]byte, opts ResidualAuditOptions) (*ResidualAuditReport, error) {
 	gm := deriveResidualGroupMap(target, targetGroup)
 	pairs := gm.PairsLongestFirst()
 
@@ -195,28 +209,30 @@ func ResidualAudit(outputDir string, target *config.TargetConfig, targetGroup st
 		TargetGroup: gm.TargetGroupsCSV(),
 	}
 
-	// 1. Structured YAML checks across all declared manifest directories.
-	if err := checkStructuredDirs(outputDir, target, gm, pairs, report); err != nil {
-		return nil, fmt.Errorf("structured audit: %w", err)
-	}
+	if !opts.RenderedOnly {
+		// 1. Structured YAML checks across all declared manifest directories.
+		if err := checkStructuredDirs(outputDir, target, gm, pairs, opts, report); err != nil {
+			return nil, fmt.Errorf("structured audit: %w", err)
+		}
 
-	// 2. Full line-by-line scan across outputDir (Go + YAML, excluding apislice.yaml / preview-target.yaml).
-	files, err := collectFiles(outputDir)
-	if err != nil {
-		return nil, fmt.Errorf("walk outputDir: %w", err)
-	}
-	for _, rel := range files {
-		if config.IsConfigFile(rel) || strings.HasSuffix(rel, "_test.go") {
-			continue
-		}
-		if !strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, ".yaml") && !strings.HasSuffix(rel, ".yml") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(outputDir, rel))
+		// 2. Full line-by-line scan across outputDir (Go + YAML, excluding apislice.yaml / preview-target.yaml).
+		files, err := collectFiles(outputDir)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("walk outputDir: %w", err)
 		}
-		scanTextLines(rel, string(data), pairs, target.SharedContractAllowlist, report)
+		for _, rel := range files {
+			if config.IsConfigFile(rel) || strings.HasSuffix(rel, "_test.go") {
+				continue
+			}
+			if !strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, ".yaml") && !strings.HasSuffix(rel, ".yml") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(outputDir, rel))
+			if err != nil {
+				return nil, err
+			}
+			scanTextLines(rel, string(data), pairs, target.SharedContractAllowlist, false, report)
+		}
 	}
 
 	// 3. Rendered manifests (both structured and full text scan).
@@ -228,14 +244,16 @@ func ResidualAudit(outputDir string, target *config.TargetConfig, targetGroup st
 	for _, name := range manifestKeys {
 		data := renderedManifests[name]
 		displayName := "rendered:" + name
-		checkStructuredBytes(displayName, data, target, gm, pairs, report)
-		scanTextLines(displayName, string(data), pairs, target.SharedContractAllowlist, report)
+		checkStructuredBytes(displayName, data, target, gm, pairs, opts, report)
+		skipWebhookPathLines := opts.PreserveWebhookPaths &&
+			(name == "50-validatingwebhook.yaml" || name == "51-mutatingwebhook.yaml")
+		scanTextLines(displayName, string(data), pairs, target.SharedContractAllowlist, skipWebhookPathLines, report)
 	}
 
 	return report, nil
 }
 
-func checkStructuredDirs(outputDir string, target *config.TargetConfig, gm config.GroupMap, pairs []config.GroupPair, report *ResidualAuditReport) error {
+func checkStructuredDirs(outputDir string, target *config.TargetConfig, gm config.GroupMap, pairs []config.GroupPair, opts ResidualAuditOptions, report *ResidualAuditReport) error {
 	seen := map[string]bool{}
 	for _, sub := range target.ManifestDirs {
 		dir := filepath.Join(outputDir, filepath.Clean(sub))
@@ -265,7 +283,7 @@ func checkStructuredDirs(outputDir string, target *config.TargetConfig, gm confi
 			if err != nil {
 				return err
 			}
-			checkStructuredBytes(rel, data, target, gm, pairs, report)
+			checkStructuredBytes(rel, data, target, gm, pairs, opts, report)
 			return nil
 		}); err != nil {
 			return err
@@ -274,7 +292,7 @@ func checkStructuredDirs(outputDir string, target *config.TargetConfig, gm confi
 	return nil
 }
 
-func checkStructuredBytes(file string, data []byte, target *config.TargetConfig, gm config.GroupMap, pairs []config.GroupPair, report *ResidualAuditReport) {
+func checkStructuredBytes(file string, data []byte, target *config.TargetConfig, gm config.GroupMap, pairs []config.GroupPair, opts ResidualAuditOptions, report *ResidualAuditReport) {
 	docs, err := splitYAMLDocuments(data)
 	if err != nil {
 		return
@@ -333,14 +351,14 @@ func checkStructuredBytes(file string, data []byte, target *config.TargetConfig,
 			var vwc admissionregistrationv1.ValidatingWebhookConfiguration
 			if err := yaml.Unmarshal(doc, &vwc); err == nil {
 				for i, wh := range vwc.Webhooks {
-					checkWebhookResidual(file, i, wh.Name, wh.ClientConfig.Service, wh.Rules, gm, pairs, report)
+					checkWebhookResidual(file, i, wh.Name, wh.ClientConfig.Service, wh.Rules, gm, pairs, opts.PreserveWebhookPaths, report)
 				}
 			}
 		case "MutatingWebhookConfiguration":
 			var mwc admissionregistrationv1.MutatingWebhookConfiguration
 			if err := yaml.Unmarshal(doc, &mwc); err == nil {
 				for i, wh := range mwc.Webhooks {
-					checkWebhookResidual(file, i, wh.Name, wh.ClientConfig.Service, wh.Rules, gm, pairs, report)
+					checkWebhookResidual(file, i, wh.Name, wh.ClientConfig.Service, wh.Rules, gm, pairs, opts.PreserveWebhookPaths, report)
 				}
 			}
 		default:
@@ -363,6 +381,7 @@ func checkWebhookResidual(
 	rules []admissionregistrationv1.RuleWithOperations,
 	gm config.GroupMap,
 	pairs []config.GroupPair,
+	preserveWebhookPaths bool,
 	report *ResidualAuditReport,
 ) {
 	if hasResidualForGroups(name, pairs) {
@@ -372,7 +391,7 @@ func checkWebhookResidual(
 			Detail: fmt.Sprintf("residual base group in webhook name %q", name),
 		})
 	}
-	if svc != nil && svc.Path != nil {
+	if !preserveWebhookPaths && svc != nil && svc.Path != nil {
 		if hasResidualForGroups(*svc.Path, pairs) {
 			report.Findings = append(report.Findings, ResidualFinding{
 				File:   file,
@@ -394,9 +413,12 @@ func checkWebhookResidual(
 	}
 }
 
-func scanTextLines(file, content string, pairs []config.GroupPair, allowlist []config.AllowlistEntry, report *ResidualAuditReport) {
+func scanTextLines(file, content string, pairs []config.GroupPair, allowlist []config.AllowlistEntry, skipWebhookPathLines bool, report *ResidualAuditReport) {
 	lines := strings.Split(content, "\n")
 	for idx, line := range lines {
+		if skipWebhookPathLines && strings.HasPrefix(strings.TrimSpace(line), "path: /") {
+			continue
+		}
 		if isAllowlisted(line, allowlist) {
 			continue
 		}

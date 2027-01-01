@@ -58,11 +58,13 @@ type Bundle struct {
 
 // BuildOptions configures BuildBundle.
 type BuildOptions struct {
-	PreviewID            string
-	Mode                 config.SliceMode
-	OutputDir            string
-	Target               *config.TargetConfig
-	Image                string
+	PreviewID                 string
+	Mode                      config.SliceMode
+	RewriteStrategy           config.RewriteStrategy
+	OutputDir                 string
+	ManifestDir               string
+	Target                    *config.TargetConfig
+	Image                     string
 	TLS                       *certs.Bundle
 	ProxyTLS                  *certs.Bundle
 	CertIssuer                *config.CertIssuerRef
@@ -139,7 +141,11 @@ func BuildBundleContext(ctx context.Context, opts BuildOptions) (*Bundle, error)
 		return nil, fmt.Errorf("image is required")
 	}
 
-	art, err := loadArtifacts(ctx, opts.OutputDir, opts.Target)
+	manifestRoot := strings.TrimSpace(opts.ManifestDir)
+	if manifestRoot == "" {
+		manifestRoot = opts.OutputDir
+	}
+	art, err := loadArtifacts(ctx, manifestRoot, opts.Target)
 	if err != nil {
 		return nil, err
 	}
@@ -261,6 +267,9 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 
 	if mode == config.ModeGroup && len(art.CRDs) == 0 {
 		return nil, fmt.Errorf("no CRDs loaded for group mode")
+	}
+	if mode == config.ModeGroup && opts.RewriteStrategy == config.RewriteStrategyManifestOnly {
+		rewriteLoadedArtifacts(art, gm)
 	}
 	hasConversion := false
 	if mode == config.ModeGroup {
@@ -512,11 +521,18 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 	}
 
 	var samples []*unstructured.Unstructured
-	if opts.OutputDir != "" {
+	sampleRoot := strings.TrimSpace(opts.ManifestDir)
+	if sampleRoot == "" {
+		sampleRoot = opts.OutputDir
+	}
+	if sampleRoot != "" {
 		var err error
-		samples, err = loadSamples(filepath.Join(opts.OutputDir, opts.Target.SamplesDir()), tenantNSNames[0])
+		samples, err = loadSamples(filepath.Join(sampleRoot, opts.Target.SamplesDir()), tenantNSNames[0])
 		if err != nil {
 			return nil, err
+		}
+		if mode == config.ModeGroup && opts.RewriteStrategy == config.RewriteStrategyManifestOnly {
+			rewriteSampleCRs(samples, gm)
 		}
 		if mode == config.ModeShard {
 			for _, s := range samples {

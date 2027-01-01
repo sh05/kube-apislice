@@ -484,3 +484,44 @@ manifestDirs: [config]
 		}
 	})
 }
+
+func TestManifestOnlyConfigAndResolveSliceConfig(t *testing.T) {
+	dir := t.TempDir()
+	content := `name: manifest-only-op
+rewriteStrategy: manifest-only
+manifestSource: ../manifests
+baseGroup: apps.spoke.example.io
+crds:
+  - kind: SpokeApp
+    plural: spokeapps
+    versions: [v1alpha1]
+`
+	if err := os.WriteFile(filepath.Join(dir, TargetConfigFileName), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadTargetConfig(dir)
+	if err != nil {
+		t.Fatalf("expected manifest-only config without goReferenceFiles/manifestDirs to be valid, got: %v", err)
+	}
+	if cfg.EffectiveRewriteStrategy() != RewriteStrategyManifestOnly {
+		t.Fatalf("expected manifest-only, got %q", cfg.EffectiveRewriteStrategy())
+	}
+	resolved, err := ResolveSliceConfig(t.Context(), ResolveSliceConfigInput{
+		PreviewID:     "pr-mo",
+		Target:        cfg,
+		SourceDir:     dir,
+		RequestedMode: ModeGroup,
+	})
+	if err != nil {
+		t.Fatalf("ResolveSliceConfig: %v", err)
+	}
+	wantManifestDir := filepath.Join(dir, "..", "manifests")
+	if resolved.ManifestSourceDir != filepath.Clean(wantManifestDir) || resolved.RewriteStrategy != RewriteStrategyManifestOnly {
+		t.Fatalf("unexpected resolved manifest source/strategy: dir=%q strategy=%q", resolved.ManifestSourceDir, resolved.RewriteStrategy)
+	}
+	bad := *cfg
+	bad.RewriteStrategy = "bogus"
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "rewriteStrategy") {
+		t.Fatalf("expected invalid rewriteStrategy error, got: %v", err)
+	}
+}

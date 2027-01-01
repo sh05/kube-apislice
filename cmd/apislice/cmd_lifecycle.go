@@ -54,6 +54,9 @@ func cmdRender(ctx context.Context, args []string) error {
 		return err
 	}
 	if *buildImage {
+		if prep.RewriteStrategy == config.RewriteStrategyManifestOnly {
+			return fmt.Errorf("--build is not supported with --rewrite-strategy=manifest-only (pass a pre-built --image)")
+		}
 		fmt.Printf("building image %s from %s (mode=%s)...\n", img, prep.BuildDir, prep.Mode)
 		if err := build.BuildAndLoad(ctx, build.ImageOptions{
 			WorkDir:     prep.BuildDir,
@@ -241,7 +244,7 @@ func cmdApply(ctx context.Context, args []string) error {
 		return err
 	}
 	defer withPlatformNamespace(*sf.platformNS)()
-	if !*skipBuild {
+	if !*skipBuild && prep.RewriteStrategy != config.RewriteStrategyManifestOnly {
 		fmt.Printf("building image %s from %s (mode=%s)...\n", img, prep.BuildDir, prep.Mode)
 		if err := build.BuildAndLoad(ctx, build.ImageOptions{
 			WorkDir:     prep.BuildDir,

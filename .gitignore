@@ -3,4 +3,5 @@
 *.out
 .DS_Store
 examples/app-operator/bin/
+examples/vanilla-operator/bin/
 e2e/fixtures/demo-app/demo-app
