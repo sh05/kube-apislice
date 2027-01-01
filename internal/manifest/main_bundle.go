@@ -38,7 +38,11 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 			hasConversion = true
 			break
 		}
-		if cfg, ok := target.FindCRD(crd.Spec.Names.Plural); ok && cfg.Conversion && len(crd.Spec.Versions) > 1 {
+		cfg, ok := target.FindCRDByGroupAndPlural(crd.Spec.Group, crd.Spec.Names.Plural)
+		if !ok {
+			cfg, ok = target.FindCRD(crd.Spec.Names.Plural)
+		}
+		if ok && cfg.Conversion && len(crd.Spec.Versions) > 1 {
 			hasConversion = true
 			break
 		}
@@ -49,7 +53,9 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 	for _, crd := range art.CRDs {
 		c := crd.DeepCopy()
 		var crdCfg *config.CRDConfig
-		if cfg, ok := target.FindCRD(c.Spec.Names.Plural); ok {
+		if cfg, ok := target.FindCRDByGroupAndPlural(c.Spec.Group, c.Spec.Names.Plural); ok {
+			crdCfg = &cfg
+		} else if cfg, ok := target.FindCRD(c.Spec.Names.Plural); ok {
 			crdCfg = &cfg
 		}
 		wireCRDConversion(c, crdCfg, operatorNS, op.WebhookServiceName, caBytes, "")
@@ -91,6 +97,7 @@ func BuildMainBundle(sourceDir string, target *config.TargetConfig, image string
 		Mode:            "main",
 		BaseGroup:       target.BaseGroup,
 		TargetGroup:     target.BaseGroup,
+		GroupMap:        target.GroupMap("main", config.ModeShard),
 		NeedsWebhookTLS: needsWebhookTLS,
 		Image:           image,
 		ExtraLabels:     labels,

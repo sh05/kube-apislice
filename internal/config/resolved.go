@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -12,9 +13,11 @@ type ResolveSliceConfigInput struct {
 	PreviewID                 string
 	Target                    *TargetConfig
 	SourceDir                 string
+	ManifestSourceDir         string
 	BaseSourceDir             string
 	BaseRef                   string
 	RequestedMode             SliceMode
+	RequestedRewriteStrategy  RewriteStrategy
 	TTL                       string
 	CertTTL                   time.Duration
 	CertIssuer                *CertIssuerRef
@@ -33,8 +36,11 @@ type ResolvedSliceConfig struct {
 	PreviewID            string
 	Mode                 SliceMode
 	ModeReason           string
+	RewriteStrategy      RewriteStrategy
+	ManifestSourceDir    string
 	ChangedFiles         []string
 	TargetGroup          string
+	GroupMap             GroupMap
 	SystemNamespace      string
 	PlatformNamespace    string
 	SliceTTL             time.Duration
@@ -137,12 +143,37 @@ func ResolveSliceConfig(ctx context.Context, in ResolveSliceConfigInput) (*Resol
 		return nil, fmt.Errorf("invalid apiProxy config: %w", err)
 	}
 
+	rewriteStrategy := in.Target.EffectiveRewriteStrategy()
+	if strings.TrimSpace(string(in.RequestedRewriteStrategy)) != "" {
+		rs, err := ParseRewriteStrategy(string(in.RequestedRewriteStrategy))
+		if err != nil {
+			return nil, err
+		}
+		rewriteStrategy = rs
+	}
+
+	manifestSourceDir := strings.TrimSpace(in.ManifestSourceDir)
+	if manifestSourceDir == "" {
+		if cfgManifest := strings.TrimSpace(in.Target.ManifestSource); cfgManifest != "" {
+			if filepath.IsAbs(cfgManifest) || strings.TrimSpace(in.SourceDir) == "" {
+				manifestSourceDir = filepath.Clean(cfgManifest)
+			} else {
+				manifestSourceDir = filepath.Join(in.SourceDir, cfgManifest)
+			}
+		} else {
+			manifestSourceDir = in.SourceDir
+		}
+	}
+
 	return &ResolvedSliceConfig{
 		PreviewID:             in.PreviewID,
 		Mode:                  mode,
 		ModeReason:            modeReason,
+		RewriteStrategy:       rewriteStrategy,
+		ManifestSourceDir:     manifestSourceDir,
 		ChangedFiles:          changedFiles,
 		TargetGroup:           targetGroup,
+		GroupMap:              in.Target.GroupMap(in.PreviewID, mode),
 		SystemNamespace:       SystemNamespace(in.PreviewID),
 		PlatformNamespace:     ResolvePlatformNamespace(in.PlatformNamespace),
 		SliceTTL:              parsedTTL,

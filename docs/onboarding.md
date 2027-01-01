@@ -49,6 +49,7 @@ baseGroup: widgets.example.io
 
 crds:
   - kind: Widget
+    # group: net.example.io  # Optional: override baseGroup for multi-API-group operators
     plural: widgets
     versions:
       - v1alpha1
@@ -72,7 +73,10 @@ operator:
   # extraPodLabels: {}
 
 # Optional: extra non-forbidden RBAC resources needed by your controller
-# (never overrides forbidden groups, baseGroup in group mode, secrets, or '*')
+# Read-only-eligible cluster groups/resources (storage.k8s.io, scheduling.k8s.io, node.k8s.io,
+# apiextensions.k8s.io, core nodes/persistentvolumes) require readOnly: true (get/list/watch only).
+# In PreviewSlice Operator mode, mirror approvals via --allowed-extra-resources=<group>:<resource>[:readonly].
+# Never overrides always-forbidden groups, baseGroup in group mode, secrets, or '*'.
 extraAllowedResources: []
 
 kustomize:
@@ -175,6 +179,42 @@ spec:
 3. **Controller-runtime `Predicate` + Cache selector**: filter out `apislice.sh05.dev/preview-id` objects on `main` only when `os.Getenv("APISLICE_SHARDING_ENABLED") == "true"`.
 
 See [`examples/app-operator/internal/controller/shard.go`](../examples/app-operator/internal/controller/shard.go) for the complete reference implementation and unit tests.
+
+### Option C: Manifest-Only Mode (Multi-Repo / Hub-Spoke / Pre-Built Injectable Operators)
+
+When manifests live in a separate GitOps/manifest repository or your operator binary reads `APISLICE_TARGET_GROUPS` at runtime (no Go AST rewrite or `controller-gen` needed), set `rewriteStrategy: manifest-only` in `apislice.yaml` and pass `--manifest-source`:
+
+```yaml
+apiVersion: apislice.sh05.dev/v1alpha1
+kind: SliceConfig
+name: spoke-operator
+defaultMode: group
+rewriteStrategy: manifest-only
+# manifestSource: ../manifests-repo  # Optional default relative to apislice.yaml
+baseGroup: apps.spoke.example.io
+crds:
+  - kind: SpokeApp
+    plural: spokeapps
+    versions: [v1alpha1]
+  - group: net.spoke.example.io
+    kind: SpokeRoute
+    plural: spokeroutes
+    versions: [v1alpha1]
+```
+
+```bash
+# Deploy using pre-built image (apislice skips Go AST rewrite, controller-gen, and docker build)
+apislice apply --id pr-123 \
+  --source ./contract \
+  --manifest-source ./manifests-repo \
+  --image ghcr.io/org/spoke-operator:pr-123 \
+  --kubeconfig /path/to/staging-kubeconfig.yaml --context staging-ctx
+
+# Rewrite multi-document CR YAML offline (group apiVersion rewrite or shard label attach)
+apislice transform-cr --id pr-123 --source ./contract --prefix-namespaces --input raw-crs.yaml --output slice-crs.yaml
+```
+
+In `manifest-only` mode, `apislice` rewrites CRDs, ClusterRole rules, webhook `name`/`rules[*].apiGroups`, and sample CRs while **preserving webhook `clientConfig.service.path`** (so pre-built handlers keep matching), and `ResidualAuditWithOptions` still enforces zero leftover base groups on all other lines.
 
 ---
 

@@ -1369,3 +1369,58 @@ func TestReconcileDeleteFailedNeverAppliedSkipsFallbackRecord(t *testing.T) {
 		t.Fatalf("expected PreviewSlice removed once finalizer cleared, got err=%v phase=%q finalizers=%v", err, got.Status.Phase, got.Finalizers)
 	}
 }
+
+func TestCountLiveCRsMultiGroup(t *testing.T) {
+	ctx := context.Background()
+	listKinds := map[schema.GroupVersionResource]string{
+		{Group: "pr-mg.apps.example.io", Version: "v1alpha1", Resource: "spokeapps"}:   "SpokeAppList",
+		{Group: "pr-mg.net.example.io", Version: "v1alpha1", Resource: "spokeroutes"}: "SpokeRouteList",
+	}
+	dynClient := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds,
+		&unstructured.Unstructured{Object: map[string]any{"apiVersion": "pr-mg.apps.example.io/v1alpha1", "kind": "SpokeApp", "metadata": map[string]any{"name": "a1", "namespace": "as-pr-mg-team-alpha"}}},
+		&unstructured.Unstructured{Object: map[string]any{"apiVersion": "pr-mg.net.example.io/v1alpha1", "kind": "SpokeRoute", "metadata": map[string]any{"name": "r1", "namespace": "as-pr-mg-team-alpha"}}},
+		&unstructured.Unstructured{Object: map[string]any{"apiVersion": "pr-mg.net.example.io/v1alpha1", "kind": "SpokeRoute", "metadata": map[string]any{"name": "r2", "namespace": "as-pr-mg-team-alpha"}}},
+	)
+	r := &PreviewSliceReconciler{KubeClients: &kube.Clients{Dynamic: dynClient}}
+	rec := &state.PreviewRecord{
+		PreviewID:   "pr-mg",
+		Mode:        config.ModeGroup,
+		BaseGroup:   "apps.example.io",
+		TargetGroup: "pr-mg.apps.example.io",
+		CRDs: []state.CRDRecord{
+			{Group: "apps.example.io", TargetGroup: "pr-mg.apps.example.io", Plural: "spokeapps", StorageVersion: "v1alpha1"},
+			{Group: "net.example.io", TargetGroup: "pr-mg.net.example.io", Plural: "spokeroutes", StorageVersion: "v1alpha1"},
+		},
+	}
+	if got := r.countLiveCRs(ctx, rec); got != 3 {
+		t.Fatalf("expected 3 live CRs across two API groups, got %d", got)
+	}
+}
+
+func TestFindUnapprovedExtraResourcesAccessLevels(t *testing.T) {
+	approved := []config.AllowedResourceRule{
+		{APIGroup: "storage.k8s.io", Resources: []string{"storageclasses"}, ReadOnly: true},
+		{APIGroup: "batch", Resources: []string{"jobs"}, ReadOnly: false},
+	}
+
+	// Read-only approval permits read-only request.
+	if got := findUnapprovedExtraResources([]config.AllowedResourceRule{
+		{APIGroup: "storage.k8s.io", Resources: []string{"storageclasses"}, ReadOnly: true},
+	}, approved); len(got) != 0 {
+		t.Fatalf("expected read-only request to pass, got rejected: %v", got)
+	}
+
+	// Read-only approval rejects write request.
+	if got := findUnapprovedExtraResources([]config.AllowedResourceRule{
+		{APIGroup: "storage.k8s.io", Resources: []string{"storageclasses"}, ReadOnly: false},
+	}, approved); len(got) != 1 || !strings.Contains(got[0], "storage.k8s.io/storageclasses") {
+		t.Fatalf("expected write request to be rejected under read-only approval, got: %v", got)
+	}
+
+	// Write approval permits read-only request.
+	if got := findUnapprovedExtraResources([]config.AllowedResourceRule{
+		{APIGroup: "batch", Resources: []string{"jobs"}, ReadOnly: true},
+	}, approved); len(got) != 0 {
+		t.Fatalf("expected read-only request under write approval to pass, got rejected: %v", got)
+	}
+}

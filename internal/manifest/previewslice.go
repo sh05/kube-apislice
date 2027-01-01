@@ -219,7 +219,12 @@ func BuildPreviewSliceSubmissionWithOptions(
 				verProbes[ver] = string(b)
 			}
 		}
+		crdGroup := ""
+		if c.Group != "" && c.Group != rec.BaseGroup {
+			crdGroup = c.Group
+		}
 		crds = append(crds, platformv1alpha1.PreviewSliceCRD{
+			Group:                 crdGroup,
 			Kind:                  c.Kind,
 			Plural:                c.Plural,
 			Versions:              append([]string(nil), c.Versions...),
@@ -263,6 +268,7 @@ func BuildPreviewSliceSubmissionWithOptions(
 		extra = append(extra, platformv1alpha1.PreviewSliceAllowedResource{
 			APIGroup:  e.APIGroup,
 			Resources: append([]string(nil), e.Resources...),
+			ReadOnly:  e.ReadOnly,
 		})
 	}
 

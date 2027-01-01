@@ -406,3 +406,147 @@ func TestAllowedProxyImagesAndResolveSliceConfig(t *testing.T) {
 		t.Fatalf("unexpected ResolvedSliceConfig: %+v", resolved)
 	}
 }
+
+func TestMultiGroupTargetConfigAndGroupMap(t *testing.T) {
+	t.Run("same plural across distinct groups allowed", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `name: multi-op
+baseGroup: apps.example.io
+crds:
+  - kind: Item
+    plural: items
+    versions: [v1alpha1]
+  - group: sub.apps.example.io
+    kind: SubItem
+    plural: items
+    versions: [v1alpha1]
+goReferenceFiles: [api/...]
+manifestDirs: [config]
+`
+		if err := os.WriteFile(filepath.Join(dir, TargetConfigFileName), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadTargetConfig(dir)
+		if err != nil {
+			t.Fatalf("expected multi-group same-plural config to be valid, got: %v", err)
+		}
+		if got := strings.Join(cfg.AllBaseGroups(), ","); got != "apps.example.io,sub.apps.example.io" {
+			t.Fatalf("unexpected AllBaseGroups: %s", got)
+		}
+		gm := cfg.GroupMap("pr-mg", ModeGroup)
+		if gm.TargetGroupFor("apps.example.io") != "pr-mg.apps.example.io" || gm.TargetGroupFor("sub.apps.example.io") != "pr-mg.sub.apps.example.io" {
+			t.Fatalf("unexpected GroupMap targets: %+v", gm.Pairs())
+		}
+		pairsLF := gm.PairsLongestFirst()
+		if len(pairsLF) != 2 || pairsLF[0].BaseGroup != "sub.apps.example.io" {
+			t.Fatalf("expected longest-first pair order, got: %+v", pairsLF)
+		}
+		if _, ok := cfg.FindCRDByGroupAndPlural("sub.apps.example.io", "items"); !ok {
+			t.Fatal("FindCRDByGroupAndPlural failed for secondary group")
+		}
+		if gm.BaseGroupsCSV() != "apps.example.io,sub.apps.example.io" ||
+			gm.TargetGroupsCSV() != "pr-mg.apps.example.io,pr-mg.sub.apps.example.io" ||
+			gm.MapString() != "apps.example.io=pr-mg.apps.example.io,sub.apps.example.io=pr-mg.sub.apps.example.io" {
+			t.Fatalf("unexpected CSV/MapString outputs: base=%q target=%q map=%q", gm.BaseGroupsCSV(), gm.TargetGroupsCSV(), gm.MapString())
+		}
+		bg, ok := gm.BaseGroupFor("pr-mg.sub.apps.example.io")
+		if !ok || bg != "sub.apps.example.io" {
+			t.Fatalf("unexpected BaseGroupFor result: bg=%q ok=%v", bg, ok)
+		}
+	})
+
+	t.Run("duplicate (group, plural) and invalid crd.group rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		content := `name: bad-mg
+baseGroup: apps.example.io
+crds:
+  - group: net.example.io
+    kind: A
+    plural: routes
+    versions: [v1alpha1]
+  - group: net.example.io
+    kind: B
+    plural: routes
+    versions: [v1alpha1]
+  - group: INVALID_GROUP
+    kind: C
+    plural: cs
+    versions: [v1alpha1]
+goReferenceFiles: [api/...]
+manifestDirs: [config]
+`
+		if err := os.WriteFile(filepath.Join(dir, TargetConfigFileName), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadTargetConfig(dir)
+		if err == nil || !strings.Contains(err.Error(), "duplicated") || !strings.Contains(err.Error(), "DNS-1123 subdomain") {
+			t.Fatalf("expected duplicate (group,plural) and invalid group errors, got: %v", err)
+		}
+	})
+}
+
+func TestManifestOnlyConfigAndResolveSliceConfig(t *testing.T) {
+	dir := t.TempDir()
+	content := `name: manifest-only-op
+rewriteStrategy: manifest-only
+manifestSource: ../manifests
+baseGroup: apps.spoke.example.io
+crds:
+  - kind: SpokeApp
+    plural: spokeapps
+    versions: [v1alpha1]
+`
+	if err := os.WriteFile(filepath.Join(dir, TargetConfigFileName), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadTargetConfig(dir)
+	if err != nil {
+		t.Fatalf("expected manifest-only config without goReferenceFiles/manifestDirs to be valid, got: %v", err)
+	}
+	if cfg.EffectiveRewriteStrategy() != RewriteStrategyManifestOnly {
+		t.Fatalf("expected manifest-only, got %q", cfg.EffectiveRewriteStrategy())
+	}
+	resolved, err := ResolveSliceConfig(t.Context(), ResolveSliceConfigInput{
+		PreviewID:     "pr-mo",
+		Target:        cfg,
+		SourceDir:     dir,
+		RequestedMode: ModeGroup,
+	})
+	if err != nil {
+		t.Fatalf("ResolveSliceConfig: %v", err)
+	}
+	wantManifestDir := filepath.Join(dir, "..", "manifests")
+	if resolved.ManifestSourceDir != filepath.Clean(wantManifestDir) || resolved.RewriteStrategy != RewriteStrategyManifestOnly {
+		t.Fatalf("unexpected resolved manifest source/strategy: dir=%q strategy=%q", resolved.ManifestSourceDir, resolved.RewriteStrategy)
+	}
+	bad := *cfg
+	bad.RewriteStrategy = "bogus"
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "rewriteStrategy") {
+		t.Fatalf("expected invalid rewriteStrategy error, got: %v", err)
+	}
+}
+
+func TestParseAllowedExtraResourcesFlagReadOnly(t *testing.T) {
+	got, err := ParseAllowedExtraResourcesFlag("batch:jobs,storage.k8s.io:storageclasses:readonly,:nodes:READONLY,batch:cronjobs,storage.k8s.io:storageclasses:readonly")
+	if err != nil {
+		t.Fatalf("ParseAllowedExtraResourcesFlag: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 grouped rules, got %d: %+v", len(got), got)
+	}
+	if got[0].APIGroup != "batch" || got[0].ReadOnly || strings.Join(got[0].Resources, ",") != "jobs,cronjobs" {
+		t.Fatalf("unexpected rule[0]: %+v", got[0])
+	}
+	if got[1].APIGroup != "storage.k8s.io" || !got[1].ReadOnly || strings.Join(got[1].Resources, ",") != "storageclasses" {
+		t.Fatalf("unexpected rule[1]: %+v", got[1])
+	}
+	if got[2].APIGroup != "" || !got[2].ReadOnly || strings.Join(got[2].Resources, ",") != "nodes" {
+		t.Fatalf("unexpected rule[2]: %+v", got[2])
+	}
+
+	for _, bad := range []string{"a:b:write", "a:b:c:d", "a:b:read only", "a::readonly", "single"} {
+		if _, err := ParseAllowedExtraResourcesFlag(bad); err == nil {
+			t.Fatalf("expected error for %q, got nil", bad)
+		}
+	}
+}

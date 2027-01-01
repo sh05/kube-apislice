@@ -124,5 +124,70 @@ func TestDiscoverOperatorAndSamplesHandleMalformedYAML(t *testing.T) {
 	// Must terminate promptly instead of looping infinitely.
 	_ = discoverOperatorConfig(dir)
 	crds := []config.CRDConfig{{Kind: "Widget", Plural: "widgets", Versions: []string{"v1alpha1"}}}
-	applySampleProbeSpecs(filepath.Join(dir, "config/samples"), "widgets.example.io", crds)
+	applySampleProbeSpecs(filepath.Join(dir, "config/samples"), []string{"widgets.example.io"}, "widgets.example.io", crds)
+}
+
+func TestGenerateMultiGroup(t *testing.T) {
+	dir := t.TempDir()
+	for _, rel := range []string{"config/crd/bases", "api/apps/v1alpha1", "api/net/v1alpha1", "config/samples"} {
+		if err := os.MkdirAll(filepath.Join(dir, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	crd1 := `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: spokeapps.apps.example.io
+spec:
+  group: apps.example.io
+  names:
+    kind: SpokeApp
+    plural: spokeapps
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+`
+	crd2 := `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: spokeroutes.net.example.io
+spec:
+  group: net.example.io
+  names:
+    kind: SpokeRoute
+    plural: spokeroutes
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+`
+	if err := os.WriteFile(filepath.Join(dir, "config/crd/bases/apps.example.io_spokeapps.yaml"), []byte(crd1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config/crd/bases/net.example.io_spokeroutes.yaml"), []byte(crd2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "api/apps/v1alpha1/gv.go"), []byte("package v1alpha1\nconst GroupName = \"apps.example.io\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "api/net/v1alpha1/gv.go"), []byte("package v1alpha1\nconst GroupName = \"net.example.io\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config/samples/route.yaml"), []byte("apiVersion: net.example.io/v1alpha1\nkind: SpokeRoute\nmetadata:\n  name: r1\nspec:\n  host: a.example\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := Generate(Options{SourceDir: dir})
+	if err != nil {
+		t.Fatalf("Generate multi-group failed: %v", err)
+	}
+	if cfg.BaseGroup != "apps.example.io" || len(cfg.CRDs) != 2 {
+		t.Fatalf("unexpected baseGroup/CRDs: %+v", cfg)
+	}
+	if cfg.CRDs[0].Group != "" || cfg.CRDs[1].Group != "net.example.io" {
+		t.Fatalf("expected primary group omitted and secondary group set: %+v", cfg.CRDs)
+	}
+	if len(cfg.GoReferenceFiles) != 2 || len(cfg.CRDs[1].ProbeSpec) == 0 {
+		t.Fatalf("expected both Go ref files and secondary probeSpec discovered: refs=%v crds=%+v", cfg.GoReferenceFiles, cfg.CRDs)
+	}
 }

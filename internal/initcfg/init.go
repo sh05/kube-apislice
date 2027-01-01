@@ -42,17 +42,17 @@ func Generate(opts Options) (*config.TargetConfig, []byte, error) {
 	}
 
 	crdDir := filepath.Join(absSource, "config", "crd", "bases")
-	crds, baseGroup, err := discoverCRDs(crdDir)
+	crds, baseGroup, groups, err := discoverCRDs(crdDir)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	goRefs, err := discoverGoReferenceFiles(absSource, baseGroup)
+	goRefs, err := discoverGoReferenceFiles(absSource, groups)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(goRefs) == 0 {
-		return nil, nil, fmt.Errorf("no Go files referencing API group %q found in %s", baseGroup, absSource)
+		return nil, nil, fmt.Errorf("no Go files referencing API group(s) %v found in %s", groups, absSource)
 	}
 
 	kustomize := &config.KustomizeConfig{
@@ -69,7 +69,7 @@ func Generate(opts Options) (*config.TargetConfig, []byte, error) {
 	}
 	if dirExists(filepath.Join(absSource, "config", "samples")) {
 		kustomize.SamplesDir = "config/samples"
-		applySampleProbeSpecs(filepath.Join(absSource, "config", "samples"), baseGroup, crds)
+		applySampleProbeSpecs(filepath.Join(absSource, "config", "samples"), groups, baseGroup, crds)
 	}
 
 	cgCfg := discoverControllerGen(absSource, kustomize.RBACFile)
@@ -122,14 +122,14 @@ func Generate(opts Options) (*config.TargetConfig, []byte, error) {
 	return cfg, out, nil
 }
 
-func discoverCRDs(crdDir string) ([]config.CRDConfig, string, error) {
+func discoverCRDs(crdDir string) ([]config.CRDConfig, string, []string, error) {
 	entries, err := os.ReadDir(crdDir)
 	if err != nil {
-		return nil, "", fmt.Errorf("read CRD directory %s: %w", crdDir, err)
+		return nil, "", nil, fmt.Errorf("read CRD directory %s: %w", crdDir, err)
 	}
 
 	var crds []config.CRDConfig
-	groups := map[string]bool{}
+	groupsSet := map[string]bool{}
 
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -141,7 +141,7 @@ func discoverCRDs(crdDir string) ([]config.CRDConfig, string, error) {
 		}
 		data, err := os.ReadFile(filepath.Join(crdDir, name))
 		if err != nil {
-			return nil, "", err
+			return nil, "", nil, err
 		}
 		dec := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
 		for {
@@ -151,12 +151,12 @@ func discoverCRDs(crdDir string) ([]config.CRDConfig, string, error) {
 				break
 			}
 			if err != nil {
-				return nil, "", fmt.Errorf("decode %s: %w", name, err)
+				return nil, "", nil, fmt.Errorf("decode %s: %w", name, err)
 			}
 			if crd.Kind != "CustomResourceDefinition" || crd.Spec.Group == "" {
 				continue
 			}
-			groups[crd.Spec.Group] = true
+			groupsSet[crd.Spec.Group] = true
 
 			var versions []string
 			storageVer := ""
@@ -174,6 +174,7 @@ func discoverCRDs(crdDir string) ([]config.CRDConfig, string, error) {
 			}
 			convEnabled := crd.Spec.Conversion != nil && crd.Spec.Conversion.Strategy == apiextensionsv1.WebhookConverter
 			crds = append(crds, config.CRDConfig{
+				Group:          crd.Spec.Group,
 				Kind:           crd.Spec.Names.Kind,
 				Plural:         crd.Spec.Names.Plural,
 				Versions:       versions,
@@ -184,29 +185,35 @@ func discoverCRDs(crdDir string) ([]config.CRDConfig, string, error) {
 	}
 
 	if len(crds) == 0 {
-		return nil, "", fmt.Errorf("no CustomResourceDefinition manifests found in %s", crdDir)
+		return nil, "", nil, fmt.Errorf("no CustomResourceDefinition manifests found in %s", crdDir)
 	}
-	if len(groups) > 1 {
-		var list []string
-		for g := range groups {
-			list = append(list, g)
+	groups := make([]string, 0, len(groupsSet))
+	for g := range groupsSet {
+		groups = append(groups, g)
+	}
+	sort.Strings(groups)
+	baseGroup := groups[0]
+	for i := range crds {
+		if crds[i].Group == baseGroup {
+			crds[i].Group = ""
 		}
-		sort.Strings(list)
-		return nil, "", fmt.Errorf("multiple API groups found in %s: %v (expected a single baseGroup)", crdDir, list)
 	}
-
 	sort.Slice(crds, func(i, j int) bool {
+		gi := crds[i].EffectiveGroup(baseGroup)
+		gj := crds[j].EffectiveGroup(baseGroup)
+		if gi != gj {
+			return gi < gj
+		}
 		return crds[i].Plural < crds[j].Plural
 	})
-	var baseGroup string
-	for g := range groups {
-		baseGroup = g
-	}
-	return crds, baseGroup, nil
+	return crds, baseGroup, groups, nil
 }
 
-func discoverGoReferenceFiles(absSource, baseGroup string) ([]string, error) {
-	dashed := config.GroupDashed(baseGroup)
+func discoverGoReferenceFiles(absSource string, baseGroups []string) ([]string, error) {
+	needles := make([]string, 0, len(baseGroups)*2)
+	for _, g := range baseGroups {
+		needles = append(needles, g, config.GroupDashed(g))
+	}
 	skipDirs := map[string]bool{
 		".git":   true,
 		"vendor": true,
@@ -234,7 +241,14 @@ func discoverGoReferenceFiles(absSource, baseGroup string) ([]string, error) {
 			return err
 		}
 		text := string(data)
-		if strings.Contains(text, baseGroup) || strings.Contains(text, dashed) {
+		matched := false
+		for _, needle := range needles {
+			if needle != "" && strings.Contains(text, needle) {
+				matched = true
+				break
+			}
+		}
+		if matched {
 			rel, err := filepath.Rel(absSource, path)
 			if err != nil {
 				return err
@@ -330,14 +344,18 @@ func discoverOperatorConfig(absSource string) *config.OperatorConfig {
 	return &op
 }
 
-func applySampleProbeSpecs(sampleDir, baseGroup string, crds []config.CRDConfig) {
+func applySampleProbeSpecs(sampleDir string, baseGroups []string, defaultBaseGroup string, crds []config.CRDConfig) {
 	entries, err := os.ReadDir(sampleDir)
 	if err != nil {
 		return
 	}
-	idxByKind := map[string]int{}
+	groupSet := map[string]bool{}
+	for _, g := range baseGroups {
+		groupSet[g] = true
+	}
+	idxByGroupKind := map[string]int{}
 	for i, c := range crds {
-		idxByKind[c.Kind] = i
+		idxByGroupKind[c.EffectiveGroup(defaultBaseGroup)+"/"+c.Kind] = i
 	}
 	var names []string
 	for _, e := range entries {
@@ -365,10 +383,11 @@ func applySampleProbeSpecs(sampleDir, baseGroup string, crds []config.CRDConfig)
 				continue
 			}
 			u := unstructured.Unstructured{Object: m}
-			if u.GroupVersionKind().Group != baseGroup {
+			g := u.GroupVersionKind().Group
+			if !groupSet[g] {
 				continue
 			}
-			idx, ok := idxByKind[u.GetKind()]
+			idx, ok := idxByGroupKind[g+"/"+u.GetKind()]
 			if !ok || len(crds[idx].ProbeSpec) > 0 {
 				continue
 			}

@@ -125,6 +125,10 @@ spec:
                   properties:
                     conversionEnabled:
                       type: boolean
+                    group:
+                      description: Group optionally sets the original API group for
+                        this CRD (defaults to spec.baseGroup when omitted).
+                      type: string
                     kind:
                       type: string
                     plural:
@@ -166,6 +170,8 @@ spec:
                   properties:
                     apiGroup:
                       type: string
+                    readOnly:
+                      type: boolean
                     resources:
                       items:
                         type: string

@@ -20,14 +20,15 @@ var allSubcommands = []string{
 	"init",
 	"apiproxy",
 	"inject-proxy",
+	"transform-cr",
 	"completion",
 	"version",
 }
 
 var subcommandFlags = map[string][]string{
-	"render":       {"--id", "--out", "--source", "--base-source", "--base-ref", "--mode", "--platform-namespace", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--api-proxy", "--proxy-image", "--proxy-port", "--proxy-rewrite-namespaces", "--image", "--build", "--push", "--kind-cluster", "--dockerfile", "--main-pkg", "--binary-rel", "--platform", "--tenant-namespaces", "--controller-gen", "--emit-cr"},
-	"diff":         {"--id", "--source", "--base-source", "--base-ref", "--mode", "--platform-namespace", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--api-proxy", "--proxy-image", "--proxy-port", "--proxy-rewrite-namespaces", "--image", "--tenant-namespaces", "--controller-gen", "--json", "--markdown"},
-	"apply":        {"--id", "--source", "--base-source", "--base-ref", "--mode", "--platform-namespace", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--api-proxy", "--proxy-image", "--proxy-port", "--proxy-rewrite-namespaces", "--image", "--tenant-namespaces", "--kind-cluster", "--skip-build", "--push", "--dockerfile", "--main-pkg", "--binary-rel", "--platform", "--controller-gen", "--kubeconfig", "--context", "--work-dir"},
+	"render":       {"--id", "--out", "--source", "--manifest-source", "--base-source", "--base-ref", "--mode", "--rewrite-strategy", "--platform-namespace", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--api-proxy", "--proxy-image", "--proxy-port", "--proxy-rewrite-namespaces", "--image", "--build", "--push", "--kind-cluster", "--dockerfile", "--main-pkg", "--binary-rel", "--platform", "--tenant-namespaces", "--controller-gen", "--emit-cr"},
+	"diff":         {"--id", "--source", "--manifest-source", "--base-source", "--base-ref", "--mode", "--rewrite-strategy", "--platform-namespace", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--api-proxy", "--proxy-image", "--proxy-port", "--proxy-rewrite-namespaces", "--image", "--tenant-namespaces", "--controller-gen", "--json", "--markdown"},
+	"apply":        {"--id", "--source", "--manifest-source", "--base-source", "--base-ref", "--mode", "--rewrite-strategy", "--platform-namespace", "--ttl", "--cert-ttl", "--cert-issuer", "--enforce-psa-restricted", "--network-policy", "--api-proxy", "--proxy-image", "--proxy-port", "--proxy-rewrite-namespaces", "--image", "--tenant-namespaces", "--kind-cluster", "--skip-build", "--push", "--dockerfile", "--main-pkg", "--binary-rel", "--platform", "--controller-gen", "--kubeconfig", "--context", "--work-dir"},
 	"wait":         {"--id", "--timeout", "--platform-namespace", "--from-previewslice", "--kubeconfig", "--context", "--json"},
 	"status":       {"--id", "--events", "--platform-namespace", "--from-previewslice", "--kubeconfig", "--context", "--json", "--markdown"},
 	"list":         {"--platform-namespace", "--kubeconfig", "--context", "--json", "--markdown"},
@@ -39,6 +40,7 @@ var subcommandFlags = map[string][]string{
 	"init":         {"--source", "--out", "--name", "--force"},
 	"apiproxy":     {"--listen", "--health-addr", "--mode", "--group", "--preview-id", "--managed-namespace-prefix", "--rewrite-namespaces", "--tls-cert", "--tls-key", "--upstream", "--upstream-ca"},
 	"inject-proxy": {"--input", "--output", "--namespace", "--group", "--proxy-image", "--proxy-port", "--cert-ttl"},
+	"transform-cr": {"--id", "--mode", "--source", "--group", "--input", "--output", "--prefix-namespaces", "--namespace-map"},
 	"version":      {"--json"},
 }
 

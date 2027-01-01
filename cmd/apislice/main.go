@@ -56,6 +56,8 @@ func main() {
 		err = cmdAPIProxy(ctx, os.Args[2:])
 	case "inject-proxy":
 		err = cmdInjectProxy(os.Args[2:])
+	case "transform-cr":
+		err = cmdTransformCR(os.Args[2:])
 	case "completion":
 		err = cmdCompletion(os.Args[2:])
 	case "version", "-v", "--version":
@@ -102,16 +104,18 @@ commands:
   init         Scaffold apislice.yaml from an existing Kubebuilder / Operator SDK repo
   apiproxy     Run the loopback Kubernetes API label-sharding/namespace-prefixing reverse proxy sidecar
   inject-proxy Inject apiproxy (--mode=main) and webhook objectSelector exclusion into staging manifests
+  transform-cr Rewrite raw CR YAML streams (apiVersion/labels/namespaces) for a target slice
   completion   Generate shell completion script (bash, zsh, or fish)
   version      Print build version, commit, date, and Go runtime version`)
 }
 
 type preparedSlice struct {
-	Target         *config.TargetConfig
-	Mode           config.SliceMode
-	ModeReason     string
-	ChangedFiles   []string
-	TargetGroup    string
+	Target          *config.TargetConfig
+	Mode            config.SliceMode
+	ModeReason      string
+	RewriteStrategy config.RewriteStrategy
+	ChangedFiles    []string
+	TargetGroup     string
 	BuildDir       string
 	RewriteResult  *rewrite.RewriteResult
 	DiffReport     *rewrite.DiffAuditReport
@@ -139,12 +143,14 @@ func parseTenants(raw string) []string {
 }
 
 type prepareOptions struct {
-	ID                   string
-	SourceDir            string
-	BaseSourceDir        string
-	BaseRef              string
-	Mode                 config.SliceMode
-	WorkRoot             string
+	ID                        string
+	SourceDir                 string
+	ManifestSourceDir         string
+	BaseSourceDir             string
+	BaseRef                   string
+	Mode                      config.SliceMode
+	RewriteStrategy           config.RewriteStrategy
+	WorkRoot                  string
 	Image                string
 	ControllerGen        string
 	Tenants              []string
@@ -169,9 +175,11 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		PreviewID:                 opts.ID,
 		Target:                    target,
 		SourceDir:                 opts.SourceDir,
+		ManifestSourceDir:         opts.ManifestSourceDir,
 		BaseSourceDir:             opts.BaseSourceDir,
 		BaseRef:                   opts.BaseRef,
 		RequestedMode:             opts.Mode,
+		RequestedRewriteStrategy:  opts.RewriteStrategy,
 		TTL:                       opts.TTL,
 		CertTTL:                   opts.CertTTL,
 		CertIssuer:                opts.CertIssuer,
@@ -188,6 +196,7 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	}
 	mode := resolved.Mode
 	modeReason := resolved.ModeReason
+	rewriteStrategy := resolved.RewriteStrategy
 	changedFiles := resolved.ChangedFiles
 
 	var (
@@ -195,10 +204,15 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		diffReport     *rewrite.DiffAuditReport
 		residualReport *rewrite.ResidualAuditReport
 		bundleInputDir string
+		manifestDir    string
 		targetGroup    string
 	)
 
-	if mode == config.ModeGroup {
+	if mode == config.ModeGroup && rewriteStrategy == config.RewriteStrategyManifestOnly {
+		bundleInputDir = resolved.ManifestSourceDir
+		manifestDir = resolved.ManifestSourceDir
+		targetGroup = resolved.TargetGroup
+	} else if mode == config.ModeGroup {
 		baselineDir := filepath.Join(opts.WorkRoot, "baseline")
 		outputDir := filepath.Join(opts.WorkRoot, "rewritten")
 		rwRes, err = rewrite.Rewrite(ctx, rewrite.Options{
@@ -212,7 +226,7 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		if err != nil {
 			return nil, fmt.Errorf("rewrite: %w", err)
 		}
-		diffReport, err = rewrite.DiffAudit(baselineDir, outputDir, target.BaseGroup, rwRes.TargetGroup, target.CRDBasesDir())
+		diffReport, err = rewrite.DiffAuditGroups(baselineDir, outputDir, resolved.GroupMap, target.CRDBasesDir())
 		if err != nil {
 			return nil, fmt.Errorf("diff audit error: %w", err)
 		}
@@ -223,7 +237,8 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		bundleInputDir = outputDir
 		targetGroup = rwRes.TargetGroup
 	} else {
-		bundleInputDir = opts.SourceDir
+		bundleInputDir = resolved.ManifestSourceDir
+		manifestDir = resolved.ManifestSourceDir
 		targetGroup = target.BaseGroup
 	}
 
@@ -265,7 +280,9 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	bundle, err := manifest.BuildBundleContext(ctx, manifest.BuildOptions{
 		PreviewID:                 opts.ID,
 		Mode:                      mode,
+		RewriteStrategy:           rewriteStrategy,
 		OutputDir:                 bundleInputDir,
+		ManifestDir:               manifestDir,
 		Target:                    target,
 		Image:                     opts.Image,
 		TLS:                       tlsBundle,
@@ -288,8 +305,10 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	if err := guardrail.ValidateBundle(bundle, guardrail.ValidateOptions{
 		BaseGroup:             target.BaseGroup,
 		TargetGroup:           targetGroup,
+		GroupMap:              resolved.GroupMap,
 		PreviewID:             opts.ID,
 		Plurals:               target.AllPlurals(),
+		ExpectedCRDs:          guardrail.ExpectedCRDsFromTarget(target, resolved.GroupMap),
 		Mode:                  mode,
 		ServiceAccountName:    opCfg.ServiceAccountName,
 		DeploymentName:        opCfg.DeploymentName,
@@ -310,7 +329,14 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	}
 
 	if mode == config.ModeGroup {
-		residualReport, err = rewrite.ResidualAudit(bundleInputDir, target, targetGroup, rendered)
+		if rewriteStrategy == config.RewriteStrategyManifestOnly {
+			residualReport, err = rewrite.ResidualAuditWithOptions("", target, targetGroup, rendered, rewrite.ResidualAuditOptions{
+				RenderedOnly:         true,
+				PreserveWebhookPaths: true,
+			})
+		} else {
+			residualReport, err = rewrite.ResidualAudit(bundleInputDir, target, targetGroup, rendered)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("residual audit error: %w", err)
 		}
@@ -320,7 +346,7 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		}
 	}
 
-	crdRecords := state.NewCRDRecords(target, targetGroup)
+	crdRecords := state.NewCRDRecordsForGroups(target, resolved.GroupMap)
 	primary := target.PrimaryCRD()
 	owned := manifest.OwnedResourcesFromBundle(bundle, opCfg, resolved.CertIssuer)
 	var apiProxyRec *config.APIProxyConfig
@@ -359,10 +385,11 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	}
 
 	return &preparedSlice{
-		Target:         target,
-		Mode:           mode,
-		ModeReason:     modeReason,
-		ChangedFiles:   changedFiles,
+		Target:          target,
+		Mode:            mode,
+		ModeReason:      modeReason,
+		RewriteStrategy: rewriteStrategy,
+		ChangedFiles:    changedFiles,
 		TargetGroup:    targetGroup,
 		BuildDir:       bundleInputDir,
 		RewriteResult:  rwRes,
@@ -378,13 +405,15 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 
 
 type sliceFlags struct {
-	id             *string
-	source         *string
-	platformNS     *string
-	baseSource     *string
-	baseRef        *string
-	modeFlag       *string
-	ttl            *string
+	id              *string
+	source          *string
+	manifestSource  *string
+	platformNS      *string
+	baseSource      *string
+	baseRef         *string
+	modeFlag        *string
+	rewriteStrategy *string
+	ttl             *string
 	certTTL        *time.Duration
 	certIssuerFlag *string
 	enforcePSA     *bool
@@ -400,13 +429,15 @@ type sliceFlags struct {
 
 func registerSliceFlags(fs *flag.FlagSet) *sliceFlags {
 	return &sliceFlags{
-		id:             fs.String("id", "", "Slice ID (DNS-1123 label, 1..20 chars)"),
-		source:         fs.String("source", ".", "Source operator directory"),
-		platformNS:     fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)"),
-		baseSource:     fs.String("base-source", "", "Optional baseline operator directory for --mode=auto diff detection"),
-		baseRef:        fs.String("base-ref", "", "Optional git ref (e.g. origin/main) for --mode=auto diff detection"),
-		modeFlag:       fs.String("mode", "", "Slice mode: auto, group, or shard (defaults to apislice.yaml defaultMode, or group)"),
-		ttl:            fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)"),
+		id:              fs.String("id", "", "Slice ID (DNS-1123 label, 1..20 chars)"),
+		source:          fs.String("source", ".", "Source operator directory"),
+		manifestSource:  fs.String("manifest-source", "", "Optional external manifest/overlay repository directory (defaults to apislice.yaml manifestSource or --source)"),
+		platformNS:      fs.String("platform-namespace", "", "Platform control-plane namespace (defaults to APISLICE_NAMESPACE or apislice-system)"),
+		baseSource:      fs.String("base-source", "", "Optional baseline operator directory for --mode=auto diff detection"),
+		baseRef:         fs.String("base-ref", "", "Optional git ref (e.g. origin/main) for --mode=auto diff detection"),
+		modeFlag:        fs.String("mode", "", "Slice mode: auto, group, or shard (defaults to apislice.yaml defaultMode, or group)"),
+		rewriteStrategy: fs.String("rewrite-strategy", "", "API group rewrite strategy: go-ast or manifest-only (defaults to apislice.yaml rewriteStrategy, or go-ast)"),
+		ttl:             fs.String("ttl", "", "Optional TTL duration stored in PreviewRecord (e.g. 24h)"),
 		certTTL:        fs.Duration("cert-ttl", 0, "Optional TLS certificate lifetime (0 auto-sizes from --ttl with 6h buffer, min 24h)"),
 		certIssuerFlag: fs.String("cert-issuer", "", "Optional cert-manager ClusterIssuer (e.g. ClusterIssuer/my-ca or my-ca); omits self-signed TLS Secret"),
 		enforcePSA:     fs.Bool("enforce-psa-restricted", false, "Attach pod-security.kubernetes.io/{enforce,warn,audit}=restricted labels to slice namespaces"),
@@ -426,6 +457,14 @@ func (sf *sliceFlags) toPrepareOptions(fs *flag.FlagSet, workRoot string) (prepa
 	if strings.TrimSpace(*sf.modeFlag) != "" {
 		var err error
 		mode, err = config.ParseSliceMode(*sf.modeFlag)
+		if err != nil {
+			return prepareOptions{}, "", err
+		}
+	}
+	var rewriteStrategy config.RewriteStrategy
+	if strings.TrimSpace(*sf.rewriteStrategy) != "" {
+		var err error
+		rewriteStrategy, err = config.ParseRewriteStrategy(*sf.rewriteStrategy)
 		if err != nil {
 			return prepareOptions{}, "", err
 		}
@@ -461,9 +500,11 @@ func (sf *sliceFlags) toPrepareOptions(fs *flag.FlagSet, workRoot string) (prepa
 	return prepareOptions{
 		ID:                        *sf.id,
 		SourceDir:                 *sf.source,
+		ManifestSourceDir:         *sf.manifestSource,
 		BaseSourceDir:             *sf.baseSource,
 		BaseRef:                   *sf.baseRef,
 		Mode:                      mode,
+		RewriteStrategy:           rewriteStrategy,
 		WorkRoot:                  workRoot,
 		Image:                     img,
 		ControllerGen:             *sf.controllerGen,

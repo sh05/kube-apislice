@@ -17,6 +17,7 @@
 - **KEP-3659 ApplySet lifecycle & ordered two-phase teardown**: Supports automatic pruning, multi-CRD Kustomize overlays, `--mode=auto|group|shard`, multi-version conversion webhooks, GC CronJob, and an optional in-cluster **`PreviewSlice` Operator**.
 
 For a 5-minute setup guide on your own Kubebuilder / Operator SDK repo, see [**docs/onboarding.md**](docs/onboarding.md) ([日本語](docs/onboarding.ja.md)).
+For a codebase walkthrough and pre-`v0.1.0` reading map with Mermaid diagrams, see [**docs/codebase-guide.md**](docs/codebase-guide.md) ([日本語](docs/codebase-guide.ja.md)).
 
 ---
 
@@ -105,7 +106,7 @@ make lint          # go vet + golangci-lint v2.15.0 (all 3 modules + e2e -tags=e
 make test          # go test -race across api/internal/cmd + examples/{app,vanilla}-operator
 make build         # builds bin/apislice & bin/apislice-operator with -ldflags version metadata
 make vulncheck     # runs govulncheck across all 3 Go modules
-make e2e           # runs Proof #1-#11 on an isolated kind cluster (.tmp/kind-kubeconfig.yaml)
+make e2e           # runs Proof #1-#12 on an isolated kind cluster (.tmp/kind-kubeconfig.yaml)
 make kind-down     # removes the temporary kind cluster and kubeconfig
 ```
 
@@ -117,9 +118,9 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
 
 | Subcommand | Purpose | Key Flags |
 | --- | --- | --- |
-| `apislice render` | Offline mode resolution, API-group rewrite, dual audits, guardrail check, and manifest emission (`--source` defaults to `.`) | `--id`, `--out`, `--source`, `--platform-namespace`, `--mode=auto\|group\|shard`, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--emit-cr` |
-| `apislice diff` | Offline dry-run plan (auto-cleans temp dir) showing mode, group, TLS mode, API proxy, security posture, substitutions, and ApplySet members | `--id`, `--source`, `--platform-namespace`, `--mode`, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--json`, `--markdown` |
-| `apislice apply` | Resolve mode, build/load image, apply ApplySet bundle, and prune removed members | `--id`, `--source`, `--platform-namespace`, `--mode`, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--kubeconfig`, `--context` |
+| `apislice render` | Offline mode resolution, API-group rewrite (`go-ast` or `manifest-only`), dual audits, guardrail check, and manifest emission (`--source` defaults to `.`) | `--id`, `--out`, `--source`, `--manifest-source`, `--rewrite-strategy=go-ast\|manifest-only`, `--platform-namespace`, `--mode=auto\|group\|shard`, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--emit-cr` |
+| `apislice diff` | Offline dry-run plan (auto-cleans temp dir) showing mode, group(s), TLS mode, API proxy, security posture, substitutions, and ApplySet members | `--id`, `--source`, `--manifest-source`, `--rewrite-strategy`, `--platform-namespace`, `--mode`, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--json`, `--markdown` |
+| `apislice apply` | Resolve mode, build/load image (skipped for `manifest-only`), apply ApplySet bundle, and prune removed members | `--id`, `--source`, `--manifest-source`, `--rewrite-strategy`, `--platform-namespace`, `--mode`, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--kubeconfig`, `--context` |
 | `apislice wait` | Verify CRDs Established, full rollout, ready EndpointSlice, and tenant `DryRun=All` probes (or poll `PreviewSlice.status.phase` with `--from-previewslice`) | `--id`, `--platform-namespace`, `--from-previewslice`, `--timeout`, `--json`, `--kubeconfig`, `--context` |
 | `apislice status` | Inspect mode, ApplySetID, namespaces, CR counts per CRD, cert expiry, API proxy, controller pods, scope, recent Events, and stall diagnostics | `--id`, `--platform-namespace`, `--from-previewslice`, `--events`, `--json`, `--markdown`, `--kubeconfig`, `--context` |
 | `apislice list` | List all managed slices under the platform namespace (`apislice-system` by default) | `--platform-namespace`, `--json`, `--markdown`, `--kubeconfig`, `--context` |
@@ -131,6 +132,7 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
 | `apislice init` | Scaffold `apislice.yaml` by inspecting `config/crd/bases`, Kustomize dirs, and Go API-group references | `--source`, `--out` (`-` for stdout), `--name`, `--force` |
 | `apislice apiproxy` | Loopback Kubernetes API reverse proxy native sidecar injecting label selectors (`shard`/`main`), streaming `watch=true`, returning 404 on cross-shard item `GET`, and optional namespace prefixing | `--listen`, `--health-addr`, `--mode=shard\|main\|group`, `--group`, `--preview-id`, `--managed-namespace-prefix`, `--rewrite-namespaces`, `--tls-cert`, `--tls-key` |
 | `apislice inject-proxy` | Offline staging manifest transformer injecting `apiproxy --mode=main`, localhost TLS Secret/CA ConfigMap, and webhook `objectSelector` exclusions without touching production manifests | `--input`, `--output`, `--namespace`, `--group`, `--proxy-image`, `--proxy-port`, `--cert-ttl` |
+| `apislice transform-cr` | Offline multi-document CR YAML rewriter (`group` apiVersion rewrite or `shard` `preview-id` label attach) with optional namespace prefixing/remapping | `--id`, `--mode`, `--source`, `--group`, `--input`, `--output`, `--prefix-namespaces`, `--namespace-map` |
 | `apislice completion` | Generate shell completion script for `bash`, `zsh`, or `fish` | `<bash\|zsh\|fish>` |
 | `apislice version` | Print build version, commit, date, and Go runtime (`-v` / `--version`; operator supports `-version` and `-leader-elect`) | `--json` |
 
@@ -140,7 +142,7 @@ make kind-down     # removes the temporary kind cluster and kubeconfig
 
 1. **Strict pre-apply guardrails ([`internal/guardrail/validate.go`](internal/guardrail/validate.go))**:
    - Enforces namespace prefix fencing (`as-<id>-*`), ApplySet labels, webhook rules (`failurePolicy: Fail`, `timeoutSeconds` in `1..10`, `sideEffects: None`, `matchPolicy: Exact`, `namespaceSelector`), conversion webhook constraints, shard-mode protections, and Pod Security Admission `restricted` hardening on the slice `ServiceAccount`, `Service`, and `Deployment` (forbidding `hostNetwork`/`hostPID`/`hostIPC`/`shareProcessNamespace`, `initContainers`, `ephemeralContainers`, `hostPath`, arbitrary `Secret` mounts, `privileged`, and requiring `capabilities.drop: ["ALL"]`).
-   - Strict RBAC allowlist (`extraAllowedResources` permits declared non-forbidden resources, but can never override forbidden API groups, `baseGroup` in group mode, `secrets`, or `*`).
+   - Strict RBAC allowlist (`extraAllowedResources` permits declared non-forbidden resources; `readOnly: true` / operator `:readonly` restricts verbs to `get`/`list`/`watch` and unlocks read-only-eligible cluster resources `storage.k8s.io`, `scheduling.k8s.io`, `node.k8s.io`, `apiextensions.k8s.io`, and core `nodes`/`persistentvolumes`, but can **never** unlock always-forbidden groups, `baseGroup` in group mode, `secrets`, or `*`).
 2. **5 Platform `ValidatingAdmissionPolicy` rules ([`deploy/base/vaps.yaml`](deploy/base/vaps.yaml))**:
    - `apislice-routing-label-guard` — prevents spoofing `apislice.sh05.dev/preview-id` (supports custom operator SA names via `as-*-system:*`).
    - `apislice-namespace-fencing` — restricts slice controller namespace mutations to its own `as-<id>-*` prefix.
@@ -168,7 +170,7 @@ For the full trust-boundary analysis and 13-scenario attack matrix (including th
 
 ---
 
-## Verified E2E Suite (`make e2e` — Proofs #1–#11)
+## Verified E2E Suite (`make e2e` — Proofs #1–#12)
 
 1. **Multi-CRD + Kustomize overlay + ApplySet prune + RBAC & 5 VAPs**
 2. **Concurrent `AppWorkload` + `AppRoute` CRs & 22-case schema/webhook matrix**
@@ -181,6 +183,7 @@ For the full trust-boundary analysis and 13-scenario attack matrix (including th
 9. **Helm Chart live API-server Server-Side Apply dry-run validation (OpenAPI schemas & VAP CEL expressions)**
 10. **Zero-production-code-change [`examples/vanilla-operator/`](examples/vanilla-operator/) in BOTH `--mode=group` (zero sidecar overhead) AND `--mode=shard` (via `apislice apiproxy` native sidecar + `apislice inject-proxy` on staging `main`)**
 11. **`PreviewSlice` + `apiProxy` + `NetworkPolicy` + `apislice logs --container=apislice-apiproxy` + `apislice status --from-previewslice --events --markdown`**
+12. **`rewriteStrategy: manifest-only` multi-API-group (`apps.spoke.example.io` + `net.spoke.example.io`) + decoupled `--manifest-source` + preserved hardcoded webhook path + `apislice transform-cr` + read-only `extraAllowedResources` (`storage.k8s.io:storageclasses:readonly`)**
 
 ---
 

@@ -508,6 +508,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			"--set", "operator.maxActiveSlices=5",
 			"--set", "operator.maxConcurrentReconciles=6",
 			"--set", "operator.allowedExtraResources[0]=batch:jobs",
+			"--set", "operator.allowedExtraResources[1]=storage.k8s.io:storageclasses:readonly",
 			"--set", "operator.allowedProxyImages[0]=ghcr.io/my-org/",
 			"--set-string", "operator.podAnnotations.example\\.io/scrape=true",
 			"--set", "operator.extraEnv[0].name=LOG_LEVEL",
@@ -530,7 +531,7 @@ func TestOSSSecurityAndRenovateConfigs(t *testing.T) {
 			t.Fatalf("helm template failed: err=%v\n%s", err, string(out))
 		}
 		tmplStr := string(out)
-		for _, want := range []string{"ghcr-creds", "LOG_LEVEL", "nodeSelector:", "tolerations:", "affinity:", "example.io/scrape", "APISLICE_NAMESPACE", "apislice-state-guard", "--max-concurrent-reconciles=6", "--allowed-extra-resources=batch:jobs", "--allowed-proxy-images=ghcr.io/my-org/", "--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`, "< 14400", `"*/*"`, `"statefulsets"`, `"certificates"`} {
+		for _, want := range []string{"ghcr-creds", "LOG_LEVEL", "nodeSelector:", "tolerations:", "affinity:", "example.io/scrape", "APISLICE_NAMESPACE", "apislice-state-guard", "--max-concurrent-reconciles=6", "--allowed-extra-resources=batch:jobs,storage.k8s.io:storageclasses:readonly", "--allowed-proxy-images=ghcr.io/my-org/", "--leader-elect=true", "--max-active-slices=5", "kind: ServiceMonitor", "kind: PrometheusRule", "APISliceQuotaRejections", "apislice_operator_quota_rejections_total", "kind: PodDisruptionBudget", "kind: NetworkPolicy", `"events.k8s.io"`, `"networking.k8s.io"`, "< 14400", `"*/*"`, `"statefulsets"`, `"certificates"`} {
 			if !strings.Contains(tmplStr, want) {
 				t.Fatalf("helm template missing %q", want)
 			}
@@ -816,6 +817,7 @@ func TestBilingualDocsParityAndCIHygiene(t *testing.T) {
 		{"README.md", "README.ja.md"},
 		{filepath.Join("docs", "onboarding.md"), filepath.Join("docs", "onboarding.ja.md")},
 		{filepath.Join("docs", "threat-model.md"), filepath.Join("docs", "threat-model.ja.md")},
+		{filepath.Join("docs", "codebase-guide.md"), filepath.Join("docs", "codebase-guide.ja.md")},
 		{"SECURITY.md", "SECURITY.ja.md"},
 		{"CONTRIBUTING.md", "CONTRIBUTING.ja.md"},
 		{"CODE_OF_CONDUCT.md", "CODE_OF_CONDUCT.ja.md"},
@@ -836,6 +838,29 @@ func TestBilingualDocsParityAndCIHygiene(t *testing.T) {
 		}
 		if !strings.Contains(string(jaBytes), enBase) {
 			t.Fatalf("%s missing link to English counterpart %s", pair[1], enBase)
+		}
+	}
+
+	// Verify all relative Markdown links inside docs/codebase-guide*.md resolve to real files/dirs.
+	guideLinkRe := regexp.MustCompile(`\]\(([^)#\s]+)`)
+	for _, rel := range []string{filepath.Join("docs", "codebase-guide.md"), filepath.Join("docs", "codebase-guide.ja.md")} {
+		raw, err := os.ReadFile(filepath.Join(repoRoot, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		matches := guideLinkRe.FindAllStringSubmatch(string(raw), -1)
+		if len(matches) == 0 {
+			t.Fatalf("%s expected relative repository links", rel)
+		}
+		for _, m := range matches {
+			link := m[1]
+			if strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") || strings.HasPrefix(link, "#") {
+				continue
+			}
+			target := filepath.Join(repoRoot, "docs", filepath.FromSlash(link))
+			if _, err := os.Stat(target); err != nil {
+				t.Fatalf("%s has broken relative link %q (resolved %s): %v", rel, link, target, err)
+			}
 		}
 	}
 

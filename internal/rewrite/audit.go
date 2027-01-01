@@ -66,15 +66,18 @@ func (r *ResidualAuditReport) Passed() bool {
 // DiffAudit compares baselineDir and outputDir after inverse-normalizing targetGroup back to baseGroup.
 // Any unexpected added/removed files, non-group byte differences, or zero substitutions fails loudly.
 func DiffAudit(baselineDir, outputDir, baseGroup, targetGroup, crdBasesDir string) (*DiffAuditReport, error) {
+	gm := config.NewGroupMapFromPairs([]config.GroupPair{{BaseGroup: baseGroup, TargetGroup: targetGroup}})
+	return DiffAuditGroups(baselineDir, outputDir, gm, crdBasesDir)
+}
+
+// DiffAuditGroups compares baselineDir and outputDir after inverse-normalizing every group pair in gm.
+func DiffAuditGroups(baselineDir, outputDir string, gm config.GroupMap, crdBasesDir string) (*DiffAuditReport, error) {
 	if strings.TrimSpace(crdBasesDir) == "" {
 		crdBasesDir = filepath.Join("config", "crd", "bases")
 	} else {
 		crdBasesDir = filepath.Clean(crdBasesDir)
 	}
-	baseDashed := config.GroupDashed(baseGroup)
-	targetDashed := config.GroupDashed(targetGroup)
-	baseCRDPrefix := crdBasesDir + string(filepath.Separator) + baseGroup + "_"
-	targetCRDPrefix := crdBasesDir + string(filepath.Separator) + targetGroup + "_"
+	pairs := gm.PairsLongestFirst()
 
 	baseFiles, err := collectFiles(baselineDir)
 	if err != nil {
@@ -86,15 +89,20 @@ func DiffAudit(baselineDir, outputDir, baseGroup, targetGroup, crdBasesDir strin
 	}
 
 	report := &DiffAuditReport{
-		BaseGroup:   baseGroup,
-		TargetGroup: targetGroup,
+		BaseGroup:   gm.BaseGroupsCSV(),
+		TargetGroup: gm.TargetGroupsCSV(),
 	}
 
 	seenOut := map[string]bool{}
 	for _, rel := range baseFiles {
 		mapped := rel
-		if strings.HasPrefix(rel, baseCRDPrefix) {
-			mapped = targetCRDPrefix + strings.TrimPrefix(rel, baseCRDPrefix)
+		for _, p := range pairs {
+			baseCRDPrefix := crdBasesDir + string(filepath.Separator) + p.BaseGroup + "_"
+			targetCRDPrefix := crdBasesDir + string(filepath.Separator) + p.TargetGroup + "_"
+			if strings.HasPrefix(rel, baseCRDPrefix) {
+				mapped = targetCRDPrefix + strings.TrimPrefix(rel, baseCRDPrefix)
+				break
+			}
 		}
 		outPath := filepath.Join(outputDir, mapped)
 		outData, err := os.ReadFile(outPath)
@@ -116,15 +124,24 @@ func DiffAudit(baselineDir, outputDir, baseGroup, targetGroup, crdBasesDir strin
 		}
 
 		outStr := string(outData)
-		dotCount := strings.Count(outStr, targetGroup)
-		dashCount := strings.Count(outStr, targetDashed)
+		normalized := outStr
+		dotCount := 0
+		for _, p := range pairs {
+			dotCount += strings.Count(normalized, p.TargetGroup)
+			normalized = strings.ReplaceAll(normalized, p.TargetGroup, p.BaseGroup)
+		}
+		dashCount := 0
+		for _, p := range pairs {
+			td := config.GroupDashed(p.TargetGroup)
+			bd := config.GroupDashed(p.BaseGroup)
+			dashCount += strings.Count(normalized, td)
+			normalized = strings.ReplaceAll(normalized, td, bd)
+		}
 		if dotCount+dashCount > 0 || mapped != rel {
 			report.TransformedFiles = append(report.TransformedFiles, mapped)
 			report.TotalSubstitutions += dotCount + dashCount
 		}
 
-		normalized := strings.ReplaceAll(outStr, targetGroup, baseGroup)
-		normalized = strings.ReplaceAll(normalized, targetDashed, baseDashed)
 		if normalized != string(baseData) {
 			line, exp, act := firstDiffLine(string(baseData), normalized)
 			report.Findings = append(report.Findings, DiffFinding{
@@ -150,46 +167,72 @@ func DiffAudit(baselineDir, outputDir, baseGroup, targetGroup, crdBasesDir strin
 	if report.TotalSubstitutions == 0 && len(report.Findings) == 0 {
 		report.Findings = append(report.Findings, DiffFinding{
 			File:   ".",
-			Reason: fmt.Sprintf("no API group substitutions found for %s -> %s", baseGroup, targetGroup),
+			Reason: fmt.Sprintf("no API group substitutions found for %s -> %s", report.BaseGroup, report.TargetGroup),
 		})
 	}
 	return report, nil
 }
 
+func deriveResidualGroupMap(target *config.TargetConfig, targetGroup string) config.GroupMap {
+	if targetGroup == target.BaseGroup {
+		return target.GroupMap("", config.ModeShard)
+	}
+	if strings.HasSuffix(targetGroup, "."+target.BaseGroup) {
+		previewID := strings.TrimSuffix(targetGroup, "."+target.BaseGroup)
+		return target.GroupMap(previewID, config.ModeGroup)
+	}
+	return config.NewGroupMapFromPairs([]config.GroupPair{{BaseGroup: target.BaseGroup, TargetGroup: targetGroup}})
+}
+
+// ResidualAuditOptions configures optional ResidualAudit scoping for manifest-only pipelines.
+type ResidualAuditOptions struct {
+	// RenderedOnly skips scanning outputDir on disk and audits renderedManifests strictly.
+	RenderedOnly bool
+	// PreserveWebhookPaths exempts webhook clientConfig.service.path (and matching `path: /...`
+	// lines in rendered webhook YAML) so pre-built operators keep their hardcoded HTTP routes.
+	PreserveWebhookPaths bool
+}
+
 // ResidualAudit independently checks that no unconverted baseGroup references remain in outputDir
 // or renderedManifests (respecting target.SharedContractAllowlist).
 func ResidualAudit(outputDir string, target *config.TargetConfig, targetGroup string, renderedManifests map[string][]byte) (*ResidualAuditReport, error) {
-	baseGroup := target.BaseGroup
-	baseDashed := config.GroupDashed(baseGroup)
-	targetDashed := config.GroupDashed(targetGroup)
+	return ResidualAuditWithOptions(outputDir, target, targetGroup, renderedManifests, ResidualAuditOptions{})
+}
+
+// ResidualAuditWithOptions runs ResidualAudit with optional RenderedOnly and PreserveWebhookPaths settings.
+func ResidualAuditWithOptions(outputDir string, target *config.TargetConfig, targetGroup string, renderedManifests map[string][]byte, opts ResidualAuditOptions) (*ResidualAuditReport, error) {
+	gm := deriveResidualGroupMap(target, targetGroup)
+	pairs := gm.PairsLongestFirst()
 
 	report := &ResidualAuditReport{
-		BaseGroup:   baseGroup,
-		TargetGroup: targetGroup,
+		BaseGroup:   gm.BaseGroupsCSV(),
+		TargetGroup: gm.TargetGroupsCSV(),
 	}
 
-	// 1. Structured YAML checks across all declared manifest directories.
-	if err := checkStructuredDirs(outputDir, target, targetGroup, targetDashed, baseGroup, baseDashed, report); err != nil {
-		return nil, fmt.Errorf("structured audit: %w", err)
-	}
+	if !opts.RenderedOnly {
+		// 1. Structured YAML checks across all declared manifest directories.
+		if err := checkStructuredDirs(outputDir, target, gm, pairs, opts, report); err != nil {
+			return nil, fmt.Errorf("structured audit: %w", err)
+		}
 
-	// 2. Full line-by-line scan across outputDir (Go + YAML, excluding apislice.yaml / preview-target.yaml).
-	files, err := collectFiles(outputDir)
-	if err != nil {
-		return nil, fmt.Errorf("walk outputDir: %w", err)
-	}
-	for _, rel := range files {
-		if config.IsConfigFile(rel) || strings.HasSuffix(rel, "_test.go") {
-			continue
-		}
-		if !strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, ".yaml") && !strings.HasSuffix(rel, ".yml") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(outputDir, rel))
+		// 2. Full line-by-line scan across outputDir (Go + YAML, excluding apislice.yaml / preview-target.yaml).
+		files, err := collectFiles(outputDir)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("walk outputDir: %w", err)
 		}
-		scanTextLines(rel, string(data), baseGroup, baseDashed, targetGroup, targetDashed, target.SharedContractAllowlist, report)
+		for _, rel := range files {
+			if config.IsConfigFile(rel) || strings.HasSuffix(rel, "_test.go") {
+				continue
+			}
+			if !strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, ".yaml") && !strings.HasSuffix(rel, ".yml") {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(outputDir, rel))
+			if err != nil {
+				return nil, err
+			}
+			scanTextLines(rel, string(data), pairs, target.SharedContractAllowlist, false, report)
+		}
 	}
 
 	// 3. Rendered manifests (both structured and full text scan).
@@ -201,14 +244,16 @@ func ResidualAudit(outputDir string, target *config.TargetConfig, targetGroup st
 	for _, name := range manifestKeys {
 		data := renderedManifests[name]
 		displayName := "rendered:" + name
-		checkStructuredBytes(displayName, data, target, targetGroup, targetDashed, baseGroup, baseDashed, report)
-		scanTextLines(displayName, string(data), baseGroup, baseDashed, targetGroup, targetDashed, target.SharedContractAllowlist, report)
+		checkStructuredBytes(displayName, data, target, gm, pairs, opts, report)
+		skipWebhookPathLines := opts.PreserveWebhookPaths &&
+			(name == "50-validatingwebhook.yaml" || name == "51-mutatingwebhook.yaml")
+		scanTextLines(displayName, string(data), pairs, target.SharedContractAllowlist, skipWebhookPathLines, report)
 	}
 
 	return report, nil
 }
 
-func checkStructuredDirs(outputDir string, target *config.TargetConfig, targetGroup, targetDashed, baseGroup, baseDashed string, report *ResidualAuditReport) error {
+func checkStructuredDirs(outputDir string, target *config.TargetConfig, gm config.GroupMap, pairs []config.GroupPair, opts ResidualAuditOptions, report *ResidualAuditReport) error {
 	seen := map[string]bool{}
 	for _, sub := range target.ManifestDirs {
 		dir := filepath.Join(outputDir, filepath.Clean(sub))
@@ -238,7 +283,7 @@ func checkStructuredDirs(outputDir string, target *config.TargetConfig, targetGr
 			if err != nil {
 				return err
 			}
-			checkStructuredBytes(rel, data, target, targetGroup, targetDashed, baseGroup, baseDashed, report)
+			checkStructuredBytes(rel, data, target, gm, pairs, opts, report)
 			return nil
 		}); err != nil {
 			return err
@@ -247,7 +292,7 @@ func checkStructuredDirs(outputDir string, target *config.TargetConfig, targetGr
 	return nil
 }
 
-func checkStructuredBytes(file string, data []byte, target *config.TargetConfig, targetGroup, targetDashed, baseGroup, baseDashed string, report *ResidualAuditReport) {
+func checkStructuredBytes(file string, data []byte, target *config.TargetConfig, gm config.GroupMap, pairs []config.GroupPair, opts ResidualAuditOptions, report *ResidualAuditReport) {
 	docs, err := splitYAMLDocuments(data)
 	if err != nil {
 		return
@@ -263,15 +308,15 @@ func checkStructuredBytes(file string, data []byte, target *config.TargetConfig,
 		case "CustomResourceDefinition":
 			var crd apiextensionsv1.CustomResourceDefinition
 			if err := yaml.Unmarshal(doc, &crd); err == nil {
-				if crd.Spec.Group != "" && crd.Spec.Group != targetGroup {
+				if crd.Spec.Group != "" && !gm.HasTargetGroup(crd.Spec.Group) {
 					report.Findings = append(report.Findings, ResidualFinding{
 						File:   file,
 						Field:  "spec.group",
-						Detail: fmt.Sprintf("expected %q, got %q", targetGroup, crd.Spec.Group),
+						Detail: fmt.Sprintf("expected one of %v, got %q", gm.TargetGroups(), crd.Spec.Group),
 					})
 				}
-				if crd.Spec.Names.Plural != "" {
-					expectedName := config.PreviewCRDName(crd.Spec.Names.Plural, targetGroup)
+				if crd.Spec.Names.Plural != "" && crd.Spec.Group != "" {
+					expectedName := config.PreviewCRDName(crd.Spec.Names.Plural, crd.Spec.Group)
 					if crd.Name != expectedName {
 						report.Findings = append(report.Findings, ResidualFinding{
 							File:   file,
@@ -279,7 +324,7 @@ func checkStructuredBytes(file string, data []byte, target *config.TargetConfig,
 							Detail: fmt.Sprintf("expected %q, got %q", expectedName, crd.Name),
 						})
 					}
-				} else if hasResidual(crd.Name, baseGroup, baseDashed, targetGroup, targetDashed) {
+				} else if hasResidualForGroups(crd.Name, pairs) {
 					report.Findings = append(report.Findings, ResidualFinding{
 						File:   file,
 						Field:  "metadata.name",
@@ -292,11 +337,11 @@ func checkStructuredBytes(file string, data []byte, target *config.TargetConfig,
 			if err := yaml.Unmarshal(doc, &role); err == nil {
 				for i, rule := range role.Rules {
 					for _, g := range rule.APIGroups {
-						if g == baseGroup {
+						if gm.HasBaseGroup(g) {
 							report.Findings = append(report.Findings, ResidualFinding{
 								File:   file,
 								Field:  fmt.Sprintf("rules[%d].apiGroups", i),
-								Detail: fmt.Sprintf("residual base API group %q in RBAC rule", baseGroup),
+								Detail: fmt.Sprintf("residual base API group %q in RBAC rule", g),
 							})
 						}
 					}
@@ -306,18 +351,18 @@ func checkStructuredBytes(file string, data []byte, target *config.TargetConfig,
 			var vwc admissionregistrationv1.ValidatingWebhookConfiguration
 			if err := yaml.Unmarshal(doc, &vwc); err == nil {
 				for i, wh := range vwc.Webhooks {
-					checkWebhookResidual(file, i, wh.Name, wh.ClientConfig.Service, wh.Rules, baseGroup, baseDashed, targetGroup, targetDashed, report)
+					checkWebhookResidual(file, i, wh.Name, wh.ClientConfig.Service, wh.Rules, gm, pairs, opts.PreserveWebhookPaths, report)
 				}
 			}
 		case "MutatingWebhookConfiguration":
 			var mwc admissionregistrationv1.MutatingWebhookConfiguration
 			if err := yaml.Unmarshal(doc, &mwc); err == nil {
 				for i, wh := range mwc.Webhooks {
-					checkWebhookResidual(file, i, wh.Name, wh.ClientConfig.Service, wh.Rules, baseGroup, baseDashed, targetGroup, targetDashed, report)
+					checkWebhookResidual(file, i, wh.Name, wh.ClientConfig.Service, wh.Rules, gm, pairs, opts.PreserveWebhookPaths, report)
 				}
 			}
 		default:
-			if kinds[u.GetKind()] && u.GroupVersionKind().Group == baseGroup {
+			if kinds[u.GetKind()] && gm.HasBaseGroup(u.GroupVersionKind().Group) {
 				report.Findings = append(report.Findings, ResidualFinding{
 					File:   file,
 					Field:  "apiVersion",
@@ -334,18 +379,20 @@ func checkWebhookResidual(
 	name string,
 	svc *admissionregistrationv1.ServiceReference,
 	rules []admissionregistrationv1.RuleWithOperations,
-	baseGroup, baseDashed, targetGroup, targetDashed string,
+	gm config.GroupMap,
+	pairs []config.GroupPair,
+	preserveWebhookPaths bool,
 	report *ResidualAuditReport,
 ) {
-	if hasResidual(name, baseGroup, baseDashed, targetGroup, targetDashed) {
+	if hasResidualForGroups(name, pairs) {
 		report.Findings = append(report.Findings, ResidualFinding{
 			File:   file,
 			Field:  fmt.Sprintf("webhooks[%d].name", idx),
 			Detail: fmt.Sprintf("residual base group in webhook name %q", name),
 		})
 	}
-	if svc != nil && svc.Path != nil {
-		if hasResidual(*svc.Path, baseGroup, baseDashed, targetGroup, targetDashed) {
+	if !preserveWebhookPaths && svc != nil && svc.Path != nil {
+		if hasResidualForGroups(*svc.Path, pairs) {
 			report.Findings = append(report.Findings, ResidualFinding{
 				File:   file,
 				Field:  fmt.Sprintf("webhooks[%d].clientConfig.service.path", idx),
@@ -355,24 +402,27 @@ func checkWebhookResidual(
 	}
 	for j, r := range rules {
 		for _, g := range r.APIGroups {
-			if g == baseGroup {
+			if gm.HasBaseGroup(g) {
 				report.Findings = append(report.Findings, ResidualFinding{
 					File:   file,
 					Field:  fmt.Sprintf("webhooks[%d].rules[%d].apiGroups", idx, j),
-					Detail: fmt.Sprintf("residual base API group %q in webhook rule", baseGroup),
+					Detail: fmt.Sprintf("residual base API group %q in webhook rule", g),
 				})
 			}
 		}
 	}
 }
 
-func scanTextLines(file, content, baseGroup, baseDashed, targetGroup, targetDashed string, allowlist []config.AllowlistEntry, report *ResidualAuditReport) {
+func scanTextLines(file, content string, pairs []config.GroupPair, allowlist []config.AllowlistEntry, skipWebhookPathLines bool, report *ResidualAuditReport) {
 	lines := strings.Split(content, "\n")
 	for idx, line := range lines {
+		if skipWebhookPathLines && strings.HasPrefix(strings.TrimSpace(line), "path: /") {
+			continue
+		}
 		if isAllowlisted(line, allowlist) {
 			continue
 		}
-		if hasResidual(line, baseGroup, baseDashed, targetGroup, targetDashed) {
+		if hasResidualForGroups(line, pairs) {
 			report.Findings = append(report.Findings, ResidualFinding{
 				File:   file,
 				Line:   idx + 1,
@@ -382,10 +432,18 @@ func scanTextLines(file, content, baseGroup, baseDashed, targetGroup, targetDash
 	}
 }
 
-func hasResidual(s, baseGroup, baseDashed, targetGroup, targetDashed string) bool {
-	masked := strings.ReplaceAll(s, targetGroup, "__PREVIEW_TARGET_GROUP__")
-	masked = strings.ReplaceAll(masked, targetDashed, "__PREVIEW_TARGET_GROUP_DASHED__")
-	return strings.Contains(masked, baseGroup) || strings.Contains(masked, baseDashed)
+func hasResidualForGroups(s string, pairs []config.GroupPair) bool {
+	masked := s
+	for i, p := range pairs {
+		masked = strings.ReplaceAll(masked, p.TargetGroup, fmt.Sprintf("__PREVIEW_TARGET_GROUP_%d__", i))
+		masked = strings.ReplaceAll(masked, config.GroupDashed(p.TargetGroup), fmt.Sprintf("__PREVIEW_TARGET_GROUP_DASHED_%d__", i))
+	}
+	for _, p := range pairs {
+		if strings.Contains(masked, p.BaseGroup) || strings.Contains(masked, config.GroupDashed(p.BaseGroup)) {
+			return true
+		}
+	}
+	return false
 }
 
 func isAllowlisted(line string, allowlist []config.AllowlistEntry) bool {

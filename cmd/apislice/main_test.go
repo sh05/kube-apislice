@@ -458,3 +458,181 @@ func TestCmdRenderVanillaOperatorGroupAndShard(t *testing.T) {
 		t.Fatalf("expected %s native sidecar in shard mode 40-deployment.yaml:\n%s", config.ProxySidecarName, shardDep)
 	}
 }
+
+func TestCmdRenderManifestOnlyAndTransformCR(t *testing.T) {
+	contractDir := t.TempDir()
+	manifestDir := t.TempDir()
+	overlayDir := filepath.Join(manifestDir, "overlay")
+	if err := os.MkdirAll(overlayDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	contract := `apiVersion: apislice.sh05.dev/v1alpha1
+kind: SliceConfig
+name: mo-op
+rewriteStrategy: manifest-only
+baseGroup: apps.spoke.example.io
+crds:
+  - kind: SpokeApp
+    plural: spokeapps
+    versions: [v1alpha1]
+  - group: net.spoke.example.io
+    kind: SpokeRoute
+    plural: spokeroutes
+    versions: [v1alpha1]
+kustomize:
+  overlay: overlay
+`
+	if err := os.WriteFile(filepath.Join(contractDir, "apislice.yaml"), []byte(contract), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(overlayDir, "kustomization.yaml"), []byte("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - all.yaml\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	allYAML := `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: spokeapps.apps.spoke.example.io
+spec:
+  group: apps.spoke.example.io
+  names:
+    kind: SpokeApp
+    plural: spokeapps
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: spokeroutes.net.spoke.example.io
+spec:
+  group: net.spoke.example.io
+  names:
+    kind: SpokeRoute
+    plural: spokeroutes
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manager-role
+rules:
+  - apiGroups: ["apps.spoke.example.io"]
+    resources: ["spokeapps"]
+    verbs: ["get", "list"]
+  - apiGroups: ["net.spoke.example.io"]
+    resources: ["spokeroutes"]
+    verbs: ["get", "list"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-operator
+spec:
+  template:
+    spec:
+      containers:
+        - name: manager
+          image: example.local/mo:v1
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: wh
+webhooks:
+  - name: vspokeapp.apps.spoke.example.io
+    admissionReviewVersions: ["v1"]
+    clientConfig:
+      service:
+        name: app-operator-webhook
+        namespace: sys
+        path: /validate-apps-spoke-example-io-v1alpha1-spokeapp
+    rules:
+      - apiGroups: ["apps.spoke.example.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE"]
+        resources: ["spokeapps"]
+    sideEffects: None
+`
+	if err := os.WriteFile(filepath.Join(overlayDir, "all.yaml"), []byte(allYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := t.TempDir()
+	_, err := captureStdout(t, func() error {
+		return cmdRender(context.Background(), []string{
+			"--id", "pr-mo",
+			"--source", contractDir,
+			"--manifest-source", manifestDir,
+			"--image", "example.local/mo:v1",
+			"--out", outDir,
+		})
+	})
+	if err != nil {
+		t.Fatalf("cmdRender manifest-only failed: %v", err)
+	}
+	depBytes, err := os.ReadFile(filepath.Join(outDir, "manifests", "40-deployment.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(depBytes), "APISLICE_TARGET_GROUPS") || !strings.Contains(string(depBytes), "pr-mo.apps.spoke.example.io,pr-mo.net.spoke.example.io") {
+		t.Fatalf("expected APISLICE_TARGET_GROUPS in rendered deployment:\n%s", depBytes)
+	}
+
+	// --build must be rejected for manifest-only.
+	errBuild := cmdRender(context.Background(), []string{
+		"--id", "pr-mo",
+		"--source", contractDir,
+		"--manifest-source", manifestDir,
+		"--build",
+		"--out", t.TempDir(),
+	})
+	if errBuild == nil || !strings.Contains(errBuild.Error(), "--build is not supported") {
+		t.Fatalf("expected --build rejection for manifest-only, got: %v", errBuild)
+	}
+
+	// cmdDoctor passes without controller-gen for manifest-only.
+	docOut, docErr := captureStdout(t, func() error {
+		return cmdDoctor(context.Background(), []string{"--source", contractDir, "--json"})
+	})
+	if docErr != nil || !strings.Contains(docOut, "manifest-only") {
+		t.Fatalf("expected doctor OK for manifest-only, err=%v out=%s", docErr, docOut)
+	}
+
+	// cmdTransformCR works cleanly with --source and --prefix-namespaces.
+	inCR := filepath.Join(t.TempDir(), "cr.yaml")
+	if err := os.WriteFile(inCR, []byte("apiVersion: net.spoke.example.io/v1alpha1\nkind: SpokeRoute\nmetadata:\n  name: r1\n  namespace: team-alpha\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	txOut, err := captureStdout(t, func() error {
+		return cmdTransformCR([]string{
+			"--id", "pr-mo",
+			"--source", contractDir,
+			"--prefix-namespaces",
+			"--input", inCR,
+		})
+	})
+	if err != nil {
+		t.Fatalf("cmdTransformCR failed: %v", err)
+	}
+	if !strings.Contains(txOut, "apiVersion: pr-mo.net.spoke.example.io/v1alpha1") || !strings.Contains(txOut, "namespace: as-pr-mo-team-alpha") {
+		t.Fatalf("unexpected cmdTransformCR output:\n%s", txOut)
+	}
+
+	// Completion includes transform-cr, --rewrite-strategy, and --manifest-source.
+	zshOut, err := captureStdout(t, func() error { return cmdCompletion([]string{"zsh"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"transform-cr", "--rewrite-strategy", "--manifest-source"} {
+		if !strings.Contains(zshOut, want) {
+			t.Fatalf("zsh completion missing %q", want)
+		}
+	}
+}

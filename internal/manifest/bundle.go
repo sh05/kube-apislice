@@ -32,6 +32,7 @@ type Bundle struct {
 	ApplySetID         string
 	BaseGroup          string
 	TargetGroup        string
+	GroupMap           config.GroupMap
 	SystemNamespace    *corev1.Namespace
 	TenantNamespaces   []*corev1.Namespace
 	NamespacePrefix    string
@@ -57,11 +58,13 @@ type Bundle struct {
 
 // BuildOptions configures BuildBundle.
 type BuildOptions struct {
-	PreviewID            string
-	Mode                 config.SliceMode
-	OutputDir            string
-	Target               *config.TargetConfig
-	Image                string
+	PreviewID                 string
+	Mode                      config.SliceMode
+	RewriteStrategy           config.RewriteStrategy
+	OutputDir                 string
+	ManifestDir               string
+	Target                    *config.TargetConfig
+	Image                     string
 	TLS                       *certs.Bundle
 	ProxyTLS                  *certs.Bundle
 	CertIssuer                *config.CertIssuerRef
@@ -138,7 +141,11 @@ func BuildBundleContext(ctx context.Context, opts BuildOptions) (*Bundle, error)
 		return nil, fmt.Errorf("image is required")
 	}
 
-	art, err := loadArtifacts(ctx, opts.OutputDir, opts.Target)
+	manifestRoot := strings.TrimSpace(opts.ManifestDir)
+	if manifestRoot == "" {
+		manifestRoot = opts.OutputDir
+	}
+	art, err := loadArtifacts(ctx, manifestRoot, opts.Target)
 	if err != nil {
 		return nil, err
 	}
@@ -217,10 +224,8 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 	}
 	sort.Strings(tenantNSNames)
 
-	targetGroup := config.TargetGroup(opts.PreviewID, opts.Target.BaseGroup)
-	if mode == config.ModeShard {
-		targetGroup = opts.Target.BaseGroup
-	}
+	gm := opts.Target.GroupMap(opts.PreviewID, mode)
+	targetGroup := gm.TargetGroupFor(opts.Target.BaseGroup)
 	prefix := config.NamespacePrefix(opts.PreviewID)
 	systemNSName := config.SystemNamespace(opts.PreviewID)
 	recordName := config.PreviewRecordName(opts.PreviewID)
@@ -263,6 +268,9 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 	if mode == config.ModeGroup && len(art.CRDs) == 0 {
 		return nil, fmt.Errorf("no CRDs loaded for group mode")
 	}
+	if mode == config.ModeGroup && opts.RewriteStrategy == config.RewriteStrategyManifestOnly {
+		rewriteLoadedArtifacts(art, gm)
+	}
 	hasConversion := false
 	if mode == config.ModeGroup {
 		for _, crd := range art.CRDs {
@@ -270,7 +278,15 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 				hasConversion = true
 				break
 			}
-			if cfg, ok := opts.Target.FindCRD(crd.Spec.Names.Plural); ok && cfg.Conversion && len(crd.Spec.Versions) > 1 {
+			baseGrp := crd.Spec.Group
+			if orig, ok := gm.BaseGroupFor(baseGrp); ok {
+				baseGrp = orig
+			}
+			cfg, ok := opts.Target.FindCRDByGroupAndPlural(baseGrp, crd.Spec.Names.Plural)
+			if !ok {
+				cfg, ok = opts.Target.FindCRD(crd.Spec.Names.Plural)
+			}
+			if ok && cfg.Conversion && len(crd.Spec.Versions) > 1 {
 				hasConversion = true
 				break
 			}
@@ -360,7 +376,7 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		}
 		proxyGroup := ""
 		if mode == config.ModeShard {
-			proxyGroup = opts.Target.BaseGroup
+			proxyGroup = gm.BaseGroupsCSV()
 		}
 		proxyOpts = proxySidecarOpts{
 			Enabled:           true,
@@ -381,8 +397,14 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		for _, crd := range art.CRDs {
 			crdCopy := crd.DeepCopy()
 			crdCopy.Labels = mergeMaps(crdCopy.Labels, memberLabels)
+			baseGrp := crdCopy.Spec.Group
+			if orig, ok := gm.BaseGroupFor(baseGrp); ok {
+				baseGrp = orig
+			}
 			var crdCfg *config.CRDConfig
-			if cfg, ok := opts.Target.FindCRD(crdCopy.Spec.Names.Plural); ok {
+			if cfg, ok := opts.Target.FindCRDByGroupAndPlural(baseGrp, crdCopy.Spec.Names.Plural); ok {
+				crdCfg = &cfg
+			} else if cfg, ok := opts.Target.FindCRD(crdCopy.Spec.Names.Plural); ok {
 				crdCfg = &cfg
 			}
 			wireCRDConversion(crdCopy, crdCfg, systemNSName, op.WebhookServiceName, caBundle, caInject)
@@ -436,6 +458,7 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		Mode:            string(mode),
 		BaseGroup:       opts.Target.BaseGroup,
 		TargetGroup:     targetGroup,
+		GroupMap:        gm,
 		ManagedPrefix:   prefix,
 		ShardMode:       mode == config.ModeShard,
 		NeedsWebhookTLS: needsWebhookTLS,
@@ -498,11 +521,18 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 	}
 
 	var samples []*unstructured.Unstructured
-	if opts.OutputDir != "" {
+	sampleRoot := strings.TrimSpace(opts.ManifestDir)
+	if sampleRoot == "" {
+		sampleRoot = opts.OutputDir
+	}
+	if sampleRoot != "" {
 		var err error
-		samples, err = loadSamples(filepath.Join(opts.OutputDir, opts.Target.SamplesDir()), tenantNSNames[0])
+		samples, err = loadSamples(filepath.Join(sampleRoot, opts.Target.SamplesDir()), tenantNSNames[0])
 		if err != nil {
 			return nil, err
+		}
+		if mode == config.ModeGroup && opts.RewriteStrategy == config.RewriteStrategyManifestOnly {
+			rewriteSampleCRs(samples, gm)
 		}
 		if mode == config.ModeShard {
 			for _, s := range samples {
@@ -522,6 +552,7 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		ApplySetID:         applySetID,
 		BaseGroup:          opts.Target.BaseGroup,
 		TargetGroup:        targetGroup,
+		GroupMap:           gm,
 		SystemNamespace:    systemNS,
 		TenantNamespaces:   tenantNSObjs,
 		NamespacePrefix:    prefix,

@@ -832,3 +832,162 @@ func TestValidateBundleWorkloadRejections(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateBundleMultiGroup(t *testing.T) {
+	base := buildValidTestBundle(t)
+	gm := config.NewGroupMap("pr-a", config.ModeGroup, []string{"workloads.example.io", "net.example.io"})
+	expectedCRDs := []ExpectedCRD{
+		{BaseGroup: "workloads.example.io", TargetGroup: "pr-a.workloads.example.io", Plural: "appworkloads"},
+		{BaseGroup: "net.example.io", TargetGroup: "pr-a.net.example.io", Plural: "approutes"},
+	}
+	opts := ValidateOptions{
+		BaseGroup:    "workloads.example.io",
+		TargetGroup:  "pr-a.workloads.example.io",
+		GroupMap:     gm,
+		PreviewID:    "pr-a",
+		ExpectedCRDs: expectedCRDs,
+		Mode:         config.ModeGroup,
+	}
+
+	b := *base
+	crd1 := base.CRDs[0].DeepCopy()
+	crd1.Spec.Group = "pr-a.workloads.example.io"
+	crd1.Spec.Names.Plural = "appworkloads"
+	crd1.Name = "appworkloads.pr-a.workloads.example.io"
+	crd2 := base.CRDs[0].DeepCopy()
+	crd2.Spec.Group = "pr-a.net.example.io"
+	crd2.Spec.Names.Plural = "approutes"
+	crd2.Name = "approutes.pr-a.net.example.io"
+	b.CRDs = []*apiextensionsv1.CustomResourceDefinition{crd1, crd2}
+
+	cr := base.ClusterRole.DeepCopy()
+	cr.Rules = []rbacv1.PolicyRule{
+		{APIGroups: []string{"pr-a.workloads.example.io"}, Resources: []string{"appworkloads", "appworkloads/status"}, Verbs: []string{"get", "list", "update"}},
+		{APIGroups: []string{"pr-a.net.example.io"}, Resources: []string{"approutes", "approutes/status"}, Verbs: []string{"get", "list", "update"}},
+	}
+	b.ClusterRole = cr
+
+	vwc := base.ValidatingWebhook.DeepCopy()
+	vwc.Webhooks[0].Rules[0].APIGroups = []string{"pr-a.workloads.example.io"}
+	if len(vwc.Webhooks) > 1 {
+		vwc.Webhooks[1].Rules[0].APIGroups = []string{"pr-a.net.example.io"}
+	}
+	b.ValidatingWebhook = vwc
+
+	if err := ValidateBundle(&b, opts); err != nil {
+		t.Fatalf("expected valid multi-group bundle to pass, got: %v", err)
+	}
+
+	// Secondary baseGroup must be rejected in CRD, RBAC, and Webhook.
+	badCRD := crd2.DeepCopy()
+	badCRD.Spec.Group = "net.example.io"
+	badCRD.Name = "approutes.net.example.io"
+	badB := b
+	badB.CRDs = []*apiextensionsv1.CustomResourceDefinition{crd1, badCRD}
+	badCR := cr.DeepCopy()
+	badCR.Rules = append(badCR.Rules, rbacv1.PolicyRule{APIGroups: []string{"net.example.io"}, Resources: []string{"approutes"}, Verbs: []string{"get"}})
+	badB.ClusterRole = badCR
+	badVWC := vwc.DeepCopy()
+	badVWC.Webhooks[0].Rules[0].APIGroups = []string{"net.example.io"}
+	badB.ValidatingWebhook = badVWC
+
+	vErr := ValidateBundle(&badB, opts)
+	assertViolation(t, vErr, "must not be base group \"net.example.io\"")
+	assertViolation(t, vErr, "must not grant access to base apiGroup \"net.example.io\"")
+	assertViolation(t, vErr, "forbidden apiGroup \"net.example.io\"")
+}
+
+func TestValidateBundleReadOnlyRBACAllowlist(t *testing.T) {
+	base := buildValidTestBundle(t)
+	opts := ValidateOptions{
+		BaseGroup:   "workloads.example.io",
+		TargetGroup: "pr-a.workloads.example.io",
+		PreviewID:   "pr-a",
+		Plurals:     []string{"appworkloads", "approutes"},
+		Mode:        config.ModeGroup,
+	}
+
+	t.Run("read-only eligible cluster groups and core resources allowed only with read-only verbs", func(t *testing.T) {
+		b := *base
+		cr := base.ClusterRole.DeepCopy()
+		cr.Rules = append(cr.Rules,
+			rbacv1.PolicyRule{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"storageclasses"}, Verbs: []string{"get", "list", "watch"}},
+			rbacv1.PolicyRule{APIGroups: []string{"apiextensions.k8s.io"}, Resources: []string{"customresourcedefinitions"}, Verbs: []string{"get", "list"}},
+			rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"nodes", "persistentvolumes"}, Verbs: []string{"get", "list", "watch"}},
+			rbacv1.PolicyRule{APIGroups: []string{"batch"}, Resources: []string{"jobs"}, Verbs: []string{"get", "list", "watch"}},
+		)
+		b.ClusterRole = cr
+		roOpts := opts
+		roOpts.ExtraAllowedResources = []config.AllowedResourceRule{
+			{APIGroup: "storage.k8s.io", Resources: []string{"storageclasses"}, ReadOnly: true},
+			{APIGroup: "apiextensions.k8s.io", Resources: []string{"customresourcedefinitions"}, ReadOnly: true},
+			{APIGroup: "", Resources: []string{"nodes", "persistentvolumes"}, ReadOnly: true},
+			{APIGroup: "batch", Resources: []string{"jobs"}, ReadOnly: true},
+		}
+		if err := ValidateBundle(&b, roOpts); err != nil {
+			t.Fatalf("expected valid read-only extra RBAC bundle to pass, got: %v", err)
+		}
+
+		// Write verbs must be rejected for read-only-eligible groups/resources and ReadOnly: true regular resources.
+		for _, tc := range []struct {
+			name string
+			rule rbacv1.PolicyRule
+			want string
+		}{
+			{"storageclasses create", rbacv1.PolicyRule{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"storageclasses"}, Verbs: []string{"create"}}, "read-only verbs"},
+			{"crds patch", rbacv1.PolicyRule{APIGroups: []string{"apiextensions.k8s.io"}, Resources: []string{"customresourcedefinitions"}, Verbs: []string{"patch"}}, "read-only verbs"},
+			{"nodes delete", rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"delete"}}, "read-only verbs"},
+			{"persistentvolumes wildcard verb", rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"persistentvolumes"}, Verbs: []string{"*"}}, "read-only verbs"},
+			{"batch jobs create under readOnly", rbacv1.PolicyRule{APIGroups: []string{"batch"}, Resources: []string{"jobs"}, Verbs: []string{"create"}}, "read-only verbs"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bad := *base
+				badCR := base.ClusterRole.DeepCopy()
+				badCR.Rules = append(badCR.Rules, tc.rule)
+				bad.ClusterRole = badCR
+				assertViolation(t, ValidateBundle(&bad, roOpts), tc.want)
+			})
+		}
+	})
+
+	t.Run("readOnly false never unlocks read-only eligible cluster resources", func(t *testing.T) {
+		b := *base
+		cr := base.ClusterRole.DeepCopy()
+		cr.Rules = append(cr.Rules,
+			rbacv1.PolicyRule{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"storageclasses"}, Verbs: []string{"get"}},
+			rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get"}},
+		)
+		b.ClusterRole = cr
+		rwOpts := opts
+		rwOpts.ExtraAllowedResources = []config.AllowedResourceRule{
+			{APIGroup: "storage.k8s.io", Resources: []string{"storageclasses"}, ReadOnly: false},
+			{APIGroup: "", Resources: []string{"nodes"}, ReadOnly: false},
+		}
+		vErr := ValidateBundle(&b, rwOpts)
+		assertViolation(t, vErr, "storage.k8s.io")
+		assertViolation(t, vErr, "nodes")
+	})
+
+	t.Run("secrets and always-forbidden groups/subresources remain strictly forbidden even with readOnly true", func(t *testing.T) {
+		b := *base
+		cr := base.ClusterRole.DeepCopy()
+		cr.Rules = append(cr.Rules,
+			rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch"}},
+			rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"secrets/status"}, Verbs: []string{"get"}},
+			rbacv1.PolicyRule{APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"clusterroles"}, Verbs: []string{"get"}},
+			rbacv1.PolicyRule{APIGroups: []string{"admissionregistration.k8s.io"}, Resources: []string{"validatingwebhookconfigurations"}, Verbs: []string{"get"}},
+			rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"pods/exec", "serviceaccounts/token"}, Verbs: []string{"get"}},
+		)
+		b.ClusterRole = cr
+		roOpts := opts
+		roOpts.ExtraAllowedResources = []config.AllowedResourceRule{
+			{APIGroup: "", Resources: []string{"secrets", "secrets/status", "pods/exec", "serviceaccounts/token"}, ReadOnly: true},
+			{APIGroup: "rbac.authorization.k8s.io", Resources: []string{"clusterroles"}, ReadOnly: true},
+			{APIGroup: "admissionregistration.k8s.io", Resources: []string{"validatingwebhookconfigurations"}, ReadOnly: true},
+		}
+		vErr := ValidateBundle(&b, roOpts)
+		for _, want := range []string{"secrets", "secrets/status", "rbac.authorization.k8s.io", "admissionregistration.k8s.io", "pods/exec", "serviceaccounts/token"} {
+			assertViolation(t, vErr, want)
+		}
+	})
+}

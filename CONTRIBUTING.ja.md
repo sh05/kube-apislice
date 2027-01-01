@@ -3,6 +3,7 @@
 [English](CONTRIBUTING.md) | 日本語
 
 `kube-apislice` へのコントリビューションありがとうございます！Pull Request を作成する前に、以下のルールと手順を確認してください。
+リポジトリ全体の構造とコードの読み方は [docs/codebase-guide.ja.md](docs/codebase-guide.ja.md)（[English](docs/codebase-guide.md)）を参照してください。
 
 ## 重要ルール（安全運用）
 
@@ -42,7 +43,7 @@ make kind-down
 ## 注意事項
 
 - `examples/app-operator/*.go` を変更する場合は、`e2e/fixtures/pr-*.patch` との互換性を崩さないよう注意してください。
-- **日英バイリンガルドキュメント同期**: 独立した Markdown ドキュメントには、英語版（`*.md`）と日本語版（`*.ja.md`）の両方を用意し、先頭に相互切り替えリンクを配置します。ドキュメント（`README`、`docs/onboarding`、`docs/threat-model`、`SECURITY`、`CONTRIBUTING`、`CODE_OF_CONDUCT`）を変更する際は、同一 PR 内で日英両方を更新してください。`internal/report/manifests_test.go` のドリフトテストがリンクと重要要件の一致を自動検証します。
+- **日英バイリンガルドキュメント同期**: 独立した Markdown ドキュメントには、英語版（`*.md`）と日本語版（`*.ja.md`）の両方を用意し、先頭に相互切り替えリンクを配置します。ドキュメント（`README`、`docs/onboarding`、`docs/threat-model`、`docs/codebase-guide`、`SECURITY`、`CONTRIBUTING`、`CODE_OF_CONDUCT`）を変更する際は、同一 PR 内で日英両方を更新してください。`internal/report/manifests_test.go` のドリフトテストがリンクと重要要件の一致を自動検証します。
 - セキュリティ脆弱性を発見した場合は、公開 Issue ではなく [SECURITY.ja.md](SECURITY.ja.md)（[English](SECURITY.md)）に記載の **GitHub Private Vulnerability Reporting** から報告してください。
 
 ## PR チェックリスト
