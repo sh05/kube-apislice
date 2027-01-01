@@ -35,6 +35,7 @@ type PreviewSliceOperator struct {
 type PreviewSliceAllowedResource struct {
 	APIGroup  string   `json:"apiGroup"`
 	Resources []string `json:"resources"`
+	ReadOnly  bool     `json:"readOnly,omitempty"`
 }
 
 // PreviewSliceAPIProxy configures the optional apislice-apiproxy native sidecar.

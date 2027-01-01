@@ -17,14 +17,14 @@
   2. [`examples/app-operator/`](../examples/app-operator/) — 複数 CRD（`AppWorkload` / `AppRoute`）＋ Webhook 2 種＋ Kustomize overlay の検証ターゲット
   3. [`examples/vanilla-operator/`](../examples/vanilla-operator/) — **プロダクション Go コード変更ゼロ**（`Widget` CRD・Webhook なし）の無改造 sharding 検証ターゲット
 - **バイナリ（[`cmd/`](../cmd/)）**
-  - [`cmd/apislice/`](../cmd/apislice/main.go) — 開発者・CI 向け CLI（16 サブコマンド、うち `apiproxy` はネイティブサイドカー本体も兼ねる）
+  - [`cmd/apislice/`](../cmd/apislice/main.go) — 開発者・CI 向け CLI（17 サブコマンド、うち `apiproxy` はネイティブサイドカー本体も兼ねる）
   - [`cmd/apislice-operator/`](../cmd/apislice-operator/main.go) — クラスタ常駐のゼロトラスト `PreviewSlice` Operator
   - [`cmd/staging-policy-controller/`](../cmd/staging-policy-controller/main.go) — 共有ステージングデモ用の最小ポリシー Controller（`Service` → `NetworkPolicy`）
 
 ```mermaid
 flowchart TD
   subgraph Entry["エントリポイント (cmd/)"]
-    CLI["cmd/apislice<br/>16 サブコマンド + apiproxy"]
+    CLI["cmd/apislice<br/>17 サブコマンド + apiproxy"]
     OP["cmd/apislice-operator<br/>PreviewSlice Reconciler"]
     SPC["cmd/staging-policy-controller<br/>共有ステージングデモ"]
   end
@@ -149,6 +149,7 @@ flowchart LR
 | [`cmd/apislice/cmd_lifecycle.go`](../cmd/apislice/cmd_lifecycle.go) | `render` / `diff` / `apply` / `wait` / `delete`（`--emit-cr`・`--from-previewslice`・`PreviewSlice` 委譲削除） |
 | [`cmd/apislice/cmd_ops.go`](../cmd/apislice/cmd_ops.go) | `status` / `list` / `gc` / `extend` / `logs` / `doctor` / `init` / `version` |
 | [`cmd/apislice/cmd_proxy.go`](../cmd/apislice/cmd_proxy.go) | `apiproxy` / `inject-proxy` |
+| [`cmd/apislice/cmd_transform.go`](../cmd/apislice/cmd_transform.go) | `transform-cr`（複数ドキュメント CR YAML のオフライン `group`/`shard` 変換・Namespace 接頭辞/マップ） |
 | [`cmd/apislice/completion.go`](../cmd/apislice/completion.go) | `completion`（`bash` / `zsh` / `fish`） |
 | [`cmd/apislice-operator/main.go`](../cmd/apislice-operator/main.go) | `apislice-operator` 起動、`--allowed-proxy-images` / `--max-active-slices` / `--leader-elect` |
 | [`cmd/staging-policy-controller/main.go`](../cmd/staging-policy-controller/main.go) | 共有ステージングデモ用 Controller |
@@ -161,7 +162,7 @@ flowchart LR
 | 2 | `rewrite` | [`rewrite.go`](../internal/rewrite/rewrite.go), [`audit.go`](../internal/rewrite/audit.go), [`fuzz_test.go`](../internal/rewrite/fuzz_test.go) | Go AST + kubebuilder marker + Kustomize YAML 書き換え、`DiffAudit`（逆正規化）、`ResidualAudit`（独立残留検査） |
 | 3 | `certs` | [`tls.go`](../internal/certs/tls.go) | Webhook / localhost `apiproxy` 用 ECDSA P-256 証明書生成、有効期限判定、CA バンドルマージ |
 | 4 | `applyset` | [`applyset.go`](../internal/applyset/applyset.go) | KEP-3659 ApplySet ID 計算、親アノテーション生成、削除対象メンバー差分計算 |
-| 5 | `manifest` | [`bundle.go`](../internal/manifest/bundle.go), [`kustomize.go`](../internal/manifest/kustomize.go), [`deployment.go`](../internal/manifest/deployment.go), [`webhooks.go`](../internal/manifest/webhooks.go), [`artifacts.go`](../internal/manifest/artifacts.go), [`main_bundle.go`](../internal/manifest/main_bundle.go), [`inject.go`](../internal/manifest/inject.go), [`previewslice.go`](../internal/manifest/previewslice.go) | `Bundle` 合成、Kustomize 実行、PSA restricted 準拠 Deployment 正規化＋`apiproxy` サイドカー注入、Webhook 配線、gzip 済み `BundleConfigMap` 生成・展開、`inject-proxy` オフライン変換 |
+| 5 | `manifest` | [`bundle.go`](../internal/manifest/bundle.go), [`kustomize.go`](../internal/manifest/kustomize.go), [`deployment.go`](../internal/manifest/deployment.go), [`webhooks.go`](../internal/manifest/webhooks.go), [`artifacts.go`](../internal/manifest/artifacts.go), [`main_bundle.go`](../internal/manifest/main_bundle.go), [`inject.go`](../internal/manifest/inject.go), [`previewslice.go`](../internal/manifest/previewslice.go), [`rewrite_objects.go`](../internal/manifest/rewrite_objects.go), [`transform_cr.go`](../internal/manifest/transform_cr.go) | `Bundle` 合成、Kustomize 実行、`manifest-only` オブジェクト書き換え、`transform-cr` オフライン CR 変換、PSA restricted 準拠 Deployment 正規化＋`apiproxy` サイドカー注入、Webhook 配線、gzip 済み `BundleConfigMap` 生成・展開、`inject-proxy` オフライン変換 |
 | 6 | `guardrail` | [`validate.go`](../internal/guardrail/validate.go) | 適用前／クラスタ内共通の静的セキュリティ検査（禁止 RBAC グループ・`secrets`・`*`・Webhook `url` 拒否・conversion 制約・`shard` 保護・PSA restricted） |
 | 7 | `apiproxy` | [`proxy.go`](../internal/apiproxy/proxy.go) | ループバック HTTPS リバースプロキシ（`list/watch` selector 注入、単体 GET/PUT/PATCH/DELETE fail-closed 分離、動的・直接 Namespace 接頭辞リライト、証明書ホットリロード） |
 | 8 | `build` | [`image.go`](../internal/build/image.go) | Docker アーキテクチャ自動判定、静的 Linux クロスビルド、`docker build`、`kind load` |
@@ -186,12 +187,12 @@ flowchart LR
 | [`charts/kube-apislice/`](../charts/kube-apislice/) | 本番 Helm Chart（`values.yaml`、`values.schema.json`、`templates/`） |
 | [`examples/app-operator/`](../examples/app-operator/) | 複数 CRD・Webhook 2 種・Kustomize overlay を持つ固定テストターゲット |
 | [`examples/vanilla-operator/`](../examples/vanilla-operator/) | 無改造 Kubebuilder 風 Operator（`group` / `shard` 両モード実証） |
-| [`e2e/e2e_test.go`](../e2e/e2e_test.go) | 分離 `kind` クラスタで Proof #1〜#11 を一気通貫検証（`e2e/fixtures/pr-*.patch` と連携） |
+| [`e2e/e2e_test.go`](../e2e/e2e_test.go) | 分離 `kind` クラスタで Proof #1〜#12 を一気通貫検証（`e2e/fixtures/pr-*.patch` と連携） |
 | [`schemas/apislice.schema.json`](../schemas/apislice.schema.json) | `apislice.yaml` 用 Draft 2020-12 JSON Schema |
 | [`packaging/`](../packaging/) & [`scripts/render_release_packages.py`](../scripts/render_release_packages.py) | Krew / Homebrew テンプレートとリリース時の checksum 埋め込みスクリプト |
 | [`.github/workflows/`](../.github/workflows/) | `ci.yaml` / `security.yaml` / `release.yaml` / `apislice-preview.yaml` |
 
-### E2E Proof #1〜#11 インデックス（[`e2e/e2e_test.go`](../e2e/e2e_test.go)）
+### E2E Proof #1〜#12 インデックス（[`e2e/e2e_test.go`](../e2e/e2e_test.go)）
 
 - **#1〜#4**: 複数 CRD + Kustomize + ApplySet prune + 5 VAP + 22 ケース検証 + 共有 `staging-policy-controller` + 2 段階削除 & `DeleteStalled`（[`pr-a.patch`](../e2e/fixtures/pr-a.patch), [`pr-b.patch`](../e2e/fixtures/pr-b.patch)）
 - **#5**: `--mode=auto` による自動ラベル sharding & 共有 CRD 保護（[`pr-shard.patch`](../e2e/fixtures/pr-shard.patch)）
@@ -201,6 +202,7 @@ flowchart LR
 - **#9**: Helm Chart の実 API Server Server-Side Apply dry-run 検証
 - **#10**: 無改造 [`examples/vanilla-operator/`](../examples/vanilla-operator/) の `group` & `shard` 両モード動作
 - **#11**: `PreviewSlice` + `apiProxy` + `NetworkPolicy` + `logs --container=apislice-apiproxy` + `status --from-previewslice --events --markdown`
+- **#12**: `rewriteStrategy: manifest-only` 複数 API Group（`apps.spoke.example.io` + `net.spoke.example.io`）+ `--manifest-source` + Webhook パス保持 + `apislice transform-cr` + Read-Only `extraAllowedResources`（`storage.k8s.io:storageclasses:readonly`）
 
 ---
 

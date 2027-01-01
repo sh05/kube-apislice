@@ -170,6 +170,8 @@ spec:
                   properties:
                     apiGroup:
                       type: string
+                    readOnly:
+                      type: boolean
                     resources:
                       items:
                         type: string

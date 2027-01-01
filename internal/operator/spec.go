@@ -12,20 +12,43 @@ func findUnapprovedExtraResources(requested, approved []config.AllowedResourceRu
 	if len(requested) == 0 {
 		return nil
 	}
-	allowMap := map[string]map[string]bool{}
+	const (
+		levelNone      = 0
+		levelReadOnly  = 1
+		levelReadWrite = 2
+	)
+	allowMap := map[string]map[string]int{}
 	for _, rule := range approved {
 		if allowMap[rule.APIGroup] == nil {
-			allowMap[rule.APIGroup] = map[string]bool{}
+			allowMap[rule.APIGroup] = map[string]int{}
+		}
+		level := levelReadWrite
+		if rule.ReadOnly {
+			level = levelReadOnly
 		}
 		for _, res := range rule.Resources {
-			allowMap[rule.APIGroup][res] = true
+			if level > allowMap[rule.APIGroup][res] {
+				allowMap[rule.APIGroup][res] = level
+			}
 		}
 	}
 	var rejected []string
 	for _, rule := range requested {
+		reqLevel := levelReadWrite
+		if rule.ReadOnly {
+			reqLevel = levelReadOnly
+		}
 		for _, res := range rule.Resources {
-			if !allowMap[rule.APIGroup][res] {
-				rejected = append(rejected, rule.APIGroup+"/"+res)
+			gotLevel := levelNone
+			if allowMap[rule.APIGroup] != nil {
+				gotLevel = allowMap[rule.APIGroup][res]
+			}
+			if gotLevel < reqLevel {
+				if gotLevel == levelReadOnly && reqLevel == levelReadWrite {
+					rejected = append(rejected, rule.APIGroup+"/"+res+" (read-only approved)")
+				} else {
+					rejected = append(rejected, rule.APIGroup+"/"+res)
+				}
 			}
 		}
 	}
@@ -99,6 +122,7 @@ func buildTargetConfig(ps *platformv1alpha1.PreviewSlice) (*config.TargetConfig,
 		extra = append(extra, config.AllowedResourceRule{
 			APIGroup:  e.APIGroup,
 			Resources: append([]string(nil), e.Resources...),
+			ReadOnly:  e.ReadOnly,
 		})
 	}
 	target := &config.TargetConfig{

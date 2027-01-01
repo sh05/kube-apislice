@@ -446,6 +446,9 @@ Phase 1 で **`apislice.yaml` 契約** を導入し、単一 CRD 固定から「
   - **Proof #10b（`--mode=shard` + `apislice-apiproxy`）**: PSA `restricted` ネイティブサイドカー経由で `pr-van-s` のみが `preview-id=pr-van-s` 付き `Widget` を処理し、`main` が `team-alpha` 内の同ラベル CR を無視しつつ無ラベル CR を通常処理できること、および `delete` 後に共有 CRD と `main` CR が無傷であることを確認
 - **Proof #11（`PreviewSlice` + `apiProxy` + `NetworkPolicy` + `logs --container` + `status --from-previewslice --events`）**:
   - `examples/vanilla-operator` の `shard` + `--api-proxy` + `--network-policy` を `PreviewSlice` CR（`--emit-cr`）経由で投入し、`apislice wait --from-previewslice` で `Ready` 到達、`apislice-system-isolation` `NetworkPolicy` 作成、`apislice logs --container=apislice-apiproxy` の起動ログ出力、`apislice status --from-previewslice --events --markdown` の `API Proxy` / `Recent Events` 表示、および `delete` による完全撤去を確認
+- **Proof #12（`manifest-only` 複数 API Group + `--manifest-source` + Webhook パス保持 + `transform-cr` + Read-Only RBAC）**:
+  - 契約ディレクトリと外部マニフェストリポジトリを分離し、`controller-gen` ゼロ・`go-ast` 書き換えゼロで 2 API Group（`apps.spoke.example.io` + `net.spoke.example.io`）の CRD・ClusterRole・ValidatingWebhook（ハードコードパス保持）を展開
+  - `extraAllowedResources` の `readOnly: true`（`storage.k8s.io/storageclasses` の `get`/`list`/`watch`）が guardrail を通過すること、`apislice transform-cr --prefix-namespaces` で変換した複数グループ CR YAML が両グループとも Reconcile され、`deny-me` が保持済み Webhook パスで拒否され、`delete` 後に両 CRD・Webhook・全 Namespace が完全撤去されることを確認
 
 ---
 
@@ -476,7 +479,7 @@ make test && make build
 # 到達可能な Go 脆弱性スキャン（ルート＋examples/{app,vanilla}-operator）
 make vulncheck
 
-# 分離 kind クラスタ (apislice-e2e) で E2E（Proof #1〜#11）を全実行
+# 分離 kind クラスタ (apislice-e2e) で E2E（Proof #1〜#12）を全実行
 make e2e
 
 # 一時 kind クラスタと分離 kubeconfig を削除
@@ -489,9 +492,9 @@ make kind-down
 
 | サブコマンド | 主なフラグ（括弧内はデフォルト） | 用途 |
 |---|---|---|
-| `apislice render` | `--id`（必須）, `--out`（必須）, `--source`（`.`）, `--platform-namespace`, `--mode`（`auto`）, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝`--ttl`+6h 自動, 最低 24h）, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--emit-cr`, `--image`, `--tenant-namespaces`（`team-alpha,team-beta`）, `--controller-gen` | クラスタ不要のモード判定・オフライン書き換え・二重監査・guardrail 検証・マニフェスト出力（`--cert-issuer` / PSA `restricted` / `NetworkPolicy` 連携、`--emit-cr` 指定時は `previewslice-bundle-cm.yaml` / `previewslice-cr.yaml` / `previewslice.yaml` も生成） |
-| `apislice diff` | `--id`（必須）, `--source`（`.`）, `--platform-namespace`, `--mode`（`auto`）, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--json`, `--markdown` | 一時ディレクトリ自動削除付きのオフライン dry-run プラン表示（mode / API Group / TLS モード / API Proxy / PSA・NetworkPolicy / 置換件数 / ApplySet メンバー） |
-| `apislice apply` | `--id`（必須）, `--source`（`.`）, `--platform-namespace`, `--mode`（`auto`）, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝自動）, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--controller-gen`, `--kubeconfig`, `--context`, `--work-dir` | モード判定・（`group` 時）書き換え/監査・guardrail・イメージビルド/ロード・順序付き Apply・ApplySet 差分 prune |
+| `apislice render` | `--id`（必須）, `--out`（必須）, `--source`（`.`）, `--manifest-source`, `--rewrite-strategy`（`go-ast`\|`manifest-only`）, `--platform-namespace`, `--mode`（`auto`）, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝`--ttl`+6h 自動, 最低 24h）, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--emit-cr`, `--image`, `--tenant-namespaces`（`team-alpha,team-beta`）, `--controller-gen` | クラスタ不要のモード判定・オフライン書き換え（`go-ast` または `manifest-only`）・二重監査・guardrail 検証・マニフェスト出力（`--cert-issuer` / PSA `restricted` / `NetworkPolicy` 連携、`--emit-cr` 指定時は `previewslice-bundle-cm.yaml` / `previewslice-cr.yaml` / `previewslice.yaml` も生成） |
+| `apislice diff` | `--id`（必須）, `--source`（`.`）, `--manifest-source`, `--rewrite-strategy`, `--platform-namespace`, `--mode`（`auto`）, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--json`, `--markdown` | 一時ディレクトリ自動削除付きのオフライン dry-run プラン表示（mode / API Group / TLS モード / API Proxy / PSA・NetworkPolicy / 置換件数 / ApplySet メンバー） |
+| `apislice apply` | `--id`（必須）, `--source`（`.`）, `--manifest-source`, `--rewrite-strategy`, `--platform-namespace`, `--mode`（`auto`）, `--api-proxy`, `--proxy-image`, `--proxy-port`, `--proxy-rewrite-namespaces`, `--base-source`, `--base-ref`, `--ttl`, `--cert-ttl`（`0`＝自動）, `--cert-issuer`, `--enforce-psa-restricted`, `--network-policy`, `--image`, `--tenant-namespaces`, `--kind-cluster`, `--skip-build`, `--controller-gen`, `--kubeconfig`, `--context`, `--work-dir` | モード判定・（`group` 時）書き換え/監査・guardrail・（`manifest-only` 以外）イメージビルド/ロード・順序付き Apply・ApplySet 差分 prune |
 | `apislice wait` | `--id`（必須）, `--platform-namespace`, `--from-previewslice`, `--timeout`（`120s`）, `--kubeconfig`, `--context`, `--json` | 全 CRD・完全ロールアウト・EndpointSlice・Tenant NS での全 CRD `DryRun=All` プローブ完了を待機（`--from-previewslice` 時は `PreviewSlice.status.phase` をポーリング） |
 | `apislice status` | `--id`（必須）, `--platform-namespace`, `--from-previewslice`, `--events`, `--kubeconfig`, `--context`, `--json`, `--markdown` | `Mode`, `ApplySetID`, System/Tenant/動的作成ランタイム NS 一覧, CRD 別ライブ CR 数, 証明書期限, API Proxy, Controller Pod 健全性, `verificationScope`, 直近 Events（`--events`）, 停止診断を表示 |
 | `apislice list` | `--platform-namespace`, `--kubeconfig`, `--context`, `--json`, `--markdown` | プラットフォーム Namespace（デフォルト `apislice-system`）配下の全管理スライスのモード・フェーズ・経過時間・TTL・証明書期限・対象 API Group を一覧表示 |
@@ -503,6 +506,7 @@ make kind-down
 | `apislice init` | `--source`（`.`）, `--out`（`-` で標準出力）, `--name`, `--force` | 既存の Kubebuilder / Operator SDK リポジトリから `apislice.yaml` を自動生成 |
 | `apislice apiproxy` | `--listen`（`127.0.0.1:16443`）, `--health-addr`, `--mode`（`shard`\|`main`\|`group`）, `--group`, `--preview-id`, `--managed-namespace-prefix`, `--rewrite-namespaces`, `--tls-cert`, `--tls-key` | プロダクションコード変更ゼロで `labelSelector` 注入・ストリーミング `watch`・単体 `GET` 404 分離・任意 Namespace プレフィックス変換を行うループバックリバースプロキシネイティブサイドカー |
 | `apislice inject-proxy` | `--input`（必須）, `--output`, `--namespace`, `--group`（必須）, `--proxy-image`, `--proxy-port`（`16443`）, `--cert-ttl` | staging 用 `main` Deployment へ `apiproxy --mode=main` サイドカー・localhost TLS Secret / CA ConfigMap および Webhook `objectSelector` 除外をオフライン注入 |
+| `apislice transform-cr` | `--id`（必須）, `--mode`, `--source`（`.`）, `--group`, `--input`（`-` で stdin）, `--output`, `--prefix-namespaces`, `--namespace-map` | 複数ドキュメント CR YAML をオフラインで `group` モード `apiVersion` 書き換え（または `shard` モード `preview-id` ラベル付与）＋任意 Namespace 接頭辞/マッピング変換 |
 | `apislice completion` | `<bash\|zsh\|fish>` | シェル補完スクリプトを生成 |
 | `apislice version` | `--json` | ビルド時の `version` / `commit` / `date` / `goVersion` を表示（`-v` / `--version` 対応、`apislice-operator` は `-version`・`-leader-elect` 対応） |
 

@@ -268,6 +268,7 @@ func BuildPreviewSliceSubmissionWithOptions(
 		extra = append(extra, platformv1alpha1.PreviewSliceAllowedResource{
 			APIGroup:  e.APIGroup,
 			Resources: append([]string(nil), e.Resources...),
+			ReadOnly:  e.ReadOnly,
 		})
 	}
 
