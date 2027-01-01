@@ -163,7 +163,7 @@ apislice diff pr-124: <span class="t-key">mode=shard</span>
             <span class="spec-lbl" data-i18n="stat_teardown">Ordered teardown &amp; DeleteStalled</span>
           </div>
           <div class="spec-item">
-            <span class="spec-val">11 E2E proofs</span>
+            <span class="spec-val">12 E2E proofs</span>
             <span class="spec-lbl" data-i18n="stat_e2e">Verified on live kind every PR</span>
           </div>
         </div>
@@ -404,7 +404,7 @@ PR:   /registry/<span class="etcd-line-ok">pr-123.</span>workloads.example.io/ap
               <h3 id="arch-mode-title" data-i18n="mode_group_title">Group Mode — Full CRD Isolation</h3>
               <p id="arch-mode-desc" data-i18n="mode_group_desc">Default safe mode when CRDs, schemas, or conversion webhooks change. Zero sidecar overhead is injected.</p>
               <ul class="arch-list" id="arch-mode-list">
-                <li data-i18n="mode_group_b1">Rewrites Go AST, kubebuilder markers, Kustomize YAML, and sample CRs to pr-&lt;id&gt;.&lt;baseGroup&gt;.</li>
+                <li data-i18n="mode_group_b1">Supports multi-API-group (crds[].group) via go-ast rewrite (Go AST, markers, Kustomize) or manifest-only (--manifest-source, preserving webhook paths).</li>
                 <li data-i18n="mode_group_b2">Runs DiffAudit (byte-for-byte inverse normalization) and independent ResidualAudit.</li>
                 <li data-i18n="mode_group_b3">Preserves conversion backends until every CR and runtime Namespace finishes deleting.</li>
               </ul>
@@ -419,7 +419,7 @@ PR:   /registry/<span class="etcd-line-ok">pr-123.</span>workloads.example.io/ap
           <div class="pipe-step">
             <div class="pipe-num">01</div>
             <div class="pipe-name" data-i18n="pipe_1_t">Rewrite &amp; Codegen</div>
-            <div class="pipe-sub" data-i18n="pipe_1_d">Go AST + markers + controller-gen</div>
+            <div class="pipe-sub" data-i18n="pipe_1_d">Go AST + controller-gen (or manifest-only)</div>
           </div>
           <div class="pipe-step">
             <div class="pipe-num">02</div>
@@ -434,7 +434,7 @@ PR:   /registry/<span class="etcd-line-ok">pr-123.</span>workloads.example.io/ap
           <div class="pipe-step">
             <div class="pipe-num">04</div>
             <div class="pipe-name" data-i18n="pipe_4_t">ResidualAudit</div>
-            <div class="pipe-sub" data-i18n="pipe_4_d">Zero leftover baseGroup scan</div>
+            <div class="pipe-sub" data-i18n="pipe_4_d">Zero leftover base groups scan</div>
           </div>
           <div class="pipe-step">
             <div class="pipe-num">05</div>
@@ -457,8 +457,8 @@ PR:   /registry/<span class="etcd-line-ok">pr-123.</span>workloads.example.io/ap
         <div class="spec-grid">
           <article class="spec-cell">
             <div class="spec-index">01 / CONTRACT</div>
-            <h3 data-i18n="f1_t">Multi-CRD &amp; Kustomize overlays</h3>
-            <p data-i18n="f1_d">Declare multiple CRDs, Validating/Mutating webhooks, and Kustomize overlays in apislice.yaml (JSON Schema validated). Scaffold it with apislice init.</p>
+            <h3 data-i18n="f1_t">Multi-CRD, multi-group &amp; manifest-only</h3>
+            <p data-i18n="f1_d">Declare multiple CRDs, per-CRD API groups (crds[].group), Kustomize overlays, and rewriteStrategy: manifest-only (--manifest-source) in apislice.yaml (JSON Schema validated). Scaffold it with apislice init.</p>
           </article>
 
           <article class="spec-cell">
@@ -488,13 +488,13 @@ PR:   /registry/<span class="etcd-line-ok">pr-123.</span>workloads.example.io/ap
           <article class="spec-cell">
             <div class="spec-index">06 / ZERO-TRUST</div>
             <h3 data-i18n="f6_t">PreviewSlice Operator</h3>
-            <p data-i18n="f6_d">CI submits only PreviewSlice CR + gzipped BundleConfigMap via a namespace-scoped Role. Operator re-runs guardrails, enforces --allowed-proxy-images and quotas, and rotates dual-CA TLS or delegates to cert-manager.</p>
+            <p data-i18n="f6_d">CI submits only PreviewSlice CR + gzipped BundleConfigMap via a namespace-scoped Role. Operator re-runs guardrails, enforces --allowed-extra-resources (:readonly; secrets always forbidden), --allowed-proxy-images, and quotas, and rotates dual-CA TLS or delegates to cert-manager.</p>
           </article>
         </div>
 
         <div class="proof-bar">
-          <span data-i18n="proof_bar_text">Every pull request executes 11 live E2E proofs on an isolated kind cluster — covering multi-CRD overlays, conversion webhooks, vanilla-operator zero-code sharding, and zero-trust Operator rejections.</span>
-          <a href="https://github.com/sh05/kube-apislice/blob/main/README.md#verified-e2e-suite-make-e2e--proofs-111" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/README.md#verified-e2e-suite-make-e2e--proofs-111" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/README.ja.md" target="_blank" rel="noopener noreferrer" data-i18n="proof_bar_link">See Proof #1–#11 →</a>
+          <span data-i18n="proof_bar_text">Every pull request executes 12 live E2E proofs on an isolated kind cluster — covering multi-CRD overlays, conversion webhooks, vanilla-operator zero-code sharding, manifest-only multi-group with transform-cr and read-only RBAC, and zero-trust Operator rejections.</span>
+          <a href="https://github.com/sh05/kube-apislice/blob/main/README.md#verified-e2e-suite-make-e2e--proofs-112" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/README.md#verified-e2e-suite-make-e2e--proofs-112" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/README.ja.md" target="_blank" rel="noopener noreferrer" data-i18n="proof_bar_link">See Proof #1–#12 →</a>
         </div>
       </div>
     </section>
@@ -688,7 +688,7 @@ PR:   /registry/<span class="etcd-line-ok">pr-123.</span>workloads.example.io/ap
       <div class="container">
         <div class="section-header">
           <div class="section-kicker" data-i18n="cli_kicker">CLI Reference</div>
-          <h2 data-i18n="cli_title">16 composable subcommands</h2>
+          <h2 data-i18n="cli_title">17 composable subcommands</h2>
           <p class="section-desc" data-i18n="cli_desc">Filter by category or keyword. Every cluster-facing command supports explicit --kubeconfig, --context, and --platform-namespace.</p>
         </div>
 
@@ -703,7 +703,7 @@ PR:   /registry/<span class="etcd-line-ok">pr-123.</span>workloads.example.io/ap
 
           <div class="cli-search-group">
             <input type="search" id="cli-filter" class="filter-input" placeholder="Search commands or flags..." aria-label="Filter CLI subcommands" data-i18n-placeholder="cli_filter_ph">
-            <span class="filter-count" id="cli-count">16 / 16</span>
+            <span class="filter-count" id="cli-count">17 / 17</span>
           </div>
         </div>
 
@@ -717,9 +717,9 @@ PR:   /registry/<span class="etcd-line-ok">pr-123.</span>workloads.example.io/ap
               </tr>
             </thead>
             <tbody>
-              <tr data-category="lifecycle"><td class="cmd-name">render</td><td data-i18n="cmd_render">Offline mode resolution, rewrite, dual audits, guardrails, and ApplySet manifest emission</td><td class="cmd-flags"><code>--id</code><code>--out</code><code>--mode</code><code>--emit-cr</code><code>--platform-namespace</code></td></tr>
+              <tr data-category="lifecycle"><td class="cmd-name">render</td><td data-i18n="cmd_render">Offline mode resolution, rewrite (go-ast or manifest-only), dual audits, guardrails, and ApplySet manifest emission</td><td class="cmd-flags"><code>--id</code><code>--out</code><code>--mode</code><code>--rewrite-strategy</code><code>--emit-cr</code><code>--platform-namespace</code></td></tr>
               <tr data-category="lifecycle"><td class="cmd-name">diff</td><td data-i18n="cmd_diff">Offline dry-run plan showing mode, group, TLS, apiProxy, substitutions, and members</td><td class="cmd-flags"><code>--id</code><code>--mode</code><code>--base-ref</code><code>--json</code><code>--markdown</code></td></tr>
-              <tr data-category="lifecycle"><td class="cmd-name">apply</td><td data-i18n="cmd_apply">Resolve mode, build/load image, apply slice bundle, and prune removed members</td><td class="cmd-flags"><code>--id</code><code>--mode</code><code>--image</code><code>--tenant-namespaces</code><code>--skip-build</code></td></tr>
+              <tr data-category="lifecycle"><td class="cmd-name">apply</td><td data-i18n="cmd_apply">Resolve mode, build/load image, apply slice bundle, and prune removed members</td><td class="cmd-flags"><code>--id</code><code>--mode</code><code>--manifest-source</code><code>--image</code><code>--tenant-namespaces</code><code>--skip-build</code></td></tr>
               <tr data-category="lifecycle"><td class="cmd-name">wait</td><td data-i18n="cmd_wait">Verify CRDs Established, rollout, EndpointSlice, and tenant DryRun=All probes</td><td class="cmd-flags"><code>--id</code><code>--from-previewslice</code><code>--timeout</code><code>--json</code></td></tr>
               <tr data-category="lifecycle"><td class="cmd-name">delete</td><td data-i18n="cmd_delete">Ordered 2-phase / 7-stage teardown protecting conversion backends and shared CRDs</td><td class="cmd-flags"><code>--id</code><code>--timeout</code><code>--keep-record</code><code>--direct</code></td></tr>
               <tr data-category="inspect"><td class="cmd-name">status</td><td data-i18n="cmd_status">Inspect mode, CR counts, cert expiry, apiProxy, events, scope, and stall diagnostics</td><td class="cmd-flags"><code>--id</code><code>--from-previewslice</code><code>--events</code><code>--markdown</code></td></tr>
@@ -731,6 +731,7 @@ PR:   /registry/<span class="etcd-line-ok">pr-123.</span>workloads.example.io/ap
               <tr data-category="setup"><td class="cmd-name">init</td><td data-i18n="cmd_init">Scaffold apislice.yaml from an existing Kubebuilder / Operator SDK repo</td><td class="cmd-flags"><code>--source</code><code>--out</code><code>--name</code><code>--force</code></td></tr>
               <tr data-category="proxy"><td class="cmd-name">apiproxy</td><td data-i18n="cmd_apiproxy">Loopback HTTPS reverse proxy native sidecar for label sharding and namespace prefixing</td><td class="cmd-flags"><code>--listen</code><code>--mode</code><code>--group</code><code>--rewrite-namespaces</code></td></tr>
               <tr data-category="proxy"><td class="cmd-name">inject-proxy</td><td data-i18n="cmd_inject_proxy">Inject apiproxy --mode=main and webhook exclusions into staging manifests</td><td class="cmd-flags"><code>--input</code><code>--output</code><code>--group</code><code>--cert-ttl</code></td></tr>
+              <tr data-category="lifecycle"><td class="cmd-name">transform-cr</td><td data-i18n="cmd_transform_cr">Rewrite multi-document CR YAML offline (group apiVersion or shard label) with namespace prefix/map</td><td class="cmd-flags"><code>--id</code><code>--mode</code><code>--input</code><code>--prefix-namespaces</code><code>--namespace-map</code></td></tr>
               <tr data-category="setup"><td class="cmd-name">completion</td><td data-i18n="cmd_completion">Generate shell completion script for bash, zsh, or fish</td><td class="cmd-flags"><code>bash | zsh | fish</code></td></tr>
               <tr data-category="setup"><td class="cmd-name">version</td><td data-i18n="cmd_version">Print build version, commit, date, and Go runtime version</td><td class="cmd-flags"><code>--json</code></td></tr>
             </tbody>
@@ -770,8 +771,17 @@ PR:   /registry/<span class="etcd-line-ok">pr-123.</span>workloads.example.io/ap
           <a class="doc-row" href="https://github.com/sh05/kube-apislice/blob/main/README.md" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/README.md" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/README.ja.md" target="_blank" rel="noopener noreferrer">
             <div class="doc-row-main">
               <span class="doc-title" data-i18n="doc_readme_t">Full Architecture Reference</span>
-              <span class="doc-desc" data-i18n="doc_readme_d">KEP-3659 ApplySet spec, E2E Proofs #1–#11, and CI integration details.</span>
+              <span class="doc-desc" data-i18n="doc_readme_d">KEP-3659 ApplySet spec, E2E Proofs #1–#12, and CI integration details.</span>
               <span class="doc-path" data-path-en="README.md" data-path-ja="README.ja.md">README.md</span>
+            </div>
+            <span class="doc-ext" aria-hidden="true">↗</span>
+          </a>
+
+          <a class="doc-row" href="https://github.com/sh05/kube-apislice/blob/main/docs/codebase-guide.md" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/docs/codebase-guide.md" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/docs/codebase-guide.ja.md" target="_blank" rel="noopener noreferrer">
+            <div class="doc-row-main">
+              <span class="doc-title" data-i18n="doc_guide_t">Codebase Guide &amp; Reading Map</span>
+              <span class="doc-desc" data-i18n="doc_guide_d">Mermaid flow diagrams, 15-package map, and 8-point pre-v0.1.0 review checklist.</span>
+              <span class="doc-path" data-path-en="docs/codebase-guide.md" data-path-ja="docs/codebase-guide.ja.md">docs/codebase-guide.md</span>
             </div>
             <span class="doc-ext" aria-hidden="true">↗</span>
           </a>

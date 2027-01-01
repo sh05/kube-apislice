@@ -977,7 +977,7 @@ func TestWebsiteAssetsAndPagesWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	html := string(htmlRaw)
-	for _, ref := range []string{"styles.css", "app.js", "favicon.svg", "https://apislice.sh05.dev/"} {
+	for _, ref := range []string{"styles.css", "app.js", "favicon.svg", "https://apislice.sh05.dev/", "12 E2E proofs", "17 composable subcommands", "transform-cr", "docs/codebase-guide.md"} {
 		if !strings.Contains(html, ref) {
 			t.Fatalf("website/index.html missing reference %q", ref)
 		}
