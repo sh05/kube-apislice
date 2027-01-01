@@ -32,6 +32,7 @@ type Bundle struct {
 	ApplySetID         string
 	BaseGroup          string
 	TargetGroup        string
+	GroupMap           config.GroupMap
 	SystemNamespace    *corev1.Namespace
 	TenantNamespaces   []*corev1.Namespace
 	NamespacePrefix    string
@@ -217,10 +218,8 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 	}
 	sort.Strings(tenantNSNames)
 
-	targetGroup := config.TargetGroup(opts.PreviewID, opts.Target.BaseGroup)
-	if mode == config.ModeShard {
-		targetGroup = opts.Target.BaseGroup
-	}
+	gm := opts.Target.GroupMap(opts.PreviewID, mode)
+	targetGroup := gm.TargetGroupFor(opts.Target.BaseGroup)
 	prefix := config.NamespacePrefix(opts.PreviewID)
 	systemNSName := config.SystemNamespace(opts.PreviewID)
 	recordName := config.PreviewRecordName(opts.PreviewID)
@@ -270,7 +269,15 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 				hasConversion = true
 				break
 			}
-			if cfg, ok := opts.Target.FindCRD(crd.Spec.Names.Plural); ok && cfg.Conversion && len(crd.Spec.Versions) > 1 {
+			baseGrp := crd.Spec.Group
+			if orig, ok := gm.BaseGroupFor(baseGrp); ok {
+				baseGrp = orig
+			}
+			cfg, ok := opts.Target.FindCRDByGroupAndPlural(baseGrp, crd.Spec.Names.Plural)
+			if !ok {
+				cfg, ok = opts.Target.FindCRD(crd.Spec.Names.Plural)
+			}
+			if ok && cfg.Conversion && len(crd.Spec.Versions) > 1 {
 				hasConversion = true
 				break
 			}
@@ -360,7 +367,7 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		}
 		proxyGroup := ""
 		if mode == config.ModeShard {
-			proxyGroup = opts.Target.BaseGroup
+			proxyGroup = gm.BaseGroupsCSV()
 		}
 		proxyOpts = proxySidecarOpts{
 			Enabled:           true,
@@ -381,8 +388,14 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		for _, crd := range art.CRDs {
 			crdCopy := crd.DeepCopy()
 			crdCopy.Labels = mergeMaps(crdCopy.Labels, memberLabels)
+			baseGrp := crdCopy.Spec.Group
+			if orig, ok := gm.BaseGroupFor(baseGrp); ok {
+				baseGrp = orig
+			}
 			var crdCfg *config.CRDConfig
-			if cfg, ok := opts.Target.FindCRD(crdCopy.Spec.Names.Plural); ok {
+			if cfg, ok := opts.Target.FindCRDByGroupAndPlural(baseGrp, crdCopy.Spec.Names.Plural); ok {
+				crdCfg = &cfg
+			} else if cfg, ok := opts.Target.FindCRD(crdCopy.Spec.Names.Plural); ok {
 				crdCfg = &cfg
 			}
 			wireCRDConversion(crdCopy, crdCfg, systemNSName, op.WebhookServiceName, caBundle, caInject)
@@ -436,6 +449,7 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		Mode:            string(mode),
 		BaseGroup:       opts.Target.BaseGroup,
 		TargetGroup:     targetGroup,
+		GroupMap:        gm,
 		ManagedPrefix:   prefix,
 		ShardMode:       mode == config.ModeShard,
 		NeedsWebhookTLS: needsWebhookTLS,
@@ -522,6 +536,7 @@ func assembleBundle(opts BuildOptions, art *loadedArtifacts) (*Bundle, error) {
 		ApplySetID:         applySetID,
 		BaseGroup:          opts.Target.BaseGroup,
 		TargetGroup:        targetGroup,
+		GroupMap:           gm,
 		SystemNamespace:    systemNS,
 		TenantNamespaces:   tenantNSObjs,
 		NamespacePrefix:    prefix,

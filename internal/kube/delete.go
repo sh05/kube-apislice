@@ -149,6 +149,13 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 		if rec.TargetGroup == rec.BaseGroup || !strings.HasPrefix(rec.TargetGroup, opts.PreviewID+".") {
 			return rec, fmt.Errorf("refusing to delete slice %q: invalid group-mode targetGroup %q (baseGroup=%q)", opts.PreviewID, rec.TargetGroup, rec.BaseGroup)
 		}
+		for _, crdRec := range rec.EffectiveCRDs() {
+			bg := crdRec.EffectiveGroup(rec.BaseGroup)
+			tg := crdRec.EffectiveTargetGroup(rec.TargetGroup)
+			if tg == bg || !strings.HasPrefix(tg, opts.PreviewID+".") {
+				return rec, fmt.Errorf("refusing to delete slice %q: invalid group-mode CRD targetGroup %q (baseGroup=%q, plural=%q)", opts.PreviewID, tg, bg, crdRec.Plural)
+			}
+		}
 	}
 
 	crds := rec.EffectiveCRDs()
@@ -159,7 +166,7 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 	for _, crdRec := range crds {
 		crdName := crdRec.Name
 		if crdName == "" {
-			crdName = config.PreviewCRDName(crdRec.Plural, rec.TargetGroup)
+			crdName = config.PreviewCRDName(crdRec.Plural, crdRec.EffectiveTargetGroup(rec.TargetGroup))
 		}
 		crdObj, getErr := clients.APIExt.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, crdName, metav1.GetOptions{})
 		if apierrors.IsNotFound(getErr) {
@@ -182,13 +189,13 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 		for _, crdRec := range crds {
 			crdName := crdRec.Name
 			if crdName == "" {
-				crdName = config.PreviewCRDName(crdRec.Plural, rec.TargetGroup)
+				crdName = config.PreviewCRDName(crdRec.Plural, crdRec.EffectiveTargetGroup(rec.TargetGroup))
 			}
 			if !existingCRDs[crdName] {
 				continue
 			}
 			gvr := schema.GroupVersionResource{
-				Group:    rec.TargetGroup,
+				Group:    crdRec.EffectiveTargetGroup(rec.TargetGroup),
 				Version:  crdRec.StorageVersion,
 				Resource: crdRec.Plural,
 			}
@@ -221,13 +228,13 @@ func Delete(ctx context.Context, clients *Clients, opts DeleteOptions) (*state.P
 		for _, crdRec := range crds {
 			crdName := crdRec.Name
 			if crdName == "" {
-				crdName = config.PreviewCRDName(crdRec.Plural, rec.TargetGroup)
+				crdName = config.PreviewCRDName(crdRec.Plural, crdRec.EffectiveTargetGroup(rec.TargetGroup))
 			}
 			if !existingCRDs[crdName] {
 				continue
 			}
 			gvr := schema.GroupVersionResource{
-				Group:    rec.TargetGroup,
+				Group:    crdRec.EffectiveTargetGroup(rec.TargetGroup),
 				Version:  crdRec.StorageVersion,
 				Resource: crdRec.Plural,
 			}

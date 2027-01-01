@@ -338,8 +338,9 @@ type AllowlistEntry struct {
 	Reason  string `json:"reason"`
 }
 
-// CRDConfig describes one CRD under the target API group.
+// CRDConfig describes one CRD under the target operator (defaults to baseGroup when group is omitted).
 type CRDConfig struct {
+	Group             string                    `json:"group,omitempty"`
 	Kind              string                    `json:"kind"`
 	Plural            string                    `json:"plural"`
 	Versions          []string                  `json:"versions"`
@@ -347,6 +348,186 @@ type CRDConfig struct {
 	Conversion        bool                      `json:"conversion,omitempty"`
 	ProbeSpec         map[string]any            `json:"probeSpec,omitempty"`
 	VersionProbeSpecs map[string]map[string]any `json:"versionProbeSpecs,omitempty"`
+}
+
+// EffectiveGroup returns the CRD's configured API group, falling back to defaultBaseGroup.
+func (c CRDConfig) EffectiveGroup(defaultBaseGroup string) string {
+	if g := strings.TrimSpace(c.Group); g != "" {
+		return g
+	}
+	return defaultBaseGroup
+}
+
+// GroupPair maps an original API group to its effective slice API group.
+type GroupPair struct {
+	BaseGroup   string
+	TargetGroup string
+}
+
+// GroupMap deterministically maps one or more original API groups to effective slice API groups.
+type GroupMap struct {
+	pairs        []GroupPair // sorted lexicographically by BaseGroup
+	baseToTarget map[string]string
+	targetToBase map[string]string
+}
+
+// NewGroupMap constructs a GroupMap for previewID and mode from the given base groups.
+func NewGroupMap(previewID string, mode SliceMode, baseGroups []string) GroupMap {
+	seen := map[string]bool{}
+	var unique []string
+	for _, raw := range baseGroups {
+		g := strings.TrimSpace(raw)
+		if g == "" || seen[g] {
+			continue
+		}
+		seen[g] = true
+		unique = append(unique, g)
+	}
+	slices.Sort(unique)
+	pairs := make([]GroupPair, 0, len(unique))
+	for _, bg := range unique {
+		tg := bg
+		if mode == ModeGroup {
+			tg = TargetGroup(previewID, bg)
+		}
+		pairs = append(pairs, GroupPair{BaseGroup: bg, TargetGroup: tg})
+	}
+	return NewGroupMapFromPairs(pairs)
+}
+
+// NewGroupMapFromPairs constructs a GroupMap from explicit BaseGroup -> TargetGroup pairs.
+func NewGroupMapFromPairs(in []GroupPair) GroupMap {
+	b2t := make(map[string]string, len(in))
+	t2b := make(map[string]string, len(in))
+	pairs := make([]GroupPair, 0, len(in))
+	for _, p := range in {
+		bg := strings.TrimSpace(p.BaseGroup)
+		tg := strings.TrimSpace(p.TargetGroup)
+		if bg == "" || tg == "" {
+			continue
+		}
+		if _, exists := b2t[bg]; exists {
+			continue
+		}
+		b2t[bg] = tg
+		t2b[tg] = bg
+		pairs = append(pairs, GroupPair{BaseGroup: bg, TargetGroup: tg})
+	}
+	slices.SortFunc(pairs, func(a, b GroupPair) int {
+		return strings.Compare(a.BaseGroup, b.BaseGroup)
+	})
+	return GroupMap{
+		pairs:        pairs,
+		baseToTarget: b2t,
+		targetToBase: t2b,
+	}
+}
+
+// Pairs returns a copy of all mappings sorted lexicographically by BaseGroup.
+func (m GroupMap) Pairs() []GroupPair {
+	if len(m.pairs) == 0 {
+		return nil
+	}
+	out := make([]GroupPair, len(m.pairs))
+	copy(out, m.pairs)
+	return out
+}
+
+// PairsLongestFirst returns a copy of all mappings sorted by BaseGroup length descending,
+// then lexicographically by BaseGroup to prevent suffix-overlap corruption during replacement.
+func (m GroupMap) PairsLongestFirst() []GroupPair {
+	if len(m.pairs) == 0 {
+		return nil
+	}
+	out := make([]GroupPair, len(m.pairs))
+	copy(out, m.pairs)
+	slices.SortFunc(out, func(a, b GroupPair) int {
+		if len(a.BaseGroup) != len(b.BaseGroup) {
+			if len(a.BaseGroup) > len(b.BaseGroup) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.BaseGroup, b.BaseGroup)
+	})
+	return out
+}
+
+// BaseGroups returns all base API groups sorted lexicographically.
+func (m GroupMap) BaseGroups() []string {
+	if len(m.pairs) == 0 {
+		return nil
+	}
+	out := make([]string, len(m.pairs))
+	for i, p := range m.pairs {
+		out[i] = p.BaseGroup
+	}
+	return out
+}
+
+// TargetGroups returns all target API groups ordered by their sorted BaseGroup.
+func (m GroupMap) TargetGroups() []string {
+	if len(m.pairs) == 0 {
+		return nil
+	}
+	out := make([]string, len(m.pairs))
+	for i, p := range m.pairs {
+		out[i] = p.TargetGroup
+	}
+	return out
+}
+
+// TargetGroupFor returns the mapped target API group for base, or base itself if unknown.
+func (m GroupMap) TargetGroupFor(base string) string {
+	if tg, ok := m.baseToTarget[base]; ok {
+		return tg
+	}
+	return base
+}
+
+// BaseGroupFor returns the original base API group mapped to target, if present.
+func (m GroupMap) BaseGroupFor(target string) (string, bool) {
+	bg, ok := m.targetToBase[target]
+	return bg, ok
+}
+
+// HasBaseGroup reports whether g is a base API group in this map.
+func (m GroupMap) HasBaseGroup(g string) bool {
+	_, ok := m.baseToTarget[g]
+	return ok
+}
+
+// HasTargetGroup reports whether g is a target API group in this map.
+func (m GroupMap) HasTargetGroup(g string) bool {
+	_, ok := m.targetToBase[g]
+	return ok
+}
+
+// Len returns the number of mapped API groups.
+func (m GroupMap) Len() int {
+	return len(m.pairs)
+}
+
+// BaseGroupsCSV returns comma-separated base API groups.
+func (m GroupMap) BaseGroupsCSV() string {
+	return strings.Join(m.BaseGroups(), ",")
+}
+
+// TargetGroupsCSV returns comma-separated target API groups.
+func (m GroupMap) TargetGroupsCSV() string {
+	return strings.Join(m.TargetGroups(), ",")
+}
+
+// MapString returns deterministic comma-separated "base=target" mappings.
+func (m GroupMap) MapString() string {
+	if len(m.pairs) == 0 {
+		return ""
+	}
+	parts := make([]string, len(m.pairs))
+	for i, p := range m.pairs {
+		parts[i] = p.BaseGroup + "=" + p.TargetGroup
+	}
+	return strings.Join(parts, ",")
 }
 
 // EffectiveStorageVersion returns the configured storage version, or the first version if unset.
@@ -603,9 +784,14 @@ func (c *TargetConfig) ValidateCore() error {
 	if len(c.CRDs) == 0 {
 		errs = append(errs, "crds must not be empty (or specify legacy version/kind/plural)")
 	}
-	seenPlurals := map[string]bool{}
+	seenGroupPlurals := map[string]bool{}
 	for i, crd := range c.CRDs {
 		prefix := fmt.Sprintf("crds[%d]", i)
+		if g := strings.TrimSpace(crd.Group); g != "" {
+			if len(g) > 200 || !dns1123SubdomainRegex.MatchString(g) {
+				errs = append(errs, fmt.Sprintf("%s.group %q must be a valid DNS-1123 subdomain (<= 200 chars)", prefix, crd.Group))
+			}
+		}
 		if strings.TrimSpace(crd.Kind) == "" {
 			errs = append(errs, prefix+".kind is required")
 		}
@@ -613,10 +799,13 @@ func (c *TargetConfig) ValidateCore() error {
 			errs = append(errs, prefix+".plural is required")
 		} else if len(crd.Plural) > 63 || !dns1123LabelRegex.MatchString(crd.Plural) {
 			errs = append(errs, fmt.Sprintf("%s.plural %q must be a valid DNS-1123 label (<= 63 chars)", prefix, crd.Plural))
-		} else if seenPlurals[crd.Plural] {
-			errs = append(errs, fmt.Sprintf("%s.plural %q is duplicated", prefix, crd.Plural))
 		} else {
-			seenPlurals[crd.Plural] = true
+			key := crd.EffectiveGroup(c.BaseGroup) + "/" + crd.Plural
+			if seenGroupPlurals[key] {
+				errs = append(errs, fmt.Sprintf("%s.plural %q in group %q is duplicated", prefix, crd.Plural, crd.EffectiveGroup(c.BaseGroup)))
+			} else {
+				seenGroupPlurals[key] = true
+			}
 		}
 		if len(crd.Versions) == 0 {
 			errs = append(errs, prefix+".versions must not be empty")
@@ -670,6 +859,41 @@ func (c *TargetConfig) FindCRD(plural string) (CRDConfig, bool) {
 		}
 	}
 	return CRDConfig{}, false
+}
+
+// FindCRDByGroupAndPlural returns the CRDConfig matching effective API group and plural.
+func (c *TargetConfig) FindCRDByGroupAndPlural(group, plural string) (CRDConfig, bool) {
+	for _, crd := range c.CRDs {
+		if crd.EffectiveGroup(c.BaseGroup) == group && crd.Plural == plural {
+			return crd, true
+		}
+	}
+	return CRDConfig{}, false
+}
+
+// AllBaseGroups returns a deduplicated sorted list of baseGroup and any per-CRD groups.
+func (c *TargetConfig) AllBaseGroups() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(g string) {
+		g = strings.TrimSpace(g)
+		if g == "" || seen[g] {
+			return
+		}
+		seen[g] = true
+		out = append(out, g)
+	}
+	add(c.BaseGroup)
+	for _, crd := range c.CRDs {
+		add(crd.EffectiveGroup(c.BaseGroup))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// GroupMap returns the GroupMap for all API groups declared on this TargetConfig.
+func (c *TargetConfig) GroupMap(previewID string, mode SliceMode) GroupMap {
+	return NewGroupMap(previewID, mode, c.AllBaseGroups())
 }
 
 // AllPlurals returns all declared CRD plural resource names.

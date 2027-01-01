@@ -24,6 +24,7 @@ type DeploymentNormalizeOptions struct {
 	Mode            string
 	BaseGroup       string
 	TargetGroup     string
+	GroupMap        config.GroupMap
 	ManagedPrefix   string
 	ShardMode       bool
 	NeedsWebhookTLS bool
@@ -401,12 +402,16 @@ func normalizeOperatorDeployment(base *appsv1.Deployment, opts DeploymentNormali
 	}
 
 	// Inject standard APISLICE_* environment variables while preserving existing env vars.
-	// APISLICE_BASE_GROUP is intentionally omitted so group-mode rendered manifests contain zero opts.BaseGroup strings.
+	// APISLICE_BASE_GROUP and base=target maps are intentionally omitted so group-mode rendered
+	// manifests contain zero bare baseGroup strings (passing ResidualAudit).
 	c.Env = upsertEnv(c.Env, "APISLICE_PREVIEW_ID", opts.PreviewID)
 	c.Env = upsertEnv(c.Env, "APISLICE_MODE", opts.Mode)
 	c.Env = upsertEnv(c.Env, "APISLICE_MANAGED_NAMESPACE_PREFIX", opts.ManagedPrefix)
 	c.Env = upsertEnv(c.Env, "APISLICE_SYSTEM_NAMESPACE", opts.Namespace)
 	c.Env = upsertEnv(c.Env, "APISLICE_TARGET_GROUP", opts.TargetGroup)
+	if opts.GroupMap.Len() > 0 {
+		c.Env = upsertEnv(c.Env, "APISLICE_TARGET_GROUPS", opts.GroupMap.TargetGroupsCSV())
+	}
 
 	// Expand and upsert opt-in operator.args only; never force proprietary CLI flags.
 	replacer := strings.NewReplacer(
@@ -418,6 +423,8 @@ func normalizeOperatorDeployment(base *appsv1.Deployment, opts DeploymentNormali
 		"{{.WebhookCertDir}}", certDir,
 		"{{.WebhookPort}}", fmt.Sprintf("%d", webhookPort),
 		"{{.TargetGroup}}", opts.TargetGroup,
+		"{{.TargetGroups}}", opts.GroupMap.TargetGroupsCSV(),
+		"{{.GroupMap}}", opts.GroupMap.MapString(),
 		"{{.BaseGroup}}", opts.BaseGroup,
 	)
 	args := append([]string(nil), c.Args...)

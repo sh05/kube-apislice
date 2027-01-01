@@ -832,3 +832,67 @@ func TestValidateBundleWorkloadRejections(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateBundleMultiGroup(t *testing.T) {
+	base := buildValidTestBundle(t)
+	gm := config.NewGroupMap("pr-a", config.ModeGroup, []string{"workloads.example.io", "net.example.io"})
+	expectedCRDs := []ExpectedCRD{
+		{BaseGroup: "workloads.example.io", TargetGroup: "pr-a.workloads.example.io", Plural: "appworkloads"},
+		{BaseGroup: "net.example.io", TargetGroup: "pr-a.net.example.io", Plural: "approutes"},
+	}
+	opts := ValidateOptions{
+		BaseGroup:    "workloads.example.io",
+		TargetGroup:  "pr-a.workloads.example.io",
+		GroupMap:     gm,
+		PreviewID:    "pr-a",
+		ExpectedCRDs: expectedCRDs,
+		Mode:         config.ModeGroup,
+	}
+
+	b := *base
+	crd1 := base.CRDs[0].DeepCopy()
+	crd1.Spec.Group = "pr-a.workloads.example.io"
+	crd1.Spec.Names.Plural = "appworkloads"
+	crd1.Name = "appworkloads.pr-a.workloads.example.io"
+	crd2 := base.CRDs[0].DeepCopy()
+	crd2.Spec.Group = "pr-a.net.example.io"
+	crd2.Spec.Names.Plural = "approutes"
+	crd2.Name = "approutes.pr-a.net.example.io"
+	b.CRDs = []*apiextensionsv1.CustomResourceDefinition{crd1, crd2}
+
+	cr := base.ClusterRole.DeepCopy()
+	cr.Rules = []rbacv1.PolicyRule{
+		{APIGroups: []string{"pr-a.workloads.example.io"}, Resources: []string{"appworkloads", "appworkloads/status"}, Verbs: []string{"get", "list", "update"}},
+		{APIGroups: []string{"pr-a.net.example.io"}, Resources: []string{"approutes", "approutes/status"}, Verbs: []string{"get", "list", "update"}},
+	}
+	b.ClusterRole = cr
+
+	vwc := base.ValidatingWebhook.DeepCopy()
+	vwc.Webhooks[0].Rules[0].APIGroups = []string{"pr-a.workloads.example.io"}
+	if len(vwc.Webhooks) > 1 {
+		vwc.Webhooks[1].Rules[0].APIGroups = []string{"pr-a.net.example.io"}
+	}
+	b.ValidatingWebhook = vwc
+
+	if err := ValidateBundle(&b, opts); err != nil {
+		t.Fatalf("expected valid multi-group bundle to pass, got: %v", err)
+	}
+
+	// Secondary baseGroup must be rejected in CRD, RBAC, and Webhook.
+	badCRD := crd2.DeepCopy()
+	badCRD.Spec.Group = "net.example.io"
+	badCRD.Name = "approutes.net.example.io"
+	badB := b
+	badB.CRDs = []*apiextensionsv1.CustomResourceDefinition{crd1, badCRD}
+	badCR := cr.DeepCopy()
+	badCR.Rules = append(badCR.Rules, rbacv1.PolicyRule{APIGroups: []string{"net.example.io"}, Resources: []string{"approutes"}, Verbs: []string{"get"}})
+	badB.ClusterRole = badCR
+	badVWC := vwc.DeepCopy()
+	badVWC.Webhooks[0].Rules[0].APIGroups = []string{"net.example.io"}
+	badB.ValidatingWebhook = badVWC
+
+	vErr := ValidateBundle(&badB, opts)
+	assertViolation(t, vErr, "must not be base group \"net.example.io\"")
+	assertViolation(t, vErr, "must not grant access to base apiGroup \"net.example.io\"")
+	assertViolation(t, vErr, "forbidden apiGroup \"net.example.io\"")
+}

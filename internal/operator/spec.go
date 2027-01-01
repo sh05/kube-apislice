@@ -53,6 +53,7 @@ func buildTargetConfig(ps *platformv1alpha1.PreviewSlice) (*config.TargetConfig,
 			}
 		}
 		crds = append(crds, config.CRDConfig{
+			Group:             c.Group,
 			Kind:              c.Kind,
 			Plural:            c.Plural,
 			Versions:          append([]string(nil), c.Versions...),

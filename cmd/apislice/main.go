@@ -212,7 +212,7 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		if err != nil {
 			return nil, fmt.Errorf("rewrite: %w", err)
 		}
-		diffReport, err = rewrite.DiffAudit(baselineDir, outputDir, target.BaseGroup, rwRes.TargetGroup, target.CRDBasesDir())
+		diffReport, err = rewrite.DiffAuditGroups(baselineDir, outputDir, resolved.GroupMap, target.CRDBasesDir())
 		if err != nil {
 			return nil, fmt.Errorf("diff audit error: %w", err)
 		}
@@ -288,8 +288,10 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 	if err := guardrail.ValidateBundle(bundle, guardrail.ValidateOptions{
 		BaseGroup:             target.BaseGroup,
 		TargetGroup:           targetGroup,
+		GroupMap:              resolved.GroupMap,
 		PreviewID:             opts.ID,
 		Plurals:               target.AllPlurals(),
+		ExpectedCRDs:          guardrail.ExpectedCRDsFromTarget(target, resolved.GroupMap),
 		Mode:                  mode,
 		ServiceAccountName:    opCfg.ServiceAccountName,
 		DeploymentName:        opCfg.DeploymentName,
@@ -320,7 +322,7 @@ func prepareSlice(ctx context.Context, opts prepareOptions) (*preparedSlice, err
 		}
 	}
 
-	crdRecords := state.NewCRDRecords(target, targetGroup)
+	crdRecords := state.NewCRDRecordsForGroups(target, resolved.GroupMap)
 	primary := target.PrimaryCRD()
 	owned := manifest.OwnedResourcesFromBundle(bundle, opCfg, resolved.CertIssuer)
 	var apiProxyRec *config.APIProxyConfig

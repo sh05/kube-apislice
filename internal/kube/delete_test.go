@@ -395,3 +395,94 @@ func TestDeleteWebhooklessCertManagerDoesNotDeleteEmptyCertName(t *testing.T) {
 		t.Fatalf("expected no certificate delete calls with empty name, got %v", deletedCerts)
 	}
 }
+
+func TestDeleteMultiGroupDrainsBothGroupsAndRejectsTamperedCRDGroup(t *testing.T) {
+	ctx := context.Background()
+	const previewID = "pr-mgdel"
+	gm := config.NewGroupMap(previewID, config.ModeGroup, []string{"apps.example.io", "net.example.io"})
+	tg1 := gm.TargetGroupFor("apps.example.io")
+	tg2 := gm.TargetGroupFor("net.example.io")
+	systemNS := config.SystemNamespace(previewID)
+	tenantA := config.TenantNamespace(previewID, "team-alpha")
+	applySetID := applyset.ComputeID(config.PreviewRecordName(previewID), config.PlatformNamespace, "ConfigMap", "")
+	memberLabels := applyset.MemberLabels(applySetID, previewID)
+	crd1Name := config.PreviewCRDName("spokeapps", tg1)
+	crd2Name := config.PreviewCRDName("spokeroutes", tg2)
+	owned := state.NewOwnedResources(previewID, config.ModeGroup, []string{crd1Name, crd2Name}, false, false, []string{tenantA})
+	target := &config.TargetConfig{
+		Name:      "mg",
+		BaseGroup: "apps.example.io",
+		CRDs: []config.CRDConfig{
+			{Kind: "SpokeApp", Plural: "spokeapps", Versions: []string{"v1alpha1"}},
+			{Group: "net.example.io", Kind: "SpokeRoute", Plural: "spokeroutes", Versions: []string{"v1alpha1"}},
+		},
+	}
+	crdRecs := state.NewCRDRecordsForGroups(target, gm)
+	rec := &state.PreviewRecord{
+		PreviewID:         previewID,
+		Mode:              config.ModeGroup,
+		ApplySetID:        applySetID,
+		BaseGroup:         "apps.example.io",
+		TargetGroup:       tg1,
+		Version:           "v1alpha1",
+		Kind:              "SpokeApp",
+		Plural:            "spokeapps",
+		CRDs:              crdRecs,
+		SystemNamespace:   systemNS,
+		TenantNamespaces:  []string{tenantA},
+		NamespacePrefix:   config.NamespacePrefix(previewID),
+		Phase:             state.PhaseReady,
+		OwnedResources:    owned,
+		VerificationScope: state.NewVerificationScope(config.ModeGroup, "apps.example.io", tg1, crdRecs),
+	}
+
+	kubeCS := kubefake.NewClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: config.PlatformNamespace}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: systemNS, Labels: memberLabels}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantA, Labels: memberLabels}},
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: owned.ServiceAccount, Namespace: systemNS, Labels: memberLabels}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: owned.TLSSecret, Namespace: systemNS, Labels: memberLabels}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: owned.Service, Namespace: systemNS, Labels: memberLabels}},
+		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: owned.Deployment, Namespace: systemNS, Labels: memberLabels}},
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: owned.ClusterRole, Labels: memberLabels}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: owned.ClusterRoleBinding, Labels: memberLabels}},
+	)
+	apiExtCS := apiextfake.NewSimpleClientset(
+		&apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: crd1Name, Labels: memberLabels}},
+		&apiextensionsv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: crd2Name, Labels: memberLabels}},
+	)
+	listKinds := map[schema.GroupVersionResource]string{
+		{Group: tg1, Version: "v1alpha1", Resource: "spokeapps"}:   "SpokeAppList",
+		{Group: tg2, Version: "v1alpha1", Resource: "spokeroutes"}: "SpokeRouteList",
+	}
+	dynCS := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds,
+		&unstructured.Unstructured{Object: map[string]any{"apiVersion": tg1 + "/v1alpha1", "kind": "SpokeApp", "metadata": map[string]any{"name": "a1", "namespace": tenantA}}},
+		&unstructured.Unstructured{Object: map[string]any{"apiVersion": tg2 + "/v1alpha1", "kind": "SpokeRoute", "metadata": map[string]any{"name": "r1", "namespace": tenantA}}},
+	)
+	var deletedGroups []string
+	dynCS.PrependReactor("delete", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		deletedGroups = append(deletedGroups, a.GetResource().Group)
+		return false, nil, nil
+	})
+	if err := state.Save(ctx, kubeCS, rec); err != nil {
+		t.Fatal(err)
+	}
+	clients := &Clients{Kube: kubeCS, APIExt: apiExtCS, Dynamic: dynCS}
+	if _, err := Delete(ctx, clients, DeleteOptions{PreviewID: previewID, Timeout: 5 * time.Second}); err != nil {
+		t.Fatalf("multi-group Delete failed: %v", err)
+	}
+	if !slices.Contains(deletedGroups, tg1) || !slices.Contains(deletedGroups, tg2) {
+		t.Fatalf("expected CR deletions in both %s and %s, got %v", tg1, tg2, deletedGroups)
+	}
+
+	// Tampered secondary CRD targetGroup must be rejected.
+	badRec := *rec
+	badRec.CRDs = append([]state.CRDRecord(nil), rec.CRDs...)
+	badRec.CRDs[1].TargetGroup = "net.example.io"
+	if err := state.Save(ctx, kubeCS, &badRec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Delete(ctx, clients, DeleteOptions{PreviewID: previewID, Timeout: 500 * time.Millisecond}); err == nil || !strings.Contains(err.Error(), "targetGroup") {
+		t.Fatalf("expected tampered secondary CRD targetGroup rejection, got %v", err)
+	}
+}
