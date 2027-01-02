@@ -17,7 +17,7 @@
 - **KEP-3659 ApplySet lifecycle & ordered two-phase teardown**: Supports automatic pruning, multi-CRD Kustomize overlays, `--mode=auto|group|shard`, multi-version conversion webhooks, GC CronJob, and an optional in-cluster **`PreviewSlice` Operator**.
 
 For a 5-minute setup guide on your own Kubebuilder / Operator SDK repo, see [**docs/onboarding.md**](docs/onboarding.md) ([日本語](docs/onboarding.ja.md)).
-For a codebase walkthrough and pre-`v0.1.0` reading map with Mermaid diagrams, see [**docs/codebase-guide.md**](docs/codebase-guide.md) ([日本語](docs/codebase-guide.ja.md)).
+For a codebase walkthrough and reading map with Mermaid diagrams, see [**docs/codebase-guide.md**](docs/codebase-guide.md) ([日本語](docs/codebase-guide.ja.md)).
 
 ---
 

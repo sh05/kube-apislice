@@ -2,7 +2,7 @@
 
 [English](codebase-guide.md) | 日本語
 
-`v0.1.0` をタグ打ちする前に、外出先や GitHub Web / モバイルアプリから迷わずコード全体を読み進めるための実用ガイドです。すべての関数名・ファイルパスは、リポジトリ内の該当行への直リンク（`#L...`）になっています。
+外出先や GitHub Web / モバイルアプリから迷わずコード全体を読み進めるための実用ガイドです。すべての関数名・ファイルパスは、リポジトリ内の該当行への直リンク（`#L...`）になっています。
 
 > **なぜ HTML / Actions Artifact ではなく Markdown？** GitHub の `blob/` 画面は `.html` を生ソース表示し、Actions Artifact は `.zip` ダウンロード展開が必要で外出先で読みにくいため、Mermaid 図・表・ソース直リンクがそのまま描画される Markdown を正本としています。
 
@@ -17,7 +17,7 @@
 5. [目的別・時間別リーディングルート（読む関数／スキップする箇所）](#5-目的別時間別リーディングルート読む関数スキップする箇所)
 6. [Mermaid 図で追う 4 つの主要フロー](#6-mermaid-図で追う-4-つの主要フロー)
 7. [全リポジトリ・15 `internal/` パッケージ詳細マップ（行数目安付き）](#7-全リポジトリ15-internal-パッケージ詳細マップ行数目安付き)
-8. [`v0.1.0` リリース前セルフレビューの 8 つの急所](#8-v010-リリース前セルフレビューの-8-つの急所)
+8. [コードレビューの 8 つの急所](#8-コードレビューの-8-つの急所)
 
 ---
 
@@ -250,9 +250,9 @@ flowchart LR
 
 ---
 
-## 8. `v0.1.0` リリース前セルフレビューの 8 つの急所
+## 8. コードレビューの 8 つの急所
 
-最終チェック時は、次の 8 点だけを押さえれば十分です。
+変更をレビューするときは、次の 8 点だけを押さえれば十分です。
 
 1. **API 契約と immutability**: [`previewslice_types.go`](../api/v1alpha1/previewslice_types.go) の `previewID` / `mode` / `baseGroup` に CEL `self == oldSelf` があるか。[`schemas/apislice.schema.json`](../schemas/apislice.schema.json) と Helm CRD（`charts/kube-apislice/crds/`）が同期しているか。
 2. **Rewrite・複数 Group・二重監査**: [`replaceMultiAvoidingTargets`](../internal/rewrite/rewrite.go#L537) / [`replaceGroupForm`](../internal/manifest/rewrite_objects.go#L94) で接尾辞重複が安全に処理され、[`DiffAudit`](../internal/rewrite/audit.go#L68) と [`ResidualAuditWithOptions`](../internal/rewrite/audit.go#L203)（`PreserveWebhookPaths` 時も path 以外の全行監査）に抜け道がないか。

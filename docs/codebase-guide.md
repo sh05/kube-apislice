@@ -2,7 +2,7 @@
 
 English | [日本語](codebase-guide.ja.md)
 
-A practical walkthrough for reviewing the codebase directly in GitHub's web or mobile UI before tagging `v0.1.0`. Every function and path links straight to the corresponding line (`#L...`) in this repository.
+A practical walkthrough for reviewing the codebase directly in GitHub's web or mobile UI. Every function and path links straight to the corresponding line (`#L...`) in this repository.
 
 > **Why Markdown instead of HTML or an Actions artifact?** GitHub displays raw source for `.html` files in `blob/`, and GitHub Actions artifacts require downloading and unzipping locally. Markdown renders natively with Mermaid diagrams, tables, and clickable source links from anywhere.
 
@@ -17,7 +17,7 @@ A practical walkthrough for reviewing the codebase directly in GitHub's web or m
 5. [Time-Boxed Reading Routes (Read vs Skip)](#5-time-boxed-reading-routes-read-vs-skip)
 6. [4 Core Flows in Mermaid](#6-4-core-flows-in-mermaid)
 7. [Full Repository & 15 `internal/` Package Map (with Line Counts)](#7-full-repository--15-internal-package-map-with-line-counts)
-8. [8-Point Pre-`v0.1.0` Self-Review Checklist](#8-8-point-pre-v010-self-review-checklist)
+8. [8-Point Code Review Checklist](#8-8-point-code-review-checklist)
 
 ---
 
@@ -103,7 +103,7 @@ Jump straight to the exact code backing the invariants that matter most.
 
 ## 5. Time-Boxed Reading Routes (Read vs Skip)
 
-If you only have 15 minutes before cutting `v0.1.0`, **Route A** covers 80% of the design and safety invariants.
+If you only have 15 minutes, **Route A** covers 80% of the design and safety invariants.
 
 | Route | Time | Read These Functions (in order) | Skip for Now |
 | --- | --- | --- | --- |
@@ -250,9 +250,9 @@ flowchart LR
 
 ---
 
-## 8. 8-Point Pre-`v0.1.0` Self-Review Checklist
+## 8. 8-Point Code Review Checklist
 
-Focus your final pass on these 8 high-leverage spots:
+When reviewing changes, focus on these 8 high-leverage spots:
 
 1. **API Contract & Immutability**: Verify CEL `self == oldSelf` on `previewID`/`mode`/`baseGroup` in [`previewslice_types.go`](../api/v1alpha1/previewslice_types.go) and schema sync with [`schemas/apislice.schema.json`](../schemas/apislice.schema.json) and `charts/kube-apislice/crds/`.
 2. **Rewrite, Multi-Group & Dual Audits**: Confirm suffix-overlap safety in [`replaceMultiAvoidingTargets`](../internal/rewrite/rewrite.go#L537) / [`replaceGroupForm`](../internal/manifest/rewrite_objects.go#L94) and zero bypasses across [`DiffAudit`](../internal/rewrite/audit.go#L68) and [`ResidualAuditWithOptions`](../internal/rewrite/audit.go#L203) (all non-path lines audited even when `PreserveWebhookPaths` is true).
