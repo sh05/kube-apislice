@@ -162,7 +162,7 @@ flowchart LR
 | [`schemas/apislice.schema.json`](schemas/apislice.schema.json) | `apislice.yaml` 用 JSON Schema（Draft 2020-12、VS Code / Neovim 補完対応） |
 | [`docs/onboarding.ja.md`](docs/onboarding.ja.md) / [`docs/onboarding.md`](docs/onboarding.md) | 既存 Kubebuilder / Operator SDK プロジェクトへの 5 分導入ガイド（日本語 / 英語） |
 | [`docs/threat-model.ja.md`](docs/threat-model.ja.md) / [`docs/threat-model.md`](docs/threat-model.md) | 脅威モデルと 13 シナリオ多層防御マトリクス（日本語 / 英語、VAP 自己評価免除明記） |
-| [`docs/codebase-guide.ja.md`](docs/codebase-guide.ja.md) / [`docs/codebase-guide.md`](docs/codebase-guide.md) | リポジトリの歩き方・コードの読み方（日本語 / 英語、Mermaid 図・15 パッケージマップ・`v0.1.0` レビュー急所） |
+| [`docs/codebase-guide.ja.md`](docs/codebase-guide.ja.md) / [`docs/codebase-guide.md`](docs/codebase-guide.md) | リポジトリの歩き方・コードの読み方（日本語 / 英語、Mermaid 図・15 パッケージマップ・コードレビューの急所） |
 | [`deploy/base/`](deploy/base/) | 共通基盤 Kustomize（`Namespace/apislice-system`・`SA/apislice-platform`・5 種のプラットフォーム VAP）とルート [`deploy/kustomization.yaml`](deploy/kustomization.yaml)（本番統合スタック） |
 | [`deploy/operator/`](deploy/operator/) | `PreviewSlice` CRD、`manager.yaml`（`:8080/metrics`・`:v0.1.0`・`--proxy-image`）、`ci-submitter-rbac.yaml`、`kustomization.yaml`（`../base` 参照） |
 | [`deploy/platform/gc-cronjob.yaml`](deploy/platform/gc-cronjob.yaml) | `apislice-system/apislice-gc` CronJob・RBAC マニフェスト（`kustomization.yaml` は `../base` 参照） |
@@ -597,7 +597,7 @@ OSS 公開を見据え、依存更新と脆弱性検知・サプライチェー�
 - **ワークフロー・リリースハードニング**:
   - 全ワークフローでトップレベル `permissions: {}` ＋ ジョブ単位の最小権限、`actions/checkout@v7`（`persist-credentials: false`）を採用しています。
   - [`ci.yaml`](.github/workflows/ci.yaml) の `kustomize` 導入はバージョン固定＋`checksums.txt` の `sha256sum --check` 検証を行い、`curl | bash` を排除しています。
-  - [`release.yaml`](.github/workflows/release.yaml) は `-trimpath -ldflags="-s -w"` ビルド、SHA-256 `checksums.txt`、push 前の Trivy コンテナイメージスキャン、`docker/build-push-action@v6` の SBOM / provenance 付与、および `actions/attest@v4` によるバイナリ・イメージの SLSA 来歴証明を出力します。
+  - [`release.yaml`](.github/workflows/release.yaml) は `-trimpath -ldflags="-s -w"` ビルド、SHA-256 `checksums.txt`、push 前の Trivy コンテナイメージスキャン、`docker/build-push-action@v7` の SBOM / provenance 付与、および `actions/attest@v4` によるバイナリ・イメージの SLSA 来歴証明を出力します。
 - **セキュリティポリシー ([`SECURITY.md`](SECURITY.md))**: Private Vulnerability Reporting による非公開報告手順・サポート範囲・リリース検証コマンドを明記しています。
 
 GitHub リポジトリを OSS 公開する際は、リポジトリ設定側で以下を有効化してください。
