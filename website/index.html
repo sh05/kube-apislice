@@ -1,0 +1,836 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>kube-apislice — Isolated API-Group Slices for Kubernetes PR Previews</title>
+  <meta name="description" content="Run concurrent Operator and CRD PR previews on a shared multi-tenant Kubernetes staging cluster using isolated API-group slices, KEP-3659 ApplySet lifecycle, and 5 fail-closed platform VAPs.">
+  <meta name="theme-color" content="#fafaf8">
+  <link rel="canonical" href="https://apislice.sh05.dev/">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="kube-apislice">
+  <meta property="og:title" content="kube-apislice — Isolated API-Group Slices for Kubernetes PR Previews">
+  <meta property="og:description" content="Run concurrent CRD &amp; Operator PR previews on a shared multi-tenant Kubernetes staging cluster with 5 platform VAPs, KEP-3659 ApplySet lifecycle, and zero production code changes.">
+  <meta property="og:url" content="https://apislice.sh05.dev/">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="kube-apislice">
+  <meta name="twitter:description" content="Isolated API-group slices on a shared multi-tenant Kubernetes staging cluster for Operator and CRD PR previews.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body id="top">
+  <a class="skip-link" href="#main" data-i18n="skip_link">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand" href="#top" aria-label="kube-apislice home">
+        <img src="favicon.svg" alt="" width="24" height="24">
+        <span>kube-apislice</span>
+        <span class="brand-version">v0.1.0</span>
+      </a>
+
+      <nav aria-label="Primary navigation">
+        <ul class="nav-links">
+          <li><a href="#why" data-i18n="nav_why">Why</a></li>
+          <li><a href="#architecture" data-i18n="nav_arch">Architecture</a></li>
+          <li><a href="#features" data-i18n="nav_features">Capabilities</a></li>
+          <li><a href="#quickstart" data-i18n="nav_quickstart">Quick Start</a></li>
+          <li><a href="#security" data-i18n="nav_security">Security</a></li>
+          <li><a href="#cli" data-i18n="nav_cli">CLI</a></li>
+          <li><a href="#docs" data-i18n="nav_docs">Docs</a></li>
+        </ul>
+      </nav>
+
+      <div class="nav-actions">
+        <div class="lang-switch" role="group" aria-label="Language switcher">
+          <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
+          <button type="button" class="lang-btn" data-lang="ja" aria-pressed="false">日本語</button>
+        </div>
+
+        <button type="button" id="theme-toggle" class="icon-btn" aria-label="Toggle color theme" title="Toggle theme">
+          <svg id="theme-icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg id="theme-icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+
+        <a class="icon-btn" href="https://github.com/sh05/kube-apislice" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.55 0-.27-.01-1.17-.02-2.13-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.03 1.76 2.69 1.25 3.35.96.1-.74.4-1.25.73-1.54-2.55-.29-5.23-1.28-5.23-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a10.9 10.9 0 0 1 5.77 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.58.24 2.75.12 3.04.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.67.8.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
+          </svg>
+        </a>
+
+        <button type="button" id="menu-toggle" class="icon-btn menu-toggle" aria-expanded="false" aria-controls="mobile-drawer" aria-label="Toggle navigation menu">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="mobile-drawer" class="mobile-drawer">
+      <a href="#why" data-i18n="nav_why">Why</a>
+      <a href="#architecture" data-i18n="nav_arch">Architecture</a>
+      <a href="#features" data-i18n="nav_features">Capabilities</a>
+      <a href="#quickstart" data-i18n="nav_quickstart">Quick Start</a>
+      <a href="#security" data-i18n="nav_security">Security</a>
+      <a href="#cli" data-i18n="nav_cli">CLI</a>
+      <a href="#docs" data-i18n="nav_docs">Docs</a>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <div>
+            <p class="hero-meta-line" data-i18n="hero_meta">Kubernetes &gt;= 1.30 / KEP-3659 ApplySet / Apache-2.0</p>
+            <h1 data-i18n="hero_title">Isolated API-group slices for Kubernetes PR previews.</h1>
+            <p class="hero-subtitle" data-i18n="hero_subtitle">
+              Run concurrent Operator and CRD pull-request previews on a shared multi-tenant staging cluster — without spinning up a cluster per PR or modifying production Go code.
+            </p>
+            <div class="cta-row">
+              <a class="btn btn-primary" href="#quickstart" data-i18n="cta_quickstart">Quick Start</a>
+              <a class="btn" href="https://github.com/sh05/kube-apislice/blob/main/docs/onboarding.md" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/docs/onboarding.md" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/docs/onboarding.ja.md" target="_blank" rel="noopener noreferrer" data-i18n="cta_onboarding">5-min Onboarding</a>
+              <a class="cta-text-link" href="https://github.com/sh05/kube-apislice" target="_blank" rel="noopener noreferrer" data-i18n="cta_github">GitHub →</a>
+            </div>
+          </div>
+
+          <div class="console-card" aria-label="apislice CLI output example">
+            <div class="console-head">
+              <div class="console-tabs" role="tablist" aria-label="CLI session mode">
+                <button type="button" class="console-tab" role="tab" id="ctab-group" aria-controls="cpane-group" data-console-tab="group" aria-selected="true" data-i18n="console_tab_group">group</button>
+                <button type="button" class="console-tab" role="tab" id="ctab-shard" aria-controls="cpane-shard" data-console-tab="shard" aria-selected="false" data-i18n="console_tab_shard">shard</button>
+              </div>
+              <span class="console-context">apislice v0.1.0</span>
+            </div>
+
+            <div id="cpane-group" class="console-pane" role="tabpanel" aria-labelledby="ctab-group">
+              <pre class="console-body"><code><span class="t-prompt">$</span> apislice diff --id pr-123 --mode auto --base-ref origin/main
+apislice diff pr-123: <span class="t-key">mode=group</span>
+  <span class="t-key">group=</span>pr-123.workloads.example.io <span class="t-key">tls=</span>self-signed
+  <span class="t-key">apiProxy=</span>disabled <span class="t-key">systemNS=</span>as-pr-123-system
+  <span class="t-key">tenantNS=</span>[as-pr-123-team-alpha as-pr-123-team-beta]
+  <span class="t-key">guardrails=</span><span class="t-ok">PASS</span>
+
+<span class="t-prompt">$</span> apislice apply --id pr-123 --mode auto --base-ref origin/main
+<span class="t-ok">applied</span> apislice pr-123 (<span class="t-key">mode=group</span> crds=2
+  group=pr-123.workloads.example.io)
+
+<span class="t-prompt">$</span> apislice wait --id pr-123
+apislice pr-123 is <span class="t-ok">Ready</span> (systemNS=as-pr-123-system)
+
+<span class="t-prompt">$</span> apislice delete --id pr-123 --timeout 120s
+<span class="t-ok">deleted</span> apislice pr-123 cleanly (mode=group)</code></pre>
+            </div>
+
+            <div id="cpane-shard" class="console-pane" role="tabpanel" aria-labelledby="ctab-shard" hidden>
+              <pre class="console-body"><code><span class="t-prompt">$</span> apislice diff --id pr-124 --mode auto --base-ref origin/main
+apislice diff pr-124: <span class="t-key">mode=shard</span>
+  <span class="t-key">group=</span>workloads.example.io <span class="t-dim">(shared base CRD)</span>
+  <span class="t-key">apiProxy=</span>enabled(127.0.0.1:16443,rewriteNS=false)
+  <span class="t-key">systemNS=</span>as-pr-124-system
+  <span class="t-key">guardrails=</span><span class="t-ok">PASS</span>
+
+<span class="t-prompt">$</span> apislice apply --id pr-124 --mode auto --base-ref origin/main
+<span class="t-ok">applied</span> apislice pr-124 (<span class="t-key">mode=shard</span> crds=0
+  group=workloads.example.io)
+
+<span class="t-prompt">$</span> apislice delete --id pr-124 --timeout 120s
+<span class="t-ok">deleted</span> apislice pr-124 cleanly (mode=shard)
+  <span class="t-dim"># shared base CRD untouched</span></code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="spec-strip" aria-label="Project specifications">
+          <div class="spec-item">
+            <span class="spec-val">0 lines</span>
+            <span class="spec-lbl" data-i18n="stat_prod_code">Production Go code changes</span>
+          </div>
+          <div class="spec-item">
+            <span class="spec-val">5 VAPs</span>
+            <span class="spec-lbl" data-i18n="stat_vaps">Fail-closed platform policies</span>
+          </div>
+          <div class="spec-item">
+            <span class="spec-val">2-phase / 7-stage</span>
+            <span class="spec-lbl" data-i18n="stat_teardown">Ordered teardown &amp; DeleteStalled</span>
+          </div>
+          <div class="spec-item">
+            <span class="spec-val">12 E2E proofs</span>
+            <span class="spec-lbl" data-i18n="stat_e2e">Verified on live kind every PR</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Why API-Group Slicing -->
+    <section id="why" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker" data-i18n="why_kicker">Design Rationale</div>
+          <h2 data-i18n="why_title">Why API-group slicing instead of version separation?</h2>
+          <p class="section-desc" data-i18n-html="why_desc">
+            Adding a PR-only API <strong>version</strong> (<code>hoge/pr-v123</code>) does not isolate controllers: every version shares one CRD object and one etcd key space, so <code>main</code> and PR controllers reconcile the same CRs and overwrite <code>spec.versions</code>. Slicing the <strong>API group</strong> (<code>pr-123.hoge/v1</code>) gives each PR its own CRD and etcd prefix while reusing un-duplicated shared staging policies.
+          </p>
+        </div>
+
+        <div class="contrast-grid">
+          <div class="contrast-card contrast-bad">
+            <div class="contrast-title">
+              <span class="contrast-mark" aria-hidden="true">✗</span>
+              <span data-i18n="contrast_bad_title">Version separation collides in etcd</span>
+            </div>
+            <pre class="etcd-lines"><code>main: /registry/workloads.example.io/appworkloads/team-a/web
+PR:   /registry/workloads.example.io/appworkloads/team-a/web  <span class="etcd-line-warn">&lt;- same key</span></code></pre>
+            <p class="contrast-note" data-i18n="contrast_bad_note">API server converts between v1 and pr-v123 on read/write. Both controllers fight over the same object and CRD spec.versions.</p>
+          </div>
+
+          <div class="contrast-card contrast-good">
+            <div class="contrast-title">
+              <span class="contrast-mark" aria-hidden="true">✓</span>
+              <span data-i18n="contrast_good_title">API-group slicing isolates CRD &amp; etcd</span>
+            </div>
+            <pre class="etcd-lines"><code>main: /registry/workloads.example.io/appworkloads/team-a/web
+PR:   /registry/<span class="etcd-line-ok">pr-123.</span>workloads.example.io/appworkloads/as-pr-123-team-a/web</code></pre>
+            <p class="contrast-note" data-i18n="contrast_good_note">Distinct GVKs mean zero cross-visibility between main and concurrent PRs, while standard Deployments/Services hit shared staging directly.</p>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="cmp-table">
+            <thead>
+              <tr>
+                <th data-i18n="cmp_col_approach">Approach</th>
+                <th data-i18n="cmp_col_etcd">CRD / etcd Space</th>
+                <th data-i18n="cmp_col_main">Isolation from main</th>
+                <th data-i18n="cmp_col_shared">Shared Staging</th>
+                <th data-i18n="cmp_col_best">Recommended Use</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="row-primary">
+                <td>
+                  <div class="cmp-name-row">
+                    <span class="cmp-tag cmp-tag-primary" data-i18n="cmp_tag_primary">kube-apislice · Default</span>
+                    <strong data-i18n="cmp_row_grp_name">API-group slicing</strong>
+                    <code class="cmp-example">pr-123.hoge/v1</code>
+                  </div>
+                </td>
+                <td><span class="verdict"><span class="v-mark v-yes" aria-hidden="true">✓</span><span data-i18n="cmp_row_grp_etcd">Independent CRD &amp; etcd</span></span></td>
+                <td><span class="verdict"><span class="v-mark v-yes" aria-hidden="true">✓</span><span data-i18n="cmp_row_grp_main">Zero visibility across GVKs</span></span></td>
+                <td><span class="verdict"><span class="v-mark v-yes" aria-hidden="true">✓</span><span data-i18n="cmp_row_grp_shared">Direct (un-duplicated)</span></span></td>
+                <td data-i18n="cmp_row_grp_best">PRs modifying CRD schema, validation, or conversion webhooks</td>
+              </tr>
+              <tr class="row-secondary">
+                <td>
+                  <div class="cmp-name-row">
+                    <span class="cmp-tag cmp-tag-secondary" data-i18n="cmp_tag_secondary">kube-apislice · Auto fast path</span>
+                    <strong data-i18n="cmp_row_shard_name">Label sharding + apiproxy</strong>
+                    <code class="cmp-example">--mode=auto|shard</code>
+                  </div>
+                </td>
+                <td><span class="verdict"><span class="v-mark v-shared" aria-hidden="true">○</span><span data-i18n="cmp_row_shard_etcd">Shared base CRD (unchanged)</span></span></td>
+                <td><span class="verdict"><span class="v-mark v-yes" aria-hidden="true">✓</span><span data-i18n="cmp_row_shard_main">Isolated via preview-id label</span></span></td>
+                <td><span class="verdict"><span class="v-mark v-yes" aria-hidden="true">✓</span><span data-i18n="cmp_row_shard_shared">Direct (un-duplicated)</span></span></td>
+                <td data-i18n="cmp_row_shard_best">Controller logic PRs with zero API/CRD diff</td>
+              </tr>
+              <tr class="row-avoid">
+                <td>
+                  <div class="cmp-name-row">
+                    <span class="cmp-tag cmp-tag-avoid" data-i18n="cmp_tag_avoid">Anti-pattern</span>
+                    <strong data-i18n="cmp_row_ver_name">Version separation</strong>
+                    <code class="cmp-example">hoge/pr-v123</code>
+                  </div>
+                </td>
+                <td class="cell-avoid"><span class="verdict"><span class="v-mark v-no" aria-hidden="true">✗</span><span data-i18n="cmp_row_ver_etcd">Single shared CRD &amp; etcd</span></span></td>
+                <td class="cell-avoid"><span class="verdict"><span class="v-mark v-no" aria-hidden="true">✗</span><span data-i18n="cmp_row_ver_main">Collides via conversion</span></span></td>
+                <td><span class="verdict"><span class="v-mark v-shared" aria-hidden="true">○</span><span data-i18n="cmp_row_ver_shared">Direct</span></span></td>
+                <td data-i18n="cmp_row_ver_best">Avoid for concurrent PR previews</td>
+              </tr>
+              <tr class="row-alt">
+                <td>
+                  <div class="cmp-name-row">
+                    <span class="cmp-tag cmp-tag-alt" data-i18n="cmp_tag_alt">Alternative</span>
+                    <strong data-i18n="cmp_row_vc_name">vCluster / Dedicated cluster</strong>
+                    <code class="cmp-example">ephemeral-cluster</code>
+                  </div>
+                </td>
+                <td><span class="verdict"><span class="v-mark v-yes" aria-hidden="true">✓</span><span data-i18n="cmp_row_vc_etcd">Separate API server</span></span></td>
+                <td><span class="verdict"><span class="v-mark v-yes" aria-hidden="true">✓</span><span data-i18n="cmp_row_vc_main">Full isolation</span></span></td>
+                <td><span class="verdict"><span class="v-mark v-mid" aria-hidden="true">△</span><span data-i18n="cmp_row_vc_shared">Separated or synced</span></span></td>
+                <td data-i18n="cmp_row_vc_best">Untrusted external PRs or fixed-GVK host integrations</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="decision-bar" data-i18n-html="why_decision">
+          <strong>Rule of thumb:</strong> Use <code>--mode=auto</code> on shared staging — it picks <strong>shard</strong> when API/CRD files are unchanged and switches automatically to <strong>group</strong> when schemas or webhooks change. Reserve dedicated clusters for untrusted fork PR code.
+        </p>
+      </div>
+    </section>
+
+    <!-- Interactive Architecture -->
+    <section id="architecture" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker" data-i18n="arch_kicker">Topology</div>
+          <h2 data-i18n="arch_title">Multi-tenant topology on one staging cluster</h2>
+          <p class="section-desc" data-i18n="arch_desc">
+            Switch execution modes to inspect how control-plane privileges, API groups, sidecars, and un-duplicated staging policies connect.
+          </p>
+        </div>
+
+        <div class="mode-tabs" role="tablist" aria-label="Architecture mode selector">
+          <button type="button" class="mode-btn" role="tab" id="arch-tab-group" data-arch-mode="group" aria-selected="true" data-i18n="mode_group_tab">Group Mode</button>
+          <button type="button" class="mode-btn" role="tab" id="arch-tab-shard" data-arch-mode="shard" aria-selected="false" data-i18n="mode_shard_tab">Shard + apiproxy</button>
+          <button type="button" class="mode-btn" role="tab" id="arch-tab-operator" data-arch-mode="operator" aria-selected="false" data-i18n="mode_operator_tab">PreviewSlice Operator</button>
+        </div>
+
+        <div class="arch-grid">
+          <div class="arch-canvas">
+            <svg class="arch-svg" viewBox="0 0 820 420" role="img" aria-label="kube-apislice multi-tenant cluster architecture diagram">
+              <defs>
+                <marker id="arrowAccent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--svg-accent)"/>
+                </marker>
+                <marker id="arrowOk" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--svg-ok)"/>
+                </marker>
+              </defs>
+
+              <!-- Outer Cluster Frame -->
+              <rect x="12" y="12" width="796" height="396" rx="10" fill="var(--svg-frame)" stroke="var(--svg-stroke)" stroke-width="1.25"/>
+              <text x="28" y="34" fill="var(--svg-text-muted)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="600" data-i18n="svg_cluster_label">SHARED MULTI-TENANT STAGING CLUSTER (K8s &gt;= 1.30)</text>
+
+              <!-- Top Apply Arrow Lane (zero crossings) -->
+              <path d="M 140 76 L 140 56 L 679 56 L 679 74" fill="none" stroke="var(--svg-accent)" stroke-width="1.6" marker-end="url(#arrowAccent)"/>
+              <rect x="290" y="45" width="240" height="17" rx="3" fill="var(--svg-frame)"/>
+              <text id="svg-arrow-label" x="410" y="57" text-anchor="middle" fill="var(--svg-accent)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="600">KEP-3659 ApplySet + Guardrails</text>
+
+              <!-- Control Plane Box (apislice-system) -->
+              <rect id="svg-platform" class="arch-transition" x="28" y="76" width="224" height="128" rx="8" fill="var(--svg-accent-fill)" stroke="var(--svg-accent)" stroke-width="1.6"/>
+              <text x="44" y="99" fill="var(--svg-accent)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">apislice-system</text>
+              <text id="svg-platform-line1" x="44" y="122" fill="var(--svg-text)" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" font-weight="600">apislice CLI / ApplySet</text>
+              <text id="svg-platform-line2" x="44" y="141" fill="var(--svg-text-muted)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8">PreviewRecord + GC CronJob</text>
+              <rect x="44" y="158" width="192" height="28" rx="4" fill="var(--svg-box)" stroke="var(--svg-stroke-muted)"/>
+              <text id="svg-platform-badge" x="140" y="176" text-anchor="middle" fill="var(--svg-ok)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="600">SA: apislice-platform</text>
+
+              <!-- CI Submitter -> Control Plane straight vertical arrow -->
+              <path id="svg-ci-arrow" class="arch-transition" d="M 140 226 L 140 206" fill="none" stroke="var(--svg-stroke)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrowAccent)" opacity="0.4"/>
+
+              <!-- CI Submitter Box -->
+              <rect id="svg-ci" class="arch-transition" x="28" y="226" width="224" height="72" rx="8" fill="var(--svg-box)" stroke="var(--svg-stroke)" stroke-width="1.2" opacity="0.5"/>
+              <text x="44" y="248" fill="var(--svg-text)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2" font-weight="700">apislice-ci-submitter</text>
+              <text x="44" y="268" fill="var(--svg-text-muted)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">Role: previewslices, configmaps</text>
+              <text x="44" y="284" fill="var(--svg-text-muted)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">PreviewSlice + BundleConfigMap</text>
+
+              <!-- Legend Box -->
+              <rect x="28" y="314" width="224" height="74" rx="8" fill="var(--svg-box-sub)" stroke="var(--svg-stroke-muted)" stroke-width="1"/>
+              <line x1="42" y1="334" x2="64" y2="334" stroke="var(--svg-accent)" stroke-width="2"/>
+              <text x="72" y="337" fill="var(--svg-text-muted)" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10" data-i18n="svg_legend_ctrl">ApplySet / Operator control</text>
+              <line x1="42" y1="353" x2="64" y2="353" stroke="var(--svg-ok)" stroke-width="2"/>
+              <text x="72" y="356" fill="var(--svg-text-muted)" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10" data-i18n="svg_legend_shared">Standard Deployment / Service</text>
+              <circle cx="53" cy="372" r="6" fill="var(--svg-bad-fill)" stroke="var(--svg-bad)" stroke-width="1.2"/>
+              <text x="53" y="375.5" text-anchor="middle" fill="var(--svg-bad)" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" font-weight="700">×</text>
+              <text id="svg-isolation-label" x="72" y="375" fill="var(--svg-text-muted)" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10">Distinct GVK (no cross-watch)</text>
+
+              <!-- Main Operator Box -->
+              <rect x="296" y="76" width="226" height="128" rx="8" fill="var(--svg-box)" stroke="var(--svg-stroke)" stroke-width="1.3"/>
+              <text x="312" y="99" fill="var(--svg-text)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">main (app-system)</text>
+              <text x="312" y="119" fill="var(--svg-text-muted)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8">workloads.example.io</text>
+              <rect x="312" y="132" width="194" height="24" rx="4" fill="var(--svg-box-sub)" stroke="var(--svg-stroke-muted)"/>
+              <text x="322" y="148" fill="var(--svg-text)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6">team-alpha / team-beta</text>
+              <rect x="312" y="162" width="194" height="24" rx="4" fill="var(--svg-box-sub)" stroke="var(--svg-stroke-muted)"/>
+              <text id="svg-main-note" x="322" y="178" fill="var(--svg-text-muted)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">Base CRD untouched</text>
+
+              <!-- Isolation X between main and PR Slice -->
+              <line x1="522" y1="140" x2="566" y2="140" stroke="var(--svg-bad)" stroke-width="1.4" stroke-dasharray="4 3"/>
+              <circle cx="544" cy="140" r="10" fill="var(--svg-bad-fill)" stroke="var(--svg-bad)" stroke-width="1.3"/>
+              <text x="544" y="144" text-anchor="middle" fill="var(--svg-bad)" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="800">×</text>
+
+              <!-- PR Slice Box -->
+              <rect id="svg-slice" class="arch-transition" x="566" y="76" width="226" height="222" rx="8" fill="var(--svg-ok-fill)" stroke="var(--svg-ok)" stroke-width="1.6"/>
+              <text x="582" y="99" fill="var(--svg-ok)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">PR Slice (as-pr-a-*)</text>
+              <text id="svg-slice-group" x="582" y="117" fill="var(--svg-accent)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600">pr-a.workloads.example.io</text>
+
+              <rect x="582" y="128" width="194" height="56" rx="5" fill="var(--svg-box)" stroke="var(--svg-stroke-muted)"/>
+              <text x="592" y="145" fill="var(--svg-text)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700">as-pr-a-system</text>
+              <text id="svg-slice-ctrl" x="592" y="160" fill="var(--svg-text-muted)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.3">operator pod (no sidecar)</text>
+              <text id="svg-slice-tls" x="592" y="175" fill="var(--svg-ok)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2">webhook TLS + /convert CA</text>
+
+              <rect x="582" y="192" width="194" height="32" rx="5" fill="var(--svg-box)" stroke="var(--svg-stroke-muted)"/>
+              <text x="592" y="212" fill="var(--svg-text)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4">as-pr-a-team-alpha / -beta</text>
+
+              <rect x="582" y="232" width="194" height="26" rx="5" fill="var(--svg-box)" stroke="var(--svg-stroke-muted)"/>
+              <text x="592" y="249" fill="var(--svg-text-muted)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.3">as-pr-a-payments-rt (runtime)</text>
+
+              <rect x="582" y="266" width="194" height="22" rx="4" fill="var(--svg-box-sub)" stroke="var(--svg-ok)" stroke-opacity="0.55"/>
+              <text id="svg-slice-crd" x="679" y="281" text-anchor="middle" fill="var(--svg-ok)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600">Isolated PR CRD &amp; etcd</text>
+
+              <!-- Straight Downward Arrows to Shared Staging (zero crossings) -->
+              <path d="M 409 204 L 409 312" fill="none" stroke="var(--svg-ok)" stroke-width="1.6" marker-end="url(#arrowOk)"/>
+              <path d="M 679 298 L 679 312" fill="none" stroke="var(--svg-ok)" stroke-width="1.6" marker-end="url(#arrowOk)"/>
+              <rect x="330" y="246" width="158" height="20" rx="3" fill="var(--svg-frame)" stroke="var(--svg-stroke-muted)"/>
+              <text id="svg-shared-arrow-label" x="409" y="260" text-anchor="middle" fill="var(--svg-ok)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="600">Standard Deploy / Service</text>
+
+              <!-- Bottom Spanning Shared Staging Bar -->
+              <rect x="296" y="314" width="496" height="74" rx="8" fill="var(--svg-box)" stroke="var(--svg-stroke)" stroke-width="1.3"/>
+              <text x="310" y="335" fill="var(--svg-text)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2" font-weight="700" data-i18n="svg_shared_title">UN-DUPLICATED SHARED STAGING SUBSTRATE</text>
+
+              <line x1="454" y1="346" x2="454" y2="378" stroke="var(--svg-stroke-muted)" stroke-width="1"/>
+              <line x1="622" y1="346" x2="622" y2="378" stroke="var(--svg-stroke-muted)" stroke-width="1"/>
+
+              <text x="310" y="357" fill="var(--svg-ok)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.9" font-weight="600">5 Platform VAPs (Fail)</text>
+              <text x="310" y="373" fill="var(--svg-text-muted)" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" data-i18n="svg_shared_col1">Prefix &amp; label fencing</text>
+
+              <text x="466" y="357" fill="var(--svg-text)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.9" font-weight="600">staging-policy-controller</text>
+              <text x="466" y="373" fill="var(--svg-text-muted)" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5">Service -&gt; NetworkPolicy</text>
+
+              <text x="634" y="357" fill="var(--svg-text)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.9" font-weight="600">staging-deployment-policy</text>
+              <text x="634" y="373" fill="var(--svg-text-muted)" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" data-i18n="svg_shared_col3">Real admission rules</text>
+            </svg>
+          </div>
+
+          <aside class="arch-side" aria-live="polite">
+            <div>
+              <h3 id="arch-mode-title" data-i18n="mode_group_title">Group Mode — Full CRD Isolation</h3>
+              <p id="arch-mode-desc" data-i18n="mode_group_desc">Default safe mode when CRDs, schemas, or conversion webhooks change. Zero sidecar overhead is injected.</p>
+              <ul class="arch-list" id="arch-mode-list">
+                <li data-i18n="mode_group_b1">Supports multi-API-group (crds[].group) via go-ast rewrite (Go AST, markers, Kustomize) or manifest-only (--manifest-source, preserving webhook paths).</li>
+                <li data-i18n="mode_group_b2">Runs DiffAudit (byte-for-byte inverse normalization) and independent ResidualAudit.</li>
+                <li data-i18n="mode_group_b3">Preserves conversion backends until every CR and runtime Namespace finishes deleting.</li>
+              </ul>
+            </div>
+            <div>
+              <span class="arch-badge" id="arch-mode-badge" data-i18n="mode_group_badge">Zero sidecar overhead</span>
+            </div>
+          </aside>
+        </div>
+
+        <div class="pipeline-flow" aria-label="apislice pipeline stages">
+          <div class="pipe-step">
+            <div class="pipe-num">01</div>
+            <div class="pipe-name" data-i18n="pipe_1_t">Rewrite &amp; Codegen</div>
+            <div class="pipe-sub" data-i18n="pipe_1_d">Go AST + controller-gen (or manifest-only)</div>
+          </div>
+          <div class="pipe-step">
+            <div class="pipe-num">02</div>
+            <div class="pipe-name" data-i18n="pipe_2_t">DiffAudit</div>
+            <div class="pipe-sub" data-i18n="pipe_2_d">Inverse-normalized byte check</div>
+          </div>
+          <div class="pipe-step">
+            <div class="pipe-num">03</div>
+            <div class="pipe-name" data-i18n="pipe_3_t">Guardrails</div>
+            <div class="pipe-sub" data-i18n="pipe_3_d">RBAC, Webhook, CRD, PSA</div>
+          </div>
+          <div class="pipe-step">
+            <div class="pipe-num">04</div>
+            <div class="pipe-name" data-i18n="pipe_4_t">ResidualAudit</div>
+            <div class="pipe-sub" data-i18n="pipe_4_d">Zero leftover base groups scan</div>
+          </div>
+          <div class="pipe-step">
+            <div class="pipe-num">05</div>
+            <div class="pipe-name" data-i18n="pipe_5_t">ApplySet &amp; Teardown</div>
+            <div class="pipe-sub" data-i18n="pipe_5_d">KEP-3659 prune + 7-stage delete</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Capabilities (Hairline Specification Grid) -->
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker" data-i18n="feat_kicker">Capabilities</div>
+          <h2 data-i18n="feat_title">Engineered for multi-tenant Operator workflows</h2>
+          <p class="section-desc" data-i18n="feat_desc">Adopt API-group slicing incrementally — from a single Kubebuilder repository to platform-wide zero-trust CI.</p>
+        </div>
+
+        <div class="spec-grid">
+          <article class="spec-cell">
+            <div class="spec-index">01 / CONTRACT</div>
+            <h3 data-i18n="f1_t">Multi-CRD, multi-group &amp; manifest-only</h3>
+            <p data-i18n="f1_d">Declare multiple CRDs, per-CRD API groups (crds[].group), Kustomize overlays, and rewriteStrategy: manifest-only (--manifest-source) in apislice.yaml (JSON Schema validated). Scaffold it with apislice init.</p>
+          </article>
+
+          <article class="spec-cell">
+            <div class="spec-index">02 / ZERO-CODE</div>
+            <h3 data-i18n="f2_t">Zero production Go changes</h3>
+            <p data-i18n="f2_d">Run --mode=group with no sidecar, or --mode=shard via the PSA-restricted apislice-apiproxy native sidecar and staging-only inject-proxy transform.</p>
+          </article>
+
+          <article class="spec-cell">
+            <div class="spec-index">03 / MULTI-VERSION</div>
+            <h3 data-i18n="f3_t">Conversion webhooks &amp; CA wiring</h3>
+            <p data-i18n="f3_d">Rewires spec.conversion.webhook to as-&lt;id&gt;-system with slice-local CA bundles, probes every API version on wait, and keeps backends alive during DeleteStalled.</p>
+          </article>
+
+          <article class="spec-cell">
+            <div class="spec-index">04 / OWNERSHIP</div>
+            <h3 data-i18n="f4_t">KEP-3659 ApplySet &amp; safe pruning</h3>
+            <p data-i18n="f4_d">Tracks slice ownership with standard ApplySet parent/member labels, prunes removed tenant namespaces automatically, and refuses to prune namespaces with live CRs.</p>
+          </article>
+
+          <article class="spec-cell">
+            <div class="spec-index">05 / TEARDOWN</div>
+            <h3 data-i18n="f5_t">7-stage delete &amp; GC CronJob</h3>
+            <p data-i18n="f5_d">Drains CR finalizers and dynamic runtime namespaces before removing webhooks, workloads, or CRDs. Reclaims expired or stalled slices with Prometheus metrics and webhook alerts.</p>
+          </article>
+
+          <article class="spec-cell">
+            <div class="spec-index">06 / ZERO-TRUST</div>
+            <h3 data-i18n="f6_t">PreviewSlice Operator</h3>
+            <p data-i18n="f6_d">CI submits only PreviewSlice CR + gzipped BundleConfigMap via a namespace-scoped Role. Operator re-runs guardrails, enforces --allowed-extra-resources (:readonly; secrets always forbidden), --allowed-proxy-images, and quotas, and rotates dual-CA TLS or delegates to cert-manager.</p>
+          </article>
+        </div>
+
+        <div class="proof-bar">
+          <span data-i18n="proof_bar_text">Every pull request executes 12 live E2E proofs on an isolated kind cluster — covering multi-CRD overlays, conversion webhooks, vanilla-operator zero-code sharding, manifest-only multi-group with transform-cr and read-only RBAC, and zero-trust Operator rejections.</span>
+          <a href="https://github.com/sh05/kube-apislice/blob/main/README.md#verified-e2e-suite-make-e2e--proofs-112" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/README.md#verified-e2e-suite-make-e2e--proofs-112" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/README.ja.md" target="_blank" rel="noopener noreferrer" data-i18n="proof_bar_link">See Proof #1–#12 →</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Start -->
+    <section id="quickstart" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker" data-i18n="qs_kicker">Quick Start</div>
+          <h2 data-i18n="qs_title">Install once, preview every PR</h2>
+          <p class="section-desc" data-i18n="qs_desc">Deploy the platform control plane on a shared staging cluster (Kubernetes &gt;= 1.30), then launch previews from the CLI or reusable GitHub Actions.</p>
+        </div>
+
+        <div class="qs-panel">
+          <div class="qs-tablist" role="tablist" aria-label="Quick start options">
+            <button type="button" class="qs-tab" role="tab" id="tab-helm" aria-controls="pane-helm" aria-selected="true">Helm OCI</button>
+            <button type="button" class="qs-tab" role="tab" id="tab-kustomize" aria-controls="pane-kustomize" aria-selected="false">Kustomize</button>
+            <button type="button" class="qs-tab" role="tab" id="tab-cli" aria-controls="pane-cli" aria-selected="false">CLI</button>
+            <button type="button" class="qs-tab" role="tab" id="tab-gha" aria-controls="pane-gha" aria-selected="false">GitHub Actions</button>
+          </div>
+
+          <div class="qs-body">
+            <div id="pane-helm" class="qs-pane" role="tabpanel" aria-labelledby="tab-helm">
+              <p class="qs-note" data-i18n="qs_helm_note">Installs the 5 platform VAPs, apislice-operator, GC CronJob, and low-privilege CI submitter RBAC via GHCR OCI.</p>
+              <div class="code-block">
+                <button type="button" class="copy-btn" data-copy-target="code-helm" data-i18n="btn_copy">Copy</button>
+                <pre><code id="code-helm"><span class="c-cmd">helm upgrade --install</span> kube-apislice \
+  <span class="c-val">oci://ghcr.io/sh05/kube-apislice/charts/kube-apislice</span> \
+  <span class="c-flag">--version</span> 0.1.0 \
+  <span class="c-flag">--namespace</span> apislice-system \
+  <span class="c-flag">--create-namespace</span> \
+  <span class="c-flag">--set</span> operator.allowedProxyImages[0]=ghcr.io/sh05/kube-apislice:</code></pre>
+              </div>
+            </div>
+
+            <div id="pane-kustomize" class="qs-pane" role="tabpanel" aria-labelledby="tab-kustomize" hidden>
+              <p class="qs-note" data-i18n="qs_kustomize_note">Combined production Kustomize stack — zero staging demo resources and zero duplicate objects.</p>
+              <div class="code-block">
+                <button type="button" class="copy-btn" data-copy-target="code-kustomize" data-i18n="btn_copy">Copy</button>
+                <pre><code id="code-kustomize"><span class="c-com"># Full production stack (base + GC CronJob + Operator + CI submitter RBAC)</span>
+<span class="c-cmd">kubectl apply</span> <span class="c-flag">-k</span> <span class="c-val">github.com/sh05/kube-apislice/deploy?ref=v0.1.0</span>
+
+<span class="c-com"># Or install individual bundles (each includes ../base idempotently)</span>
+<span class="c-cmd">kubectl apply</span> <span class="c-flag">-k</span> <span class="c-val">github.com/sh05/kube-apislice/deploy/base?ref=v0.1.0</span>
+<span class="c-cmd">kubectl apply</span> <span class="c-flag">-k</span> <span class="c-val">github.com/sh05/kube-apislice/deploy/operator?ref=v0.1.0</span>
+<span class="c-cmd">kubectl apply</span> <span class="c-flag">-k</span> <span class="c-val">github.com/sh05/kube-apislice/deploy/platform?ref=v0.1.0</span></code></pre>
+              </div>
+            </div>
+
+            <div id="pane-cli" class="qs-pane" role="tabpanel" aria-labelledby="tab-cli" hidden>
+              <p class="qs-note" data-i18n="qs_cli_note">Scaffold apislice.yaml, verify prerequisites with doctor, preview offline with diff, then apply and cleanly delete.</p>
+              <div class="code-block">
+                <button type="button" class="copy-btn" data-copy-target="code-cli" data-i18n="btn_copy">Copy</button>
+                <pre><code id="code-cli"><span class="c-cmd">apislice init</span> <span class="c-flag">--source</span> .
+<span class="c-cmd">apislice doctor</span> <span class="c-flag">--kubeconfig</span> /path/to/staging.yaml <span class="c-flag">--context</span> staging
+<span class="c-cmd">apislice diff</span> <span class="c-flag">--id</span> pr-123 <span class="c-flag">--mode</span> auto <span class="c-flag">--base-ref</span> origin/main <span class="c-flag">--markdown</span>
+
+<span class="c-cmd">apislice apply</span> <span class="c-flag">--id</span> pr-123 <span class="c-flag">--mode</span> auto <span class="c-flag">--base-ref</span> origin/main \
+  <span class="c-flag">--image</span> <span class="c-val">ghcr.io/org/my-operator:pr-123</span> \
+  <span class="c-flag">--kubeconfig</span> /path/to/staging.yaml <span class="c-flag">--context</span> staging
+<span class="c-cmd">apislice wait</span> <span class="c-flag">--id</span> pr-123 <span class="c-flag">--kubeconfig</span> /path/to/staging.yaml <span class="c-flag">--context</span> staging
+<span class="c-cmd">apislice delete</span> <span class="c-flag">--id</span> pr-123 <span class="c-flag">--timeout</span> 120s <span class="c-flag">--kubeconfig</span> /path/to/staging.yaml <span class="c-flag">--context</span> staging</code></pre>
+              </div>
+            </div>
+
+            <div id="pane-gha" class="qs-pane" role="tabpanel" aria-labelledby="tab-gha" hidden>
+              <p class="qs-note" data-i18n="qs_gha_note">Reusable workflow_call with SHA-256 verified binary download, isolated kubeconfig, step summary, and sticky PR comments.</p>
+              <div class="code-block">
+                <button type="button" class="copy-btn" data-copy-target="code-gha" data-i18n="btn_copy">Copy</button>
+                <pre><code id="code-gha"><span class="c-cmd">jobs:</span>
+  preview-up:
+    if: github.event.action != 'closed'
+    uses: <span class="c-val">sh05/kube-apislice/.github/workflows/apislice-preview.yaml@main</span>
+    with:
+      action: apply
+      preview-id: pr-${{ github.event.number }}
+      apislice-version: v0.1.0
+      image: ghcr.io/org/my-operator:pr-${{ github.event.number }}
+      mode: auto
+      skip-build: false
+      push-image: true
+      ttl: 24h
+    secrets:
+      KUBECONFIG_B64: ${{ secrets.STAGING_KUBECONFIG_B64 }}
+
+  preview-down:
+    if: github.event.action == 'closed'
+    uses: <span class="c-val">sh05/kube-apislice/.github/workflows/apislice-preview.yaml@main</span>
+    with:
+      action: delete
+      preview-id: pr-${{ github.event.number }}
+      apislice-version: v0.1.0
+    secrets:
+      KUBECONFIG_B64: ${{ secrets.STAGING_KUBECONFIG_B64 }}</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <p class="qs-footnote" data-i18n-html="qs_footnote">
+          <strong>Safety note:</strong> All cluster-facing commands accept explicit <code>--kubeconfig</code> and <code>--context</code> flags and never modify <code>~/.kube/config</code>. Run <code>make e2e</code> to test against an isolated <code>kind</code> cluster.
+        </p>
+      </div>
+    </section>
+
+    <!-- Security -->
+    <section id="security" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker" data-i18n="sec_kicker">Defense in Depth</div>
+          <h2 data-i18n="sec_title">5 platform ValidatingAdmissionPolicies</h2>
+          <p class="section-desc" data-i18n="sec_desc">Pre-apply static guardrails run before YAML leaves CI; fail-closed admission policies enforce tenant and state boundaries inside the API server.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="vap_col_name">Policy</th>
+                <th data-i18n="vap_col_scope">Scope &amp; Operations</th>
+                <th data-i18n="vap_col_rule">Enforcement Rule</th>
+                <th data-i18n="vap_col_mode">Failure Policy</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="vap-policy">apislice-routing-label-guard</td>
+                <td class="vap-scope">namespaces · CREATE, UPDATE</td>
+                <td data-i18n="vap_1">Blocks spoofing apislice.sh05.dev/preview-id on main or foreign namespaces.</td>
+                <td><span class="policy-fail">Fail</span></td>
+              </tr>
+              <tr>
+                <td class="vap-policy">apislice-namespace-fencing</td>
+                <td class="vap-scope">namespaces · CREATE, UPDATE, DELETE</td>
+                <td data-i18n="vap_2">Locks slice controller namespace mutations strictly to its own as-&lt;id&gt;-* prefix (excluding -system).</td>
+                <td><span class="policy-fail">Fail</span></td>
+              </tr>
+              <tr>
+                <td class="vap-policy">apislice-workload-fencing</td>
+                <td class="vap-scope">Namespaced */* · CREATE, UPDATE, DELETE</td>
+                <td data-i18n="vap_3">Fences all namespaced mutations and subresources inside matching preview-id namespaces; allows events/leases only in -system.</td>
+                <td><span class="policy-fail">Fail</span></td>
+              </tr>
+              <tr>
+                <td class="vap-policy">apislice-platform-gc-guard</td>
+                <td class="vap-scope">Cluster &amp; Namespaced · DELETE</td>
+                <td data-i18n="vap_4">Restricts apislice-platform DELETEs solely to slice-owned resources labeled managed-by=apislice or created-by=preview-controller.</td>
+                <td><span class="policy-fail">Fail</span></td>
+              </tr>
+              <tr>
+                <td class="vap-policy">apislice-state-guard</td>
+                <td class="vap-scope">configmaps (platform NS) · CREATE, UPDATE, DELETE</td>
+                <td data-i18n="vap_5">Protects apislice-* PreviewRecord ConfigMaps from confused-deputy tampering while allowing apislice-bundle-* submissions.</td>
+                <td><span class="policy-fail">Fail</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="controls-grid" aria-label="Supply-chain and runtime security controls">
+          <div class="control-cell">
+            <div class="control-key">Provenance</div>
+            <div class="control-val" data-i18n="ctrl_prov">actions/attest@v4 SLSA + SBOM</div>
+          </div>
+          <div class="control-cell">
+            <div class="control-key">Static Analysis</div>
+            <div class="control-val" data-i18n="ctrl_static">CodeQL (Go, Actions) · OpenSSF Scorecard</div>
+          </div>
+          <div class="control-cell">
+            <div class="control-key">Vulnerability Gates</div>
+            <div class="control-val" data-i18n="ctrl_vuln">govulncheck (3 modules) · Trivy fs/image</div>
+          </div>
+          <div class="control-cell">
+            <div class="control-key">Runtime Hardening</div>
+            <div class="control-val" data-i18n="ctrl_runtime">distroless:nonroot (65532) · PSA restricted</div>
+          </div>
+        </div>
+
+        <div class="callout-warn">
+          <div>
+            <strong data-i18n="nongoal_title">Explicit Non-Goal: Not a sandbox for untrusted PR code</strong>
+            <p data-i18n="nongoal_desc">Shared-cluster API-group slicing targets trusted internal engineering teams — never run untrusted external fork PR binaries on a shared cluster. Because Kubernetes skips VAP self-evaluation on VAP objects themselves, VAP deletion protection is enforced via RBAC.</p>
+          </div>
+          <a class="btn" href="https://github.com/sh05/kube-apislice/blob/main/docs/threat-model.md" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/docs/threat-model.md" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/docs/threat-model.ja.md" target="_blank" rel="noopener noreferrer" data-i18n="sec_cta">Read Threat Model (T1–T13)</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- CLI Reference -->
+    <section id="cli" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker" data-i18n="cli_kicker">CLI Reference</div>
+          <h2 data-i18n="cli_title">17 composable subcommands</h2>
+          <p class="section-desc" data-i18n="cli_desc">Filter by category or keyword. Every cluster-facing command supports explicit --kubeconfig, --context, and --platform-namespace.</p>
+        </div>
+
+        <div class="cli-toolbar">
+          <div class="chip-row" role="group" aria-label="Filter subcommands by category">
+            <button type="button" class="chip-btn" data-cli-cat="all" aria-pressed="true" data-i18n="cat_all">All</button>
+            <button type="button" class="chip-btn" data-cli-cat="lifecycle" aria-pressed="false" data-i18n="cat_lifecycle">Lifecycle</button>
+            <button type="button" class="chip-btn" data-cli-cat="inspect" aria-pressed="false" data-i18n="cat_inspect">Inspect &amp; Ops</button>
+            <button type="button" class="chip-btn" data-cli-cat="proxy" aria-pressed="false" data-i18n="cat_proxy">Zero-Code Proxy</button>
+            <button type="button" class="chip-btn" data-cli-cat="setup" aria-pressed="false" data-i18n="cat_setup">Setup</button>
+          </div>
+
+          <div class="cli-search-group">
+            <input type="search" id="cli-filter" class="filter-input" placeholder="Search commands or flags..." aria-label="Filter CLI subcommands" data-i18n-placeholder="cli_filter_ph">
+            <span class="filter-count" id="cli-count">17 / 17</span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table id="cli-table">
+            <thead>
+              <tr>
+                <th data-i18n="cli_col_cmd">Command</th>
+                <th data-i18n="cli_col_purpose">Purpose</th>
+                <th data-i18n="cli_col_flags">Key Flags</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr data-category="lifecycle"><td class="cmd-name">render</td><td data-i18n="cmd_render">Offline mode resolution, rewrite (go-ast or manifest-only), dual audits, guardrails, and ApplySet manifest emission</td><td class="cmd-flags"><code>--id</code><code>--out</code><code>--mode</code><code>--rewrite-strategy</code><code>--emit-cr</code><code>--platform-namespace</code></td></tr>
+              <tr data-category="lifecycle"><td class="cmd-name">diff</td><td data-i18n="cmd_diff">Offline dry-run plan showing mode, group, TLS, apiProxy, substitutions, and members</td><td class="cmd-flags"><code>--id</code><code>--mode</code><code>--base-ref</code><code>--json</code><code>--markdown</code></td></tr>
+              <tr data-category="lifecycle"><td class="cmd-name">apply</td><td data-i18n="cmd_apply">Resolve mode, build/load image, apply slice bundle, and prune removed members</td><td class="cmd-flags"><code>--id</code><code>--mode</code><code>--manifest-source</code><code>--image</code><code>--tenant-namespaces</code><code>--skip-build</code></td></tr>
+              <tr data-category="lifecycle"><td class="cmd-name">wait</td><td data-i18n="cmd_wait">Verify CRDs Established, rollout, EndpointSlice, and tenant DryRun=All probes</td><td class="cmd-flags"><code>--id</code><code>--from-previewslice</code><code>--timeout</code><code>--json</code></td></tr>
+              <tr data-category="lifecycle"><td class="cmd-name">delete</td><td data-i18n="cmd_delete">Ordered 2-phase / 7-stage teardown protecting conversion backends and shared CRDs</td><td class="cmd-flags"><code>--id</code><code>--timeout</code><code>--keep-record</code><code>--direct</code></td></tr>
+              <tr data-category="inspect"><td class="cmd-name">status</td><td data-i18n="cmd_status">Inspect mode, CR counts, cert expiry, apiProxy, events, scope, and stall diagnostics</td><td class="cmd-flags"><code>--id</code><code>--from-previewslice</code><code>--events</code><code>--markdown</code></td></tr>
+              <tr data-category="inspect"><td class="cmd-name">list</td><td data-i18n="cmd_list">List all managed slices under the platform namespace</td><td class="cmd-flags"><code>--platform-namespace</code><code>--json</code><code>--markdown</code></td></tr>
+              <tr data-category="inspect"><td class="cmd-name">gc</td><td data-i18n="cmd_gc">Reclaim expired or DeleteStalled slices (incl. orphan Failed/Pending PreviewSlices)</td><td class="cmd-flags"><code>--ttl</code><code>--stalled-ttl</code><code>--dry-run</code><code>--metrics-file</code></td></tr>
+              <tr data-category="inspect"><td class="cmd-name">extend</td><td data-i18n="cmd_extend">Extend an active slice's TTL (works for CI submitters via PreviewSlice sync)</td><td class="cmd-flags"><code>--id</code><code>--ttl</code><code>--platform-namespace</code><code>--json</code></td></tr>
+              <tr data-category="inspect"><td class="cmd-name">logs</td><td data-i18n="cmd_logs">Stream logs from controller and apiproxy sidecar containers</td><td class="cmd-flags"><code>--id</code><code>--container</code><code>--tail</code><code>--since</code><code>--follow</code></td></tr>
+              <tr data-category="setup"><td class="cmd-name">doctor</td><td data-i18n="cmd_doctor">Preflight diagnostics for contract, tools, 5 VAPs, operator, and ClusterIssuer</td><td class="cmd-flags"><code>--source</code><code>--cert-issuer</code><code>--kubeconfig</code><code>--markdown</code></td></tr>
+              <tr data-category="setup"><td class="cmd-name">init</td><td data-i18n="cmd_init">Scaffold apislice.yaml from an existing Kubebuilder / Operator SDK repo</td><td class="cmd-flags"><code>--source</code><code>--out</code><code>--name</code><code>--force</code></td></tr>
+              <tr data-category="proxy"><td class="cmd-name">apiproxy</td><td data-i18n="cmd_apiproxy">Loopback HTTPS reverse proxy native sidecar for label sharding and namespace prefixing</td><td class="cmd-flags"><code>--listen</code><code>--mode</code><code>--group</code><code>--rewrite-namespaces</code></td></tr>
+              <tr data-category="proxy"><td class="cmd-name">inject-proxy</td><td data-i18n="cmd_inject_proxy">Inject apiproxy --mode=main and webhook exclusions into staging manifests</td><td class="cmd-flags"><code>--input</code><code>--output</code><code>--group</code><code>--cert-ttl</code></td></tr>
+              <tr data-category="lifecycle"><td class="cmd-name">transform-cr</td><td data-i18n="cmd_transform_cr">Rewrite multi-document CR YAML offline (group apiVersion or shard label) with namespace prefix/map</td><td class="cmd-flags"><code>--id</code><code>--mode</code><code>--input</code><code>--prefix-namespaces</code><code>--namespace-map</code></td></tr>
+              <tr data-category="setup"><td class="cmd-name">completion</td><td data-i18n="cmd_completion">Generate shell completion script for bash, zsh, or fish</td><td class="cmd-flags"><code>bash | zsh | fish</code></td></tr>
+              <tr data-category="setup"><td class="cmd-name">version</td><td data-i18n="cmd_version">Print build version, commit, date, and Go runtime version</td><td class="cmd-flags"><code>--json</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Documentation Directory -->
+    <section id="docs" class="section">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker" data-i18n="docs_kicker">Documentation</div>
+          <h2 data-i18n="docs_title">Guides, schemas, and operational assets</h2>
+          <p class="section-desc" data-i18n="docs_desc">Every standalone guide is maintained in English and Japanese with automated drift tests in CI.</p>
+        </div>
+
+        <div class="docs-list">
+          <a class="doc-row" href="https://github.com/sh05/kube-apislice/blob/main/docs/onboarding.md" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/docs/onboarding.md" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/docs/onboarding.ja.md" target="_blank" rel="noopener noreferrer">
+            <div class="doc-row-main">
+              <span class="doc-title" data-i18n="doc_onb_t">5-Minute Onboarding Guide</span>
+              <span class="doc-desc" data-i18n="doc_onb_d">Enable API-group slicing on an existing Kubebuilder or Operator SDK repository.</span>
+              <span class="doc-path" data-path-en="docs/onboarding.md" data-path-ja="docs/onboarding.ja.md">docs/onboarding.md</span>
+            </div>
+            <span class="doc-ext" aria-hidden="true">↗</span>
+          </a>
+
+          <a class="doc-row" href="https://github.com/sh05/kube-apislice/blob/main/docs/threat-model.md" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/docs/threat-model.md" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/docs/threat-model.ja.md" target="_blank" rel="noopener noreferrer">
+            <div class="doc-row-main">
+              <span class="doc-title" data-i18n="doc_tm_t">Threat Model (T1–T13)</span>
+              <span class="doc-desc" data-i18n="doc_tm_d">Trust boundaries, 13 attack scenarios, VAP coverage, and production mitigations.</span>
+              <span class="doc-path" data-path-en="docs/threat-model.md" data-path-ja="docs/threat-model.ja.md">docs/threat-model.md</span>
+            </div>
+            <span class="doc-ext" aria-hidden="true">↗</span>
+          </a>
+
+          <a class="doc-row" href="https://github.com/sh05/kube-apislice/blob/main/README.md" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/README.md" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/README.ja.md" target="_blank" rel="noopener noreferrer">
+            <div class="doc-row-main">
+              <span class="doc-title" data-i18n="doc_readme_t">Full Architecture Reference</span>
+              <span class="doc-desc" data-i18n="doc_readme_d">KEP-3659 ApplySet spec, E2E Proofs #1–#12, and CI integration details.</span>
+              <span class="doc-path" data-path-en="README.md" data-path-ja="README.ja.md">README.md</span>
+            </div>
+            <span class="doc-ext" aria-hidden="true">↗</span>
+          </a>
+
+          <a class="doc-row" href="https://github.com/sh05/kube-apislice/blob/main/docs/codebase-guide.md" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/docs/codebase-guide.md" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/docs/codebase-guide.ja.md" target="_blank" rel="noopener noreferrer">
+            <div class="doc-row-main">
+              <span class="doc-title" data-i18n="doc_guide_t">Codebase Guide &amp; Reading Map</span>
+              <span class="doc-desc" data-i18n="doc_guide_d">Mermaid flow diagrams, 15-package map, and 8-point code review checklist.</span>
+              <span class="doc-path" data-path-en="docs/codebase-guide.md" data-path-ja="docs/codebase-guide.ja.md">docs/codebase-guide.md</span>
+            </div>
+            <span class="doc-ext" aria-hidden="true">↗</span>
+          </a>
+
+          <a class="doc-row" href="https://github.com/sh05/kube-apislice/blob/main/schemas/apislice.schema.json" target="_blank" rel="noopener noreferrer">
+            <div class="doc-row-main">
+              <span class="doc-title" data-i18n="doc_schema_t">apislice.yaml JSON Schema</span>
+              <span class="doc-desc" data-i18n="doc_schema_d">Draft 2020-12 schema for editor autocompletion and contract validation.</span>
+              <span class="doc-path">schemas/apislice.schema.json</span>
+            </div>
+            <span class="doc-ext" aria-hidden="true">↗</span>
+          </a>
+
+          <a class="doc-row" href="https://github.com/sh05/kube-apislice/blob/main/SECURITY.md" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/SECURITY.md" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/SECURITY.ja.md" target="_blank" rel="noopener noreferrer">
+            <div class="doc-row-main">
+              <span class="doc-title" data-i18n="doc_sec_t">Security Policy &amp; Verification</span>
+              <span class="doc-desc" data-i18n="doc_sec_d">Private Vulnerability Reporting and SLSA attestation verification commands.</span>
+              <span class="doc-path" data-path-en="SECURITY.md" data-path-ja="SECURITY.ja.md">SECURITY.md</span>
+            </div>
+            <span class="doc-ext" aria-hidden="true">↗</span>
+          </a>
+
+          <a class="doc-row" href="https://github.com/sh05/kube-apislice/blob/main/deploy/monitoring/grafana-dashboard.json" target="_blank" rel="noopener noreferrer">
+            <div class="doc-row-main">
+              <span class="doc-title" data-i18n="doc_obs_t">Grafana Dashboard &amp; Packaging</span>
+              <span class="doc-desc" data-i18n="doc_obs_d">Ready-to-import operator dashboard alongside Helm, Krew, and Homebrew templates.</span>
+              <span class="doc-path">deploy/monitoring/grafana-dashboard.json</span>
+            </div>
+            <span class="doc-ext" aria-hidden="true">↗</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>kube-apislice</strong> · <span data-i18n="footer_license">Apache-2.0 License</span> · <code>apislice.sh05.dev</code>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/sh05/kube-apislice" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/sh05/kube-apislice/blob/main/CONTRIBUTING.md" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/CONTRIBUTING.md" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/CONTRIBUTING.ja.md" target="_blank" rel="noopener noreferrer" data-i18n="footer_contrib">Contributing</a>
+        <a href="https://github.com/sh05/kube-apislice/blob/main/CODE_OF_CONDUCT.md" data-doc-en="https://github.com/sh05/kube-apislice/blob/main/CODE_OF_CONDUCT.md" data-doc-ja="https://github.com/sh05/kube-apislice/blob/main/CODE_OF_CONDUCT.ja.md" target="_blank" rel="noopener noreferrer" data-i18n="footer_coc">Code of Conduct</a>
+        <a href="https://github.com/sh05/kube-apislice/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

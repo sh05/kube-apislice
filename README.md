@@ -5,7 +5,7 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/sh05/kube-apislice/badge)](https://scorecard.dev/viewer/?uri=github.com/sh05/kube-apislice)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-[English](README.md) | [日本語](README.ja.md)
+[Website](https://apislice.sh05.dev) | [English](README.md) | [日本語](README.ja.md)
 
 > **Carve out isolated API-group slices on a shared multi-tenant Kubernetes cluster for PR previews.**
 
@@ -189,6 +189,7 @@ For the full trust-boundary analysis and 13-scenario attack matrix (including th
 
 ## Key Files & Community
 
+- [`website/`](website/) & [`.github/workflows/pages.yaml`](.github/workflows/pages.yaml) — Zero-dependency bilingual product website deployed to GitHub Pages (`https://apislice.sh05.dev/`)
 - [`schemas/apislice.schema.json`](schemas/apislice.schema.json) — JSON Schema (Draft 2020-12) for `apislice.yaml`
 - [`docs/onboarding.md`](docs/onboarding.md) / [`docs/onboarding.ja.md`](docs/onboarding.ja.md) — 5-minute onboarding guide (EN / JA)
 - [`docs/threat-model.md`](docs/threat-model.md) / [`docs/threat-model.ja.md`](docs/threat-model.ja.md) — Enterprise threat model & defense-in-depth matrix (EN / JA)
